@@ -4,20 +4,32 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Minimal Apple TV style remote + TV outline -->
+    <!-- Rox Controller hardware bezel (inside 66dp adaptive safe zone) -->
     <path
         android:fillColor="#00000000"
-        android:strokeColor="#FFFFFF"
-        android:strokeWidth="4.5"
-        android:strokeLineJoin="round"
-        android:pathData="M30,34 L78,34 Q82,34 82,38 L82,66 Q82,70 78,70 L30,70 Q26,70 26,66 L26,38 Q26,34 30,34 Z" />
+        android:strokeColor="#F2F0EC"
+        android:strokeWidth="4.2"
+        android:pathData="M37,26 L71,26 A11,11 0 0,1 82,37 L82,71 A11,11 0 0,1 71,82 L37,82 A11,11 0 0,1 26,71 L26,37 A11,11 0 0,1 37,26 Z" />
+    <!-- 4-way segmented circular D-pad ring -->
+    <path
+        android:fillColor="#F2F0EC"
+        android:pathData="M54,36.2 A17.8,17.8 0 1,1 53.99,36.2 Z" />
+    <path
+        android:fillColor="#111113"
+        android:pathData="M54,44.2 A9.8,9.8 0 1,1 53.99,44.2 Z" />
+    <!-- Diagonal tactile dividers -->
     <path
         android:fillColor="#00000000"
-        android:strokeColor="#FFFFFF"
-        android:strokeWidth="4.5"
+        android:strokeColor="#111113"
+        android:strokeWidth="2.5"
         android:strokeLineCap="round"
-        android:pathData="M43,78 L65,78" />
+        android:pathData="M40,40 L68,68 M68,40 L40,68" />
+    <!-- Center OK select disc -->
     <path
-        android:fillColor="#0A84FF"
-        android:pathData="M54,46 A6,6 0 1,1 53.99,46 Z" />
+        android:fillColor="#F2F0EC"
+        android:pathData="M54,47.2 A6.8,6.8 0 1,1 53.99,47.2 Z" />
+    <!-- Signature coral-vermilion LED dot -->
+    <path
+        android:fillColor="#FF4B3A"
+        android:pathData="M71.5,33.2 A3.3,3.3 0 1,1 71.49,33.2 Z" />
 </vector>

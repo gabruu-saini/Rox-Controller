@@ -2,6 +2,12 @@
 
 All notable changes to **Rox Controller** are documented here.
 
+## [0.8] - 2026-12-23
+### Changed
+- Re-versioned the public open-source release to **`0.8`** (`0.8.0` for `tv-daemon` SemVer) across `phone-app/`, `tv-launcher/`, and `tv-daemon/`.
+- New minimal hardware-inspired **Rox Controller** logo (`docs/logo.png`) and matching adaptive vector launcher icons for both `com.rox.controller` and `com.rox.controller.tv`.
+- Renamed package IDs to `com.rox.controller` (phone) and `com.rox.controller.tv` (TV launcher).
+
 ## [2.1.0] - 2026-12-23
 ### Added
 - **Multi-provider AI support** in `phone-app/`: Google Gemini, OpenAI (GPT), Anthropic Claude, Groq (Llama), OpenRouter, **Offline Local AI** (Ollama / LM Studio / llama.cpp), and Built-in Instant Commands Only.

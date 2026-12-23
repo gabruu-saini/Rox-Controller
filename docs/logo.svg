@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <rect width="512" height="512" rx="112" fill="#111113"/>
+  <!-- Outer hardware bezel -->
+  <rect x="96" y="96" width="320" height="320" rx="68" fill="none" stroke="#F2F0EC" stroke-width="24"/>
+  <!-- 4-way segmented circular D-pad ring -->
+  <circle cx="256" cy="256" r="102" fill="#F2F0EC"/>
+  <circle cx="256" cy="256" r="56" fill="#111113"/>
+  <!-- Diagonal tactile dividers cutting ring into 4 directional segments -->
+  <line x1="176" y1="176" x2="336" y2="336" stroke="#111113" stroke-width="14" stroke-linecap="round"/>
+  <line x1="336" y1="176" x2="176" y2="336" stroke="#111113" stroke-width="14" stroke-linecap="round"/>
+  <!-- Center OK select disc -->
+  <circle cx="256" cy="256" r="39" fill="#F2F0EC"/>
+  <!-- Signature coral-vermilion power / live LED dot -->
+  <circle cx="354" cy="158" r="19" fill="#FF4B3A"/>
+</svg>

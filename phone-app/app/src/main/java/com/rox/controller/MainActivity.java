@@ -2136,7 +2136,7 @@ public final class MainActivity extends Activity {
         aboutCard.setPadding(dp(16), dp(14), dp(16), dp(14));
 
         TextView abHead = new TextView(this);
-        abHead.setText("Rox Controller v2.1.0");
+        abHead.setText("Rox Controller v0.8");
         abHead.setTextColor(colors.onSurface);
         abHead.setTextSize(15.5f);
         abHead.setTypeface(UiKit.sansBold());
@@ -4491,7 +4491,7 @@ public final class MainActivity extends Activity {
         }
 
         TextView foot = new TextView(this);
-        foot.setText("Rox Controller v2.1.0 · MIT License © 2026 Ashween Singh Saini (Gabruu.Saini). TV launcher based on kulwantnagi/android-tv-makeover (MIT).");
+        foot.setText("Rox Controller v0.8 · MIT License © 2026 Ashween Singh Saini (Gabruu.Saini). TV launcher based on kulwantnagi/android-tv-makeover (MIT).");
         foot.setTextColor(colors.onSurfaceMuted);
         foot.setTextSize(11f);
         foot.setGravity(Gravity.CENTER);

@@ -1,11 +1,19 @@
-# Rox Controller
+<p align="center">
+  <img src="docs/logo.svg" width="128" alt="Rox Controller logo" />
+</p>
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![CI](https://github.com/gabruu-saini/Rox-Controller/actions/workflows/ci.yml/badge.svg)](https://github.com/gabruu-saini/Rox-Controller/actions/workflows/ci.yml)
-[![Rust](https://img.shields.io/badge/tvd-Rust%20zero--crate-orange.svg)](tv-daemon/)
-[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-gabruu.saini-FFDD00?logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/gabruu.saini)
+<h1 align="center">Rox Controller</h1>
 
-A fast, open-source, ad-free smart Android TV remote, multi-provider voice AI assistant (**Rox**), and zero-crate hybrid Rust TV daemon — designed so anyone can use it as-is or fork it freely.
+<p align="center">
+  <strong>v0.8</strong> · Fast, open-source Android TV remote, multi-provider voice AI (<strong>Rox</strong>), and zero-crate Rust TV daemon.
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
+  <a href="https://github.com/gabruu-saini/Rox-Controller/actions/workflows/ci.yml"><img src="https://github.com/gabruu-saini/Rox-Controller/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="tv-daemon/"><img src="https://img.shields.io/badge/tvd-Rust%20zero--crate-orange.svg" alt="Rust" /></a>
+  <a href="https://buymeacoffee.com/gabruu.saini"><img src="https://img.shields.io/badge/Buy%20Me%20a%20Coffee-gabruu.saini-FFDD00?logo=buy-me-a-coffee&logoColor=black" alt="Buy Me a Coffee" /></a>
+</p>
 
 - **Phone Remote (`phone-app/`):** Pure Java Android app with Material 3 Expressive + Dynamic Color (`~110 KB` R8 release APK). Trackpad, D-Pad, `/dev/uhid` Mouse pointer, contextual Speak + Type bar, 446 offline Fastway channels with favorites, Simple Mode, TV Health & Quick Fixes, HDMI 3 CCTV Viewer (NVR) shortcut, **Rox** multi-provider voice AI, and built-in **About Me** page.
 - **Rust TV Daemon (`tv-daemon/`):** Zero-crate Rust HTTP/1.1 keep-alive server (`298 KB` ARMv7 / `407 KB` ARM64 stripped, `2.6 MB` RSS) running natively on port `8080` for direct `/dev/input`, `/dev/uhid`, `/proc`, and XML screen-reading calls with zero JVM or ADB shell-pipe overhead.

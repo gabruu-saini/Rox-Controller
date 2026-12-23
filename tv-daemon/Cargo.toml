@@ -1,6 +1,6 @@
 [package]
 name = "tvd"
-version = "0.1.0"
+version = "0.8.0"
 edition = "2021"
 
 # Zero external crates: instant builds, clean cross-compilation to armv7 & aarch64 Android,
