@@ -2,6 +2,15 @@ plugins {
     id 'com.android.application'
 }
 
+def ksProps = new Properties()
+def ksFile = [rootProject.file('../keystore.properties'), rootProject.file('keystore.properties')].find { it.exists() }
+if (ksFile != null) ksFile.withInputStream { ksProps.load(it) }
+def releaseStorePath = System.getenv('ROX_KEYSTORE') ?: ksProps.getProperty('storeFile')
+def releaseStorePw = System.getenv('ROX_KEYSTORE_PASSWORD') ?: ksProps.getProperty('storePassword')
+def releaseKeyAlias = System.getenv('ROX_KEY_ALIAS') ?: ksProps.getProperty('keyAlias')
+def releaseKeyPw = System.getenv('ROX_KEY_PASSWORD') ?: ksProps.getProperty('keyPassword')
+def hasReleaseSigning = releaseStorePath && file(releaseStorePath).exists() && releaseStorePw && releaseKeyAlias && releaseKeyPw
+
 android {
     namespace 'com.rox.controller.tv'
     compileSdk 34
@@ -21,6 +30,25 @@ android {
         if (personalFile.exists()) personalFile.withInputStream { personal.load(it) }
         ['greeting_name', 'youtube_channel', 'instagram_user', 'facebook_page'].each { key ->
             resValue 'string', key, personal.getProperty(key, '').replace('@', '\\@')
+        }
+    }
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            release {
+                storeFile file(releaseStorePath)
+                storePassword releaseStorePw
+                keyAlias releaseKeyAlias
+                keyPassword releaseKeyPw
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            // Use private release keystore when present; fall back to debug keystore for forks/CI
+            signingConfig hasReleaseSigning ? signingConfigs.release : signingConfigs.debug
         }
     }
 

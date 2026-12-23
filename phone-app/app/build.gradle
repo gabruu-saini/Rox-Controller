@@ -2,6 +2,15 @@ plugins {
     id 'com.android.application'
 }
 
+def ksProps = new Properties()
+def ksFile = [rootProject.file('../keystore.properties'), rootProject.file('keystore.properties')].find { it.exists() }
+if (ksFile != null) ksFile.withInputStream { ksProps.load(it) }
+def releaseStorePath = System.getenv('ROX_KEYSTORE') ?: ksProps.getProperty('storeFile')
+def releaseStorePw = System.getenv('ROX_KEYSTORE_PASSWORD') ?: ksProps.getProperty('storePassword')
+def releaseKeyAlias = System.getenv('ROX_KEY_ALIAS') ?: ksProps.getProperty('keyAlias')
+def releaseKeyPw = System.getenv('ROX_KEY_PASSWORD') ?: ksProps.getProperty('keyPassword')
+def hasReleaseSigning = releaseStorePath && file(releaseStorePath).exists() && releaseStorePw && releaseKeyAlias && releaseKeyPw
+
 android {
     namespace 'com.rox.controller'
     compileSdk 34
@@ -14,13 +23,24 @@ android {
         versionName '0.8'
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            release {
+                storeFile file(releaseStorePath)
+                storePassword releaseStorePw
+                keyAlias releaseKeyAlias
+                keyPassword releaseKeyPw
+            }
+        }
+    }
+
     buildTypes {
         release {
             minifyEnabled true
             shrinkResources true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
-            // Sign release with debug keystore so the APK installs directly on both phones
-            signingConfig signingConfigs.debug
+            // Use private release keystore when present; fall back to debug keystore for forks/CI
+            signingConfig hasReleaseSigning ? signingConfigs.release : signingConfigs.debug
         }
     }
 

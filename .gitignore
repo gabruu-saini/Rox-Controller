@@ -3,6 +3,7 @@
 **/.gradle/
 **/local.properties
 **/personal.properties
+**/keystore.properties
 *.apk
 *.aab
 *.keystore
