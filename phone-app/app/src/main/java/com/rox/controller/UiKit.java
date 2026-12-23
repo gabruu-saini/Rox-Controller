@@ -657,4 +657,57 @@ final class UiKit {
             cv.drawPath(p, stroke);
         }
     }
+
+    /** Crisp vector canvas view matching docs/logo.svg (zero bitmap bloat, zero onDraw allocations). */
+    static final class RoxLogoView extends View {
+        private final Paint bgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint bezelPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint fgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint cutPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint lineCutPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint ledPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF outer = new RectF();
+        private final RectF bezel = new RectF();
+
+        RoxLogoView(Context c) {
+            super(c);
+            bgPaint.setColor(0xFF111113);
+            bezelPaint.setStyle(Paint.Style.STROKE);
+            bezelPaint.setColor(0xFFF2F0EC);
+            fgPaint.setColor(0xFFF2F0EC);
+            cutPaint.setColor(0xFF111113);
+            cutPaint.setStyle(Paint.Style.FILL);
+            lineCutPaint.setColor(0xFF111113);
+            lineCutPaint.setStyle(Paint.Style.STROKE);
+            lineCutPaint.setStrokeCap(Paint.Cap.ROUND);
+            ledPaint.setColor(0xFFFF4B3A);
+        }
+
+        @Override
+        protected void onDraw(Canvas cv) {
+            float s = Math.min(getWidth(), getHeight());
+            if (s <= 0) return;
+            float ox = (getWidth() - s) / 2f;
+            float oy = (getHeight() - s) / 2f;
+            float u = s / 512f;
+
+            outer.set(ox, oy, ox + s, oy + s);
+            cv.drawRoundRect(outer, 112f * u, 112f * u, bgPaint);
+
+            bezelPaint.setStrokeWidth(24f * u);
+            bezel.set(ox + 96f * u, oy + 96f * u, ox + 416f * u, oy + 416f * u);
+            cv.drawRoundRect(bezel, 68f * u, 68f * u, bezelPaint);
+
+            float cx = ox + 256f * u, cy = oy + 256f * u;
+            cv.drawCircle(cx, cy, 102f * u, fgPaint);
+            cv.drawCircle(cx, cy, 56f * u, cutPaint);
+
+            lineCutPaint.setStrokeWidth(14f * u);
+            cv.drawLine(ox + 176f * u, oy + 176f * u, ox + 336f * u, oy + 336f * u, lineCutPaint);
+            cv.drawLine(ox + 336f * u, oy + 176f * u, ox + 176f * u, oy + 336f * u, lineCutPaint);
+
+            cv.drawCircle(cx, cy, 39f * u, fgPaint);
+            cv.drawCircle(ox + 354f * u, oy + 158f * u, 19f * u, ledPaint);
+        }
+    }
 }
