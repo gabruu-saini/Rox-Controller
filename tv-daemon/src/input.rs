@@ -33,6 +33,7 @@ const KEYS: &[(&str, &str)] = &[
     ("9", "9"),
     ("chup", "CHANNEL_UP"),
     ("chdown", "CHANNEL_DOWN"),
+    ("power", "POWER"),
 ];
 
 const PLAIN: &[u8] = b"1234567890-=qwertyuiop[]asdfghjkl;'`\\zxcvbnm,./ ";

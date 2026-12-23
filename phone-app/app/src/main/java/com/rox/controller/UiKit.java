@@ -386,6 +386,7 @@ final class UiKit {
         static final String STAR = "star";
         static final String STAR_FILLED = "star_filled";
         static final String LIST = "list";
+        static final String POWER = "power";
 
         void setIconAndTint(String newIcon, int color) {
             stroke.setColor(color);
@@ -604,6 +605,10 @@ final class UiKit {
                     cv.drawCircle(4.4f * u, 7 * u, 1.1f * u, fill);
                     cv.drawCircle(4.4f * u, 12 * u, 1.1f * u, fill);
                     cv.drawCircle(4.4f * u, 17 * u, 1.1f * u, fill);
+                    break;
+                case POWER:
+                    cv.drawArc(new RectF(5f * u, 5.5f * u, 19f * u, 19.5f * u), -50f, 280f, false, stroke);
+                    cv.drawLine(12 * u, 3.8f * u, 12 * u, 11.2f * u, stroke);
                     break;
             }
             cv.restore();

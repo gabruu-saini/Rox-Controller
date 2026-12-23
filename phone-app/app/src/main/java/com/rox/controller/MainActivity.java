@@ -151,6 +151,7 @@ public final class MainActivity extends Activity {
     private View cctvQuickBtn;
     private View aiQuickBtn;
     private View refreshBtn;
+    private View powerQuickBtn;
     private TextView simpleWakeBadge;
     private TextView simpleExitBtn;
 
@@ -557,40 +558,40 @@ public final class MainActivity extends Activity {
         cctvBtn.setOrientation(LinearLayout.HORIZONTAL);
         cctvBtn.setGravity(Gravity.CENTER_VERTICAL);
         cctvBtn.setBackground(UiKit.ripple(this, colors.tertiaryContainer, 99, 0x26FFFFFF));
-        cctvBtn.setPadding(dp(12), dp(8), dp(13), dp(8));
+        cctvBtn.setPadding(dp(10), dp(7), dp(11), dp(7));
         UiKit.IconView cam = new UiKit.IconView(this, UiKit.IconView.CCTV, colors.onTertiaryContainer);
-        cctvBtn.addView(cam, new LinearLayout.LayoutParams(dp(17), dp(17)));
+        cctvBtn.addView(cam, new LinearLayout.LayoutParams(dp(16), dp(16)));
         TextView cctvLbl = new TextView(this);
         cctvLbl.setText("CCTV");
         cctvLbl.setTextColor(colors.onTertiaryContainer);
-        cctvLbl.setTextSize(12.5f);
+        cctvLbl.setTextSize(12f);
         cctvLbl.setTypeface(UiKit.sansMedium());
-        cctvLbl.setPadding(dp(6), 0, 0, 0);
+        cctvLbl.setPadding(dp(5), 0, 0, 0);
         cctvBtn.addView(cctvLbl);
         cctvBtn.setOnClickListener(v -> openCctv());
         UiKit.attachExpressivePress(cctvBtn);
         LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(38));
-        clp.rightMargin = dp(8);
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(36));
+        clp.rightMargin = dp(6);
         cctvQuickBtn = cctvBtn;
         header.addView(cctvBtn, clp);
 
         // One-tap AI Voice Assistant button (available from every tab!)
         FrameLayout aiBtn = new FrameLayout(this);
-        aiBtn.setBackground(UiKit.ripple(this, colors.primaryContainer, 19, 0x26FFFFFF));
+        aiBtn.setBackground(UiKit.ripple(this, colors.primaryContainer, 18, 0x26FFFFFF));
         aiBtn.addView(new UiKit.IconView(this, UiKit.IconView.MIC, colors.onPrimaryContainer),
-                new FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER));
+                new FrameLayout.LayoutParams(dp(17), dp(17), Gravity.CENTER));
         aiBtn.setOnClickListener(v -> openAiVoice(true));
         UiKit.attachExpressivePress(aiBtn);
-        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(dp(38), dp(38));
-        alp.rightMargin = dp(8);
+        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(dp(36), dp(36));
+        alp.rightMargin = dp(6);
         aiQuickBtn = aiBtn;
         header.addView(aiBtn, alp);
 
         FrameLayout refreshWrap = new FrameLayout(this);
-        refreshWrap.setBackground(UiKit.ripple(this, colors.surfaceHigh, 19, 0x26FFFFFF));
+        refreshWrap.setBackground(UiKit.ripple(this, colors.surfaceHigh, 18, 0x26FFFFFF));
         refreshWrap.addView(new UiKit.IconView(this, UiKit.IconView.REFRESH, colors.onSurfaceVariant),
-                new FrameLayout.LayoutParams(dp(19), dp(19), Gravity.CENTER));
+                new FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER));
         refreshWrap.setOnClickListener(v -> {
             UiKit.haptic(this, hapticsEnabled, false);
             loadState();
@@ -602,8 +603,10 @@ public final class MainActivity extends Activity {
             }
         });
         UiKit.attachExpressivePress(refreshWrap);
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(dp(36), dp(36));
+        rlp.rightMargin = dp(6);
         refreshBtn = refreshWrap;
-        header.addView(refreshWrap, new LinearLayout.LayoutParams(dp(38), dp(38)));
+        header.addView(refreshWrap, rlp);
 
         simpleWakeBadge = pillButton("Rox", colors.primaryContainer, colors.onPrimaryContainer, 11, 7);
         simpleWakeBadge.setTextSize(12);
@@ -616,15 +619,52 @@ public final class MainActivity extends Activity {
                 openAiVoice(true);
             }
         });
-        LinearLayout.LayoutParams swbLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38));
-        swbLp.rightMargin = dp(8);
+        LinearLayout.LayoutParams swbLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36));
+        swbLp.rightMargin = dp(6);
         header.addView(simpleWakeBadge, swbLp);
 
-        simpleExitBtn = pillButton("Full", colors.secondaryContainer, colors.onSecondaryContainer, 15, 8);
-        simpleExitBtn.setTextSize(13);
+        simpleExitBtn = pillButton("Full", colors.secondaryContainer, colors.onSecondaryContainer, 13, 7);
+        simpleExitBtn.setTextSize(12.5f);
         simpleExitBtn.setVisibility(View.GONE);
         simpleExitBtn.setOnClickListener(v -> setSimpleMode(false));
-        header.addView(simpleExitBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38)));
+        LinearLayout.LayoutParams seLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36));
+        seLp.rightMargin = dp(6);
+        header.addView(simpleExitBtn, seLp);
+
+        // Hardware-style Power button (tap = sleep/wake toggle, long-press = confirm restart)
+        FrameLayout powerWrap = new FrameLayout(this);
+        powerWrap.setContentDescription("Power (long-press to restart TV)");
+        powerWrap.setBackground(UiKit.ripple(this, colors.errorContainer, 18, 0x33FFFFFF));
+        powerWrap.addView(new UiKit.IconView(this, UiKit.IconView.POWER, colors.error),
+                new FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER));
+        powerWrap.setOnClickListener(v -> {
+            UiKit.haptic(this, hapticsEnabled, true);
+            UiKit.jellyPop(powerWrap, 0.84f, 0.84f, 260);
+            fastPool.execute(() -> {
+                TvApi.ApiResponse r = api.key("power", 1);
+                if (!r.isOk()) {
+                    r = api.tvSetting("sleep_now", "1");
+                }
+                if (!r.isOk()) {
+                    final String msg = r.message();
+                    main.post(() -> toast("Power failed: " + msg));
+                }
+            });
+        });
+        powerWrap.setOnLongClickListener(v -> {
+            UiKit.haptic(this, hapticsEnabled, true);
+            UiKit.jellyPop(powerWrap, 0.78f, 0.78f, 360);
+            new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                    .setTitle("Restart TV?")
+                    .setMessage("Long press detected — reboot the Living Room TV now?")
+                    .setNegativeButton("Cancel", null)
+                    .setPositiveButton("Restart", (d, w) -> applyHealthFix("reboot", null, "Restarting TV…"))
+                    .show();
+            return true;
+        });
+        UiKit.attachExpressivePress(powerWrap);
+        powerQuickBtn = powerWrap;
+        header.addView(powerWrap, new LinearLayout.LayoutParams(dp(36), dp(36)));
         return header;
     }
 
@@ -2305,6 +2345,7 @@ public final class MainActivity extends Activity {
         cctvQuickBtn.setVisibility(View.GONE);
         if (aiQuickBtn != null) aiQuickBtn.setVisibility(View.GONE);
         refreshBtn.setVisibility(View.GONE);
+        if (powerQuickBtn != null) powerQuickBtn.setVisibility(View.GONE);
         if (simpleWakeBadge != null) simpleWakeBadge.setVisibility(View.GONE);
         simpleExitBtn.setVisibility(View.GONE);
         if (imeBar != null) imeBar.setVisibility(View.GONE);
@@ -2315,6 +2356,7 @@ public final class MainActivity extends Activity {
 
     private void showAppShell() {
         pairScreen.setVisibility(View.GONE);
+        if (powerQuickBtn != null) powerQuickBtn.setVisibility(View.VISIBLE);
         if (simpleMode) {
             appShell.setVisibility(View.GONE);
             navContainer.setVisibility(View.GONE);

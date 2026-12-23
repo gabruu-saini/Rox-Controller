@@ -54,6 +54,7 @@ final class KeyInjector {
         KEYS.put("9", "9");
         KEYS.put("chup", "CHANNEL_UP");
         KEYS.put("chdown", "CHANNEL_DOWN");
+        KEYS.put("power", "POWER");
     }
 
     // US keyboard: each character's Android key name; SHIFTED[i] is PLAIN[i] with Shift held
