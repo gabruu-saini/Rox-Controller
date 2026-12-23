@@ -387,6 +387,10 @@ final class UiKit {
         static final String STAR_FILLED = "star_filled";
         static final String LIST = "list";
         static final String POWER = "power";
+        static final String HDMI = "hdmi";
+        static final String GAME = "game";
+        static final String BOX = "box";
+        static final String PC = "pc";
 
         void setIconAndTint(String newIcon, int color) {
             stroke.setColor(color);
@@ -609,6 +613,34 @@ final class UiKit {
                 case POWER:
                     cv.drawArc(new RectF(5f * u, 5.5f * u, 19f * u, 19.5f * u), -50f, 280f, false, stroke);
                     cv.drawLine(12 * u, 3.8f * u, 12 * u, 11.2f * u, stroke);
+                    break;
+                case HDMI:
+                    p.moveTo(4 * u, 7.5f * u);
+                    p.lineTo(20 * u, 7.5f * u);
+                    p.lineTo(20 * u, 13.5f * u);
+                    p.lineTo(17.2f * u, 16.8f * u);
+                    p.lineTo(6.8f * u, 16.8f * u);
+                    p.lineTo(4 * u, 13.5f * u);
+                    p.close();
+                    cv.drawPath(p, stroke);
+                    cv.drawLine(8 * u, 12 * u, 16 * u, 12 * u, stroke);
+                    break;
+                case GAME:
+                    cv.drawRoundRect(new RectF(3.2f * u, 6.8f * u, 20.8f * u, 17.5f * u), 5f * u, 5f * u, stroke);
+                    cv.drawLine(7.2f * u, 12.1f * u, 10.6f * u, 12.1f * u, stroke);
+                    cv.drawLine(8.9f * u, 10.4f * u, 8.9f * u, 13.8f * u, stroke);
+                    cv.drawCircle(15.2f * u, 11f * u, 1.05f * u, fill);
+                    cv.drawCircle(17.3f * u, 13.1f * u, 1.05f * u, fill);
+                    break;
+                case BOX:
+                    cv.drawRoundRect(new RectF(3.5f * u, 7.5f * u, 20.5f * u, 16.5f * u), 2.5f * u, 2.5f * u, stroke);
+                    cv.drawCircle(16.6f * u, 12 * u, 1.25f * u, fill);
+                    cv.drawLine(7f * u, 12 * u, 11.5f * u, 12 * u, stroke);
+                    break;
+                case PC:
+                    cv.drawRoundRect(new RectF(3.5f * u, 4.8f * u, 20.5f * u, 15.6f * u), 2f * u, 2f * u, stroke);
+                    cv.drawLine(12 * u, 15.6f * u, 12 * u, 19.2f * u, stroke);
+                    cv.drawLine(8.2f * u, 19.2f * u, 15.8f * u, 19.2f * u, stroke);
                     break;
             }
             cv.restore();

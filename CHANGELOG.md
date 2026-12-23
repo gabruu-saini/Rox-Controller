@@ -7,6 +7,7 @@ All notable changes to **Rox Controller** are documented here.
 - Re-versioned the public open-source release to **`0.8`** (`0.8.0` for `tv-daemon` SemVer) across `phone-app/`, `tv-launcher/`, and `tv-daemon/`.
 - New minimal hardware-inspired **Rox Controller** logo (`docs/logo.png`) and matching adaptive vector launcher icons for both `com.rox.controller` and `com.rox.controller.tv`.
 - Added top-right **Power button** in both Full Mode and Simple Mode: tap to sleep/wake (`power` key in `tvd` & `KeyInjector`, with `/api/settings` fallback), long-press to confirm TV restart.
+- Made the header **HDMI quick toggle** customizable (`More → TV & SETTINGS → Quick HDMI toggle`, or long-press the pill): pick any TV/HDMI input, custom icon (`Cam`, `HDMI`, `Game`, `Box`, `PC`, `Play`), and custom name up to 5 letters — synced live with Simple Mode tile #1.
 - Renamed package IDs to `com.rox.controller` (phone) and `com.rox.controller.tv` (TV launcher).
 
 ## [2.1.0] - 2026-12-23

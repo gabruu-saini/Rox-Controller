@@ -34,6 +34,7 @@ import android.speech.SpeechRecognizer;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
 import android.text.Editable;
+import android.text.InputFilter;
 import android.text.InputType;
 import android.text.TextUtils;
 import android.text.TextWatcher;
@@ -113,6 +114,14 @@ public final class MainActivity extends Activity {
     private long photoVersion = System.currentTimeMillis();
     private String replaceTargetId;
     private String cctvRawInputName = "CCTV Viewer (NVR)";
+    private String quickInputLabel = "CCTV";
+    private String quickInputName = "CCTV Viewer (NVR)";
+    private String quickInputIcon = UiKit.IconView.CCTV;
+    private UiKit.IconView quickToggleIconView;
+    private TextView quickToggleLabelView;
+    private UiKit.IconView simpleQuickIconView;
+    private TextView simpleQuickLabelView;
+    private TextView quickToggleSummaryView;
 
     private static final class KeyJob {
         String key;
@@ -331,6 +340,9 @@ public final class MainActivity extends Activity {
         }
         aiProvider = prefs.getString("ai_provider", AiAssistant.PROV_GEMINI);
         aiLocalUrl = prefs.getString("ai_local_url", "http://192.168.1.100:11434/v1/chat/completions");
+        quickInputLabel = sanitizeQuickLabel(prefs.getString("quick_input_label", "CCTV"));
+        quickInputName = prefs.getString("quick_input_name", "CCTV Viewer (NVR)");
+        quickInputIcon = prefs.getString("quick_input_icon", UiKit.IconView.CCTV);
         simpleMode = prefs.getBoolean("simple_mode", false);
         padMode = prefs.contains("pad_mode") ? prefs.getInt("pad_mode", 0)
                 : (prefs.getBoolean("use_dpad", false) ? 1 : 0);
@@ -553,22 +565,27 @@ public final class MainActivity extends Activity {
 
         header.addView(titleBox, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        // One-tap CCTV (HDMI 3 NVR) action pill right in the header
+        // Customizable one-tap HDMI quick toggle pill (defaults to CCTV; long-press to customize)
         LinearLayout cctvBtn = new LinearLayout(this);
         cctvBtn.setOrientation(LinearLayout.HORIZONTAL);
         cctvBtn.setGravity(Gravity.CENTER_VERTICAL);
         cctvBtn.setBackground(UiKit.ripple(this, colors.tertiaryContainer, 99, 0x26FFFFFF));
         cctvBtn.setPadding(dp(10), dp(7), dp(11), dp(7));
-        UiKit.IconView cam = new UiKit.IconView(this, UiKit.IconView.CCTV, colors.onTertiaryContainer);
-        cctvBtn.addView(cam, new LinearLayout.LayoutParams(dp(16), dp(16)));
-        TextView cctvLbl = new TextView(this);
-        cctvLbl.setText("CCTV");
-        cctvLbl.setTextColor(colors.onTertiaryContainer);
-        cctvLbl.setTextSize(12f);
-        cctvLbl.setTypeface(UiKit.sansMedium());
-        cctvLbl.setPadding(dp(5), 0, 0, 0);
-        cctvBtn.addView(cctvLbl);
+        quickToggleIconView = new UiKit.IconView(this, quickInputIcon, colors.onTertiaryContainer);
+        cctvBtn.addView(quickToggleIconView, new LinearLayout.LayoutParams(dp(16), dp(16)));
+        quickToggleLabelView = new TextView(this);
+        quickToggleLabelView.setText(quickInputLabel);
+        quickToggleLabelView.setTextColor(colors.onTertiaryContainer);
+        quickToggleLabelView.setTextSize(12f);
+        quickToggleLabelView.setTypeface(UiKit.sansMedium());
+        quickToggleLabelView.setPadding(dp(5), 0, 0, 0);
+        cctvBtn.addView(quickToggleLabelView);
         cctvBtn.setOnClickListener(v -> openCctv());
+        cctvBtn.setOnLongClickListener(v -> {
+            UiKit.haptic(this, hapticsEnabled, true);
+            showQuickToggleDialog();
+            return true;
+        });
         UiKit.attachExpressivePress(cctvBtn);
         LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, dp(36));
@@ -818,13 +835,14 @@ public final class MainActivity extends Activity {
             btn.setBackground(UiKit.ripple(this, bg, 22, 0x26FFFFFF));
             btn.setPadding(dp(12), dp(14), dp(12), dp(14));
             if (isCctv) {
-                UiKit.IconView cam = new UiKit.IconView(this, UiKit.IconView.CCTV, fg);
+                simpleQuickIconView = new UiKit.IconView(this, quickInputIcon, fg);
                 LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(dp(20), dp(20));
                 clp.rightMargin = dp(8);
-                btn.addView(cam, clp);
+                btn.addView(simpleQuickIconView, clp);
             }
             TextView tv = new TextView(this);
-            tv.setText(label);
+            tv.setText(isCctv ? simpleQuickLabel() : label);
+            if (isCctv) simpleQuickLabelView = tv;
             tv.setTextColor(fg);
             tv.setTextSize(16.5f);
             tv.setTypeface(UiKit.sansBold());
@@ -2110,6 +2128,35 @@ public final class MainActivity extends Activity {
         ipCard.addView(ipActions);
         box.addView(ipCard);
 
+        LinearLayout qtCard = new LinearLayout(this);
+        qtCard.setOrientation(LinearLayout.HORIZONTAL);
+        qtCard.setGravity(Gravity.CENTER_VERTICAL);
+        qtCard.setBackground(UiKit.rippleRadii(this, colors.surfaceContainer, 6, 6, 0x1AFFFFFF));
+        qtCard.setPadding(dp(16), dp(12), dp(16), dp(12));
+        LinearLayout qtText = new LinearLayout(this);
+        qtText.setOrientation(LinearLayout.VERTICAL);
+        TextView qtLbl = new TextView(this);
+        qtLbl.setText("Quick HDMI toggle");
+        qtLbl.setTextColor(colors.onSurface);
+        qtLbl.setTextSize(15);
+        qtLbl.setTypeface(UiKit.sansMedium());
+        quickToggleSummaryView = new TextView(this);
+        quickToggleSummaryView.setText(quickInputLabel + " · " + quickInputName);
+        quickToggleSummaryView.setTextColor(colors.onSurfaceVariant);
+        quickToggleSummaryView.setTextSize(12);
+        qtText.addView(qtLbl);
+        qtText.addView(quickToggleSummaryView);
+        qtCard.addView(qtText, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView qtEditBtn = pillButton("Edit", colors.secondaryContainer, colors.onSecondaryContainer, 13, 8);
+        qtEditBtn.setTextSize(12.5f);
+        qtEditBtn.setOnClickListener(v -> showQuickToggleDialog());
+        qtCard.addView(qtEditBtn);
+        qtCard.setOnClickListener(v -> showQuickToggleDialog());
+        LinearLayout.LayoutParams qtLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        qtLp.topMargin = dp(2);
+        box.addView(qtCard, qtLp);
+
         LinearLayout sCard = new LinearLayout(this);
         sCard.setOrientation(LinearLayout.HORIZONTAL);
         sCard.setGravity(Gravity.CENTER_VERTICAL);
@@ -2543,15 +2590,259 @@ public final class MainActivity extends Activity {
 
     // ------------------------------------------------------------ state & rendering
 
+    private static String sanitizeQuickLabel(String raw) {
+        String s = raw == null ? "" : raw.trim();
+        if (s.isEmpty()) return "HDMI";
+        return s.length() > 5 ? s.substring(0, 5) : s;
+    }
+
+    private String simpleQuickLabel() {
+        return "CCTV".equalsIgnoreCase(quickInputLabel) && quickInputName.contains("NVR")
+                ? "CCTV (NVR)" : quickInputLabel;
+    }
+
+    private void applyQuickToggleUi() {
+        if (quickToggleIconView != null) {
+            quickToggleIconView.setIconAndTint(quickInputIcon, colors.onTertiaryContainer);
+        }
+        if (quickToggleLabelView != null) {
+            quickToggleLabelView.setText(quickInputLabel);
+        }
+        if (simpleQuickIconView != null) {
+            simpleQuickIconView.setIconAndTint(quickInputIcon, colors.onTertiaryContainer);
+        }
+        if (simpleQuickLabelView != null) {
+            simpleQuickLabelView.setText(simpleQuickLabel());
+        }
+        if (quickToggleSummaryView != null) {
+            quickToggleSummaryView.setText(quickInputLabel + " · " + quickInputName);
+        }
+    }
+
+    private void showQuickToggleDialog() {
+        UiKit.haptic(this, hapticsEnabled, false);
+        Dialog d = new Dialog(this, android.R.style.Theme_DeviceDefault_NoActionBar);
+        Window w = d.getWindow();
+        if (w != null) {
+            w.setBackgroundDrawableResource(android.R.color.transparent);
+            w.setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT);
+        }
+        FrameLayout scrim = new FrameLayout(this);
+        scrim.setBackgroundColor(0xA6000000);
+        scrim.setPadding(dp(12), dp(12), dp(12), Math.max(dp(20), lastInsetBottom + dp(10)));
+        scrim.setOnClickListener(v -> d.dismiss());
+
+        LinearLayout sheet = new LinearLayout(this);
+        sheet.setOrientation(LinearLayout.VERTICAL);
+        sheet.setBackground(UiKit.shape(this, colors.surfaceLow, 28));
+        sheet.setPadding(dp(18), dp(18), dp(18), dp(18));
+        sheet.setClickable(true);
+
+        final String[] selInput = {quickInputName};
+        final String[] selIcon = {quickInputIcon};
+
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title = new TextView(this);
+        title.setText("Quick HDMI Toggle");
+        title.setTextColor(colors.onSurface);
+        title.setTextSize(19.5f);
+        title.setTypeface(UiKit.sansBold());
+        head.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        // Live preview pill
+        LinearLayout preview = new LinearLayout(this);
+        preview.setOrientation(LinearLayout.HORIZONTAL);
+        preview.setGravity(Gravity.CENTER_VERTICAL);
+        preview.setBackground(UiKit.shape(this, colors.tertiaryContainer, 99));
+        preview.setPadding(dp(11), dp(7), dp(12), dp(7));
+        UiKit.IconView pvIcon = new UiKit.IconView(this, selIcon[0], colors.onTertiaryContainer);
+        preview.addView(pvIcon, new LinearLayout.LayoutParams(dp(16), dp(16)));
+        TextView pvLbl = new TextView(this);
+        pvLbl.setText(quickInputLabel);
+        pvLbl.setTextColor(colors.onTertiaryContainer);
+        pvLbl.setTextSize(12.5f);
+        pvLbl.setTypeface(UiKit.sansBold());
+        pvLbl.setPadding(dp(6), 0, 0, 0);
+        preview.addView(pvLbl);
+        head.addView(preview);
+        sheet.addView(head);
+
+        // Name input (strictly max 5 chars)
+        TextView nameHdr = sectionLabel("NAME (MAX 5 LETTERS)");
+        nameHdr.setPadding(dp(2), dp(14), 0, dp(6));
+        sheet.addView(nameHdr);
+        EditText nameEt = new EditText(this);
+        nameEt.setText(quickInputLabel);
+        nameEt.setHint("CCTV, PS5, PC…");
+        nameEt.setHintTextColor(colors.onSurfaceMuted);
+        nameEt.setTextColor(colors.onSurface);
+        nameEt.setTextSize(15);
+        nameEt.setSingleLine(true);
+        nameEt.setFilters(new InputFilter[]{new InputFilter.LengthFilter(5)});
+        nameEt.setBackground(UiKit.outlined(this, colors.surfaceContainer, 16, colors.outlineVariant, 1));
+        nameEt.setPadding(dp(14), dp(11), dp(14), dp(11));
+        nameEt.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+            @Override public void afterTextChanged(Editable s) {
+                pvLbl.setText(sanitizeQuickLabel(s.toString()));
+            }
+        });
+        sheet.addView(nameEt, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // HDMI input picker (live cachedInputs + fallback defaults)
+        TextView inHdr = sectionLabel("HDMI / TV INPUT");
+        inHdr.setPadding(dp(2), dp(14), 0, dp(6));
+        sheet.addView(inHdr);
+        List<String> inputOpts = new ArrayList<>();
+        if (cachedInputs != null) {
+            for (int i = 0; i < cachedInputs.length(); i++) {
+                JSONObject o = cachedInputs.optJSONObject(i);
+                if (o != null) {
+                    String lbl = o.optString("label", "").trim();
+                    if (!lbl.isEmpty() && !inputOpts.contains(lbl)) inputOpts.add(lbl);
+                }
+            }
+        }
+        for (String def : new String[]{"HDMI 1", "HDMI 2", "HDMI 3", "CCTV Viewer (NVR)", "AV"}) {
+            if (!inputOpts.contains(def)) inputOpts.add(def);
+        }
+        if (!selInput[0].isEmpty() && !inputOpts.contains(selInput[0])) inputOpts.add(0, selInput[0]);
+
+        HorizontalScrollView inHsv = new HorizontalScrollView(this);
+        inHsv.setHorizontalScrollBarEnabled(false);
+        LinearLayout inRow = new LinearLayout(this);
+        inRow.setOrientation(LinearLayout.HORIZONTAL);
+        List<TextView> inChips = new ArrayList<>();
+        Runnable restyleInputs = () -> {
+            for (TextView tv : inChips) {
+                boolean active = tv.getText().toString().equals(selInput[0]);
+                tv.setBackground(UiKit.ripple(this, active ? colors.primaryContainer : colors.surfaceHigh, 99, 0x26FFFFFF));
+                tv.setTextColor(active ? colors.onPrimaryContainer : colors.onSurface);
+            }
+        };
+        for (int i = 0; i < inputOpts.size(); i++) {
+            final String opt = inputOpts.get(i);
+            TextView chip = pillButton(opt, colors.surfaceHigh, colors.onSurface, 13, 9);
+            chip.setTextSize(13);
+            chip.setOnClickListener(v -> {
+                selInput[0] = opt;
+                restyleInputs.run();
+                UiKit.haptic(this, hapticsEnabled, false);
+            });
+            inChips.add(chip);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (i > 0) lp.leftMargin = dp(7);
+            inRow.addView(chip, lp);
+        }
+        restyleInputs.run();
+        inHsv.addView(inRow);
+        sheet.addView(inHsv);
+
+        // Logo icon picker (6 clean hardware icons)
+        TextView icHdr = sectionLabel("TOGGLE LOGO");
+        icHdr.setPadding(dp(2), dp(14), 0, dp(6));
+        sheet.addView(icHdr);
+        String[] iconIds = {
+            UiKit.IconView.CCTV, UiKit.IconView.HDMI, UiKit.IconView.GAME,
+            UiKit.IconView.BOX, UiKit.IconView.PC, UiKit.IconView.PLAY
+        };
+        String[] iconNames = {"Cam", "HDMI", "Game", "Box", "PC", "Play"};
+        LinearLayout icRow = new LinearLayout(this);
+        icRow.setOrientation(LinearLayout.HORIZONTAL);
+        List<LinearLayout> icCards = new ArrayList<>();
+        List<UiKit.IconView> icViews = new ArrayList<>();
+        List<TextView> icLabels = new ArrayList<>();
+        Runnable restyleIcons = () -> {
+            for (int i = 0; i < iconIds.length; i++) {
+                boolean active = iconIds[i].equals(selIcon[0]);
+                icCards.get(i).setBackground(UiKit.ripple(this, active ? colors.primaryContainer : colors.surfaceContainer, 16, 0x26FFFFFF));
+                icViews.get(i).setTint(active ? colors.onPrimaryContainer : colors.onSurfaceVariant);
+                icLabels.get(i).setTextColor(active ? colors.onPrimaryContainer : colors.onSurfaceVariant);
+            }
+            pvIcon.setIconAndTint(selIcon[0], colors.onTertiaryContainer);
+        };
+        for (int i = 0; i < iconIds.length; i++) {
+            final String iid = iconIds[i];
+            LinearLayout cell = new LinearLayout(this);
+            cell.setOrientation(LinearLayout.VERTICAL);
+            cell.setGravity(Gravity.CENTER);
+            cell.setPadding(0, dp(10), 0, dp(8));
+            UiKit.IconView iv = new UiKit.IconView(this, iid, colors.onSurfaceVariant);
+            cell.addView(iv, new LinearLayout.LayoutParams(dp(22), dp(22)));
+            TextView lbl = new TextView(this);
+            lbl.setText(iconNames[i]);
+            lbl.setTextSize(10.5f);
+            lbl.setTypeface(UiKit.sansMedium());
+            lbl.setPadding(0, dp(4), 0, 0);
+            cell.addView(lbl);
+            cell.setOnClickListener(v -> {
+                selIcon[0] = iid;
+                restyleIcons.run();
+                UiKit.jellyPop(pvIcon, 0.80f, 0.80f, 260);
+                UiKit.haptic(this, hapticsEnabled, false);
+            });
+            icCards.add(cell);
+            icViews.add(iv);
+            icLabels.add(lbl);
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) clp.leftMargin = dp(6);
+            icRow.addView(cell, clp);
+        }
+        restyleIcons.run();
+        sheet.addView(icRow);
+
+        // Save / Cancel row
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        actions.setPadding(0, dp(16), 0, 0);
+        TextView cancel = pillButton("Cancel", colors.surfaceHigh, colors.onSurface, 14, 12);
+        cancel.setGravity(Gravity.CENTER);
+        cancel.setOnClickListener(v -> d.dismiss());
+        TextView save = pillButton("Save", colors.primary, colors.onPrimary, 14, 12);
+        save.setGravity(Gravity.CENTER);
+        save.setOnClickListener(v -> {
+            quickInputLabel = sanitizeQuickLabel(nameEt.getText().toString());
+            quickInputName = selInput[0];
+            quickInputIcon = selIcon[0];
+            prefs.edit()
+                    .putString("quick_input_label", quickInputLabel)
+                    .putString("quick_input_name", quickInputName)
+                    .putString("quick_input_icon", quickInputIcon)
+                    .apply();
+            applyQuickToggleUi();
+            if (cctvQuickBtn != null) UiKit.jellyPop(cctvQuickBtn, 0.88f, 0.88f, 300);
+            UiKit.haptic(this, hapticsEnabled, true);
+            d.dismiss();
+            toast("Quick toggle set to " + quickInputLabel + " (" + quickInputName + ")");
+        });
+        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        cLp.rightMargin = dp(8);
+        actions.addView(cancel, cLp);
+        actions.addView(save, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f));
+        sheet.addView(actions);
+
+        scrim.addView(sheet, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
+        d.setContentView(scrim);
+        d.show();
+        UiKit.jellyEnter(sheet, 0, 28f);
+    }
+
     private void openCctv() {
         UiKit.haptic(this, hapticsEnabled, true);
+        final String targetInput = quickInputName;
+        final String targetLabel = quickInputLabel;
         netPool.execute(() -> {
-            TvApi.ApiResponse r = api.openInput(cctvRawInputName);
-            if (!r.isOk() && !"HDMI 3".equalsIgnoreCase(cctvRawInputName)) {
+            TvApi.ApiResponse r = api.openInput(targetInput);
+            if (!r.isOk() && "CCTV Viewer (NVR)".equalsIgnoreCase(targetInput)) {
                 r = api.openInput("HDMI 3");
             }
             final TvApi.ApiResponse res = r;
-            main.post(() -> toast(res.isOk() ? "Opening CCTV Viewer (NVR)" : res.message()));
+            main.post(() -> toast(res.isOk() ? "Opening " + targetLabel : res.message()));
         });
     }
 
