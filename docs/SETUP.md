@@ -1,0 +1,129 @@
+# Rox Controller — Setup & Troubleshooting Guide
+
+This guide walks you from a fresh clone/fork to a working Android phone remote, TV launcher, and optional ultra-lightweight Rust TV daemon (`tvd`).
+
+## Prerequisites
+
+- **JDK 17+** (JDK 21 works)
+- **Android SDK** (`compileSdk 34`, Build-Tools 34+) and **Android NDK r27+** (only needed for cross-compiling `tv-daemon`)
+- **Rust toolchain** (`rustup`) with `armv7-linux-androideabi` and `aarch64-linux-android` targets (optional — `tv-launcher` falls back cleanly to pure Java if `tvd` is not installed)
+- **ADB** (`android-tools` / platform-tools) with network debugging enabled on your Android TV
+
+---
+
+## 1. Build & Install the Phone Remote (`phone-app/`)
+
+```bash
+cd phone-app
+./gradlew assembleRelease
+adb install -r app/build/outputs/apk/release/app-release.apk
+```
+
+- Output APK: `phone-app/app/build/outputs/apk/release/app-release.apk` (`~100–110 KB`, R8 minified & shrunk).
+- For your own fork/release signing, replace `signingConfig signingConfigs.debug` in `phone-app/app/build.gradle` with your own release keystore (keep keystores outside Git!).
+
+---
+
+## 2. Build & Install the TV Launcher (`tv-launcher/`)
+
+1. *(Optional)* Copy `tv-launcher/personal.properties.example` to `tv-launcher/personal.properties` to set your greeting name or social counters (`personal.properties` is git-ignored).
+2. Build and install:
+   ```bash
+   cd tv-launcher
+   ./gradlew assembleDebug
+   adb connect <TV_IP>:5555
+   adb -s <TV_IP>:5555 install -r app/build/outputs/apk/debug/app-debug.apk
+   ```
+3. On the TV, set **Rox / Home** as the default Home app and allow **Display over other apps** so phone pairing prompts can appear.
+
+---
+
+## 3. Build & Deploy the Hybrid Rust TV Daemon (`tv-daemon/`, Recommended)
+
+1. Install Android cross-compile targets:
+   ```bash
+   rustup target add armv7-linux-androideabi aarch64-linux-android
+   ```
+2. Copy `tv-daemon/.cargo/config.toml.example` to `tv-daemon/.cargo/config.toml` and replace `<ANDROID_NDK>` with your NDK directory.
+3. Build both ARM ABIs:
+   ```bash
+   cd tv-daemon
+   cargo build --release --target armv7-linux-androideabi
+   cargo build --release --target aarch64-linux-android
+   ```
+4. Test locally without a TV (optional):
+   ```bash
+   cargo build --release
+   ./target/release/tvd --selftest
+   ```
+5. Put `tvd-armv7` (renamed from `target/armv7-linux-androideabi/release/tvd`), `tvd-aarch64` (from `target/aarch64-linux-android/release/tvd`), and `AtvHome-smart.apk` in the same folder as `scripts/deploy-tv-rust.sh`, then run:
+   ```bash
+   ./scripts/deploy-tv-rust.sh <TV_IP>:5555
+   ```
+   The script automatically checks `getprop ro.product.cpu.abi`, pushes the matching `tvd` binary to `/data/local/tmp/tvd`, runs `--selftest`, installs the launcher APK, restarts `PhoneService`, and prints the live `tvd` status.
+
+---
+
+## 4. Pair Your Phone(s)
+
+1. Make sure your phone and TV are on the same Wi-Fi network.
+2. Open **Rox Controller** on your phone.
+3. Tap **Find TV** (or enter `<TV_IP>` manually) → **Pair**.
+4. On the TV, press **Right → OK** on **Allow**.
+5. Repeat on additional phones (each phone gets its own private token and its own AI key slot).
+
+---
+
+## 5. Configure AI Providers (Optional)
+
+Go to **More → AI VOICE ASSISTANT → Provider**. Every key stays privately on that phone (`SharedPreferences`):
+
+| Provider | Default Fast Model | Default Smart Model | Key Prefix / Notes |
+|---|---|---|---|
+| **Google Gemini** | `gemini-3.1-flash-lite` | `gemini-3-flash-preview` | Best multilingual (English, Hinglish, Hindi, Punjabi) |
+| **OpenAI (GPT)** | `gpt-4o-mini` | `gpt-4o` | `sk-...` |
+| **Anthropic Claude** | `claude-haiku-4-5-20251001` | `claude-sonnet-4-5-20250929` | `sk-ant-...` |
+| **Groq (Llama Fast)** | `llama-3.1-8b-instant` | `llama-3.3-70b-versatile` | `gsk_...` (very fast inference) |
+| **OpenRouter** | `google/gemini-2.5-flash-lite` | `anthropic/claude-sonnet-4.5` | `sk-or-...` |
+| **Offline Local AI** | `qwen2.5:7b` | `qwen2.5:7b` | LAN Ollama / LM Studio / llama.cpp URL |
+| **Built-in Instant Only** | — | — | Zero API key, offline matcher only |
+
+### Setting up Offline Local AI (Ollama example)
+If your GPU/RAM rig can survive the joke popup:
+```bash
+OLLAMA_HOST=0.0.0.0:11434 ollama serve
+ollama pull qwen2.5:7b
+```
+Then set **Local URL** in the app to `http://<PC_LAN_IP>:11434/v1/chat/completions` and tap **Save**.
+
+---
+
+## 6. Hands-Free Wake Word (`"Hey Rox"` / `"Oye Rox"`)
+
+- Runs **only while the app is open and resumed** (no background battery drain).
+- Automatically ON in **Simple Mode** (shows a `Rox` badge in the top bar).
+- Toggleable in Full Mode under **More → AI VOICE ASSISTANT → Hands-free "Hey Rox" / "Oye Rox"**.
+- Grant Android's **Microphone** permission when prompted.
+
+---
+
+## 7. Customizing for Your Fork
+
+- **TV Inputs / HDMI labels:** Search for `CCTV Viewer (NVR)` in `phone-app/app/src/main/java/com/gabruus/tvremote/MainActivity.java` and `UiKit.java`.
+- **TV Channel list:** Edit or replace `phone-app/app/src/main/assets/fastway_channels.json` (`[{"num":1,"name":"...","genre":"..."}]`).
+- **About Me links:** Search for `openAboutSheet()` in `MainActivity.java`.
+- **App name / icon:** `phone-app/app/src/main/res/values/strings.xml` and `res/drawable/ic_launcher_*.xml`.
+
+---
+
+## Troubleshooting
+
+- **Phone says Offline / Can't reach TV:** Confirm both devices are on the same LAN/subnet, port `8080` is reachable, and the TV isn't in deep standby.
+- **`tvd` didn't start after deploy:** Check `adb -s <TV_IP>:5555 shell cat /data/local/tmp/tvd.log` and ensure `chmod 755 /data/local/tmp/tvd`. The launcher automatically falls back to pure Java on `:8080` if `tvd` cannot start.
+- **No sound on AI replies in Punjabi/Hindi:** Install the Google Speech Recognition & TTS voice packs for `pa-IN` / `hi-IN` on your phone (otherwise the app falls back to the phone default locale).
+- **Spotify plays search screen instead of auto-tapping track:** Make sure the updated `tv-launcher` / `tvd` is installed so `/api/play`, `/api/ui`, and `/api/tap` are active.
+- **App logs for bug reports (scrub tokens/keys first!):**
+  ```bash
+  adb logcat -d -s AndroidRuntime:E
+  adb -s <TV_IP>:5555 shell tail -n 30 /data/local/tmp/tvd.log
+  ```

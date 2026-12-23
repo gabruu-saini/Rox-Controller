@@ -1,15 +1,20 @@
 # Rox Controller
 
-A fast, lightweight smart Android TV remote, voice AI assistant (**Rox**), and hybrid Rust TV daemon.
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![CI](https://github.com/gabruu-saini/Rox-Controller/actions/workflows/ci.yml/badge.svg)](https://github.com/gabruu-saini/Rox-Controller/actions/workflows/ci.yml)
+[![Rust](https://img.shields.io/badge/tvd-Rust%20zero--crate-orange.svg)](tv-daemon/)
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-gabruu.saini-FFDD00?logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/gabruu.saini)
 
-- **Phone Remote (`phone-app/`):** Pure Java Android app with Material 3 Expressive + Dynamic Color (`~100 KB` R8 release APK). Includes Trackpad, D-Pad, `/dev/uhid` Mouse pointer, contextual Speak + Type bar, 446 offline Fastway channels with favorites, Simple Mode, TV Health & Quick Fixes, HDMI 3 CCTV Viewer (NVR) shortcut, and the **Rox** 2-tier voice AI assistant.
-- **Rust TV Daemon (`tv-daemon/`):** Zero-crate Rust HTTP/1.1 keep-alive server (`~298 KB` ARMv7 / `~407 KB` ARM64 stripped, `~2.6 MB` RSS) running natively on port `8080` for direct `/dev/input`, `/dev/uhid`, `/proc`, and XML screen-reading calls with zero JVM or ADB shell-pipe overhead.
-- **TV Launcher (`tv-launcher/`):** Android TV launcher with a hybrid `PhoneServer` supervisor (modified from [kulwantnagi/android-tv-makeover](https://github.com/kulwantnagi/android-tv-makeover), MIT licensed). Automatically proxies app-only routes behind `tvd` on loopback `127.0.0.1:8081` and falls back to pure Java on `:8080` if `tvd` is not deployed.
+A fast, open-source, ad-free smart Android TV remote, multi-provider voice AI assistant (**Rox**), and zero-crate hybrid Rust TV daemon — designed so anyone can use it as-is or fork it freely.
+
+- **Phone Remote (`phone-app/`):** Pure Java Android app with Material 3 Expressive + Dynamic Color (`~110 KB` R8 release APK). Trackpad, D-Pad, `/dev/uhid` Mouse pointer, contextual Speak + Type bar, 446 offline Fastway channels with favorites, Simple Mode, TV Health & Quick Fixes, HDMI 3 CCTV Viewer (NVR) shortcut, **Rox** multi-provider voice AI, and built-in **About Me** page.
+- **Rust TV Daemon (`tv-daemon/`):** Zero-crate Rust HTTP/1.1 keep-alive server (`298 KB` ARMv7 / `407 KB` ARM64 stripped, `2.6 MB` RSS) running natively on port `8080` for direct `/dev/input`, `/dev/uhid`, `/proc`, and XML screen-reading calls with zero JVM or ADB shell-pipe overhead.
+- **TV Launcher (`tv-launcher/`):** Android TV launcher with a hybrid `PhoneServer` supervisor (derived from [kulwantnagi/android-tv-makeover](https://github.com/kulwantnagi/android-tv-makeover), MIT). Proxies app-only routes behind `tvd` on loopback `127.0.0.1:8081` and automatically falls back to pure Java on `:8080` if `tvd` is absent.
 
 ## Architecture
 
 ```text
-Phone (Rox Controller, 100 KB APK)
+Phone (Rox Controller, ~110 KB APK)
   └── HTTP/1.1 Keep-Alive + TCP_NODELAY (:8080)
         └── tvd (Rust daemon, zero crates)
               ├── Native hot paths: /api/key, /api/mouse, /api/text,
@@ -21,65 +26,61 @@ Phone (Rox Controller, 100 KB APK)
                               deep links (/api/play), TV settings & fixes
 ```
 
-## Key Features
+## Multi-Provider AI (Bring Your Own Key — or Your Own RAM)
 
-- **2-Tier Rox Voice Assistant:**
-  - **Tier 0 (offline, `<5 ms`):** Apps, CCTV, Fastway channels, volume, mute, playback keys, sleep timer, and movie/bedtime routines.
-  - **Tier 1 (fast):** `gemini-3.1-flash-lite` (with fallback chain) for natural commands and typo tolerance.
-  - **Tier 2 (smart):** `gemini-3-flash-preview` for multi-step commands, follow-ups (6-turn memory), and ReAct TV screen reading (`/api/ui` + `/api/tap`).
-  - Multilingual understanding and TTS replies in **English, Hinglish, Hindi (`hi-IN`), and Punjabi (`pa-IN`)**.
-  - **Per-phone API keys:** Gemini API keys are stored privately per phone in `SharedPreferences` under **More → AI Voice Assistant** — never hardcoded in APKs or source code.
-- **Hands-Free Wake Word (`"Hey Rox"` / `"Oye Rox"`):**
-  - Runs only while the app is open and resumed (prefers on-device `SpeechRecognizer`).
-  - Automatically active in **Simple Mode** with a live `Rox` header badge; toggleable in Full Mode under **More → AI Voice Assistant**.
-- **Material 3 Expressive UI:** Dynamic Color palettes, spring-animated sliding capsule toggles (`SlidingSegView`), audio-reactive tonal `VoiceOrbView`, and `motionReduced` support.
-- **Fastway TV Support:** 446 offline channels (`phone-app/app/src/main/assets/fastway_channels.json`), favorites pinned at the top, Simple Mode channel browser, and unified `[ Channels | 123 | D-Pad ]` switcher.
+Every API key is stored **privately per phone** in `SharedPreferences` — never hardcoded in source files or APKs. Built-in instant commands work with zero API key.
 
-## Building
+| Provider | Fast Model | Smart Model | Notes |
+|---|---|---|---|
+| **Google Gemini** | `gemini-3.1-flash-lite` | `gemini-3-flash-preview` | Best multilingual (English, Hinglish, Hindi, Punjabi) |
+| **OpenAI (GPT)** | `gpt-4o-mini` | `gpt-4o` | Bring your `sk-...` key |
+| **Anthropic Claude** | `claude-haiku-4-5-20251001` | `claude-sonnet-4-5-20250929` | Bring your `sk-ant-...` key |
+| **Groq (Llama Fast)** | `llama-3.1-8b-instant` | `llama-3.3-70b-versatile` | Bring your `gsk_...` key |
+| **OpenRouter** | `google/gemini-2.5-flash-lite` | `anthropic/claude-sonnet-4.5` | Bring your `sk-or-...` key |
+| **Offline Local AI** | `qwen2.5:7b` (configurable) | `qwen2.5:7b` | Ollama / LM Studio / llama.cpp *(includes a respectful RAM-crisis meme popup)* |
+| **Built-in Instant Only** | — | — | Offline regex matcher (`<5 ms`), zero key required |
 
-### 1. Phone Remote (`phone-app/`)
+### Voice Features
+- **Hands-free wake word:** `"Hey Rox"` / `"Oye Rox"` (only while app is open & resumed; auto-ON in Simple Mode, toggleable in Full Mode).
+- **ReAct TV screen control:** Reads visible TV UI nodes (`/api/ui`), taps buttons (`/api/tap`), auto-taps top Spotify search matches, controls sleep timers/settings (`/api/settings`), keeps 6-turn memory, and speaks replies in **English, Hinglish, Hindi (`hi-IN`), and Punjabi (`pa-IN`)**.
+
+## Quick Start
+
+Full step-by-step setup (including fork customization, Ollama setup, and troubleshooting): **[docs/SETUP.md](docs/SETUP.md)**.
+
 ```bash
-cd phone-app
-./gradlew assembleRelease
-# Output: app/build/outputs/apk/release/app-release.apk
-```
+# 1. Phone remote
+cd phone-app && ./gradlew assembleRelease
 
-### 2. Rust TV Daemon (`tv-daemon/`)
-Install Rust Android targets (`rustup target add armv7-linux-androideabi aarch64-linux-android`), copy `tv-daemon/.cargo/config.toml.example` to `tv-daemon/.cargo/config.toml` with your Android NDK path, then:
-```bash
-cd tv-daemon
-cargo build --release --target armv7-linux-androideabi
-cargo build --release --target aarch64-linux-android
-```
+# 2. Rust TV daemon (optional, recommended)
+cd ../tv-daemon && cargo build --release && ./target/release/tvd --selftest
 
-Local desktop selftest (no TV needed):
-```bash
-cargo run --release -- --selftest
-```
+# 3. TV launcher
+cd ../tv-launcher && ./gradlew assembleDebug
 
-### 3. TV Launcher (`tv-launcher/`)
-Optionally copy `tv-launcher/personal.properties.example` to `tv-launcher/personal.properties`, then:
-```bash
-cd tv-launcher
-./gradlew assembleDebug
-# Output: app/build/outputs/apk/debug/app-debug.apk
-```
-
-### 4. Deploy to Android TV
-Copy `tvd-armv7`, `tvd-aarch64`, and `AtvHome-smart.apk` into the same directory as `scripts/deploy-tv-rust.sh` and run:
-```bash
+# 4. Deploy TV launcher + matching ARMv7/ARM64 tvd binary
 ./scripts/deploy-tv-rust.sh <TV_IP>:5555
 ```
-The script detects `ro.product.cpu.abi`, pushes the matching `tvd` binary to `/data/local/tmp/tvd`, runs `--selftest`, installs `AtvHome-smart.apk`, restarts `PhoneService`, and checks the live daemon log.
 
-## Security Notes
+## Contributing, Bugs & Security
 
-- Every endpoint except `/`, `/index.html`, `/icon.png`, `/favicon.ico`, `/api/pair`, and `/api/pair/status` requires a paired `X-Token` (or `?t=`).
-- Both `tvd` and `PhoneServer` reject non-IP `Host` headers to prevent DNS rebinding.
-- Loopback `/internal/*` routes require a constant-time-checked `X-Tvd-Secret`.
-- `POST /api/key`, `POST /api/text`, and `POST /api/tap` sanitize printable ASCII / bounds without shell interpolation.
-- Reboot commands always require explicit confirmation on the phone.
+- **Bug reports & feature requests:** [Open an issue](https://github.com/gabruu-saini/Rox-Controller/issues/new/choose)
+- **Contributing guide:** [CONTRIBUTING.md](CONTRIBUTING.md)
+- **Code of Conduct:** [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
+- **Security policy:** [SECURITY.md](SECURITY.md)
+- **Changelog:** [CHANGELOG.md](CHANGELOG.md)
 
-## Credits
+## Creator & Support
 
-- `tv-launcher/` is based on [kulwantnagi/android-tv-makeover](https://github.com/kulwantnagi/android-tv-makeover) (MIT License — see [tv-launcher/LICENSE](tv-launcher/LICENSE)).
+Built by **Ashween Singh Saini (`Gabruu.Saini` · Rox Designs)** — Computer Science student, Rust systems builder & security researcher from Punjab, India.
+
+- **Website:** [gabruu-saini.online](https://gabruu-saini.online)
+- **GitHub:** [@gabruu-saini](https://github.com/gabruu-saini)
+- **Instagram:** [@gabruu.saini](https://instagram.com/gabruu.saini)
+- **Buy Me a Coffee:** [buymeacoffee.com/gabruu.saini](https://buymeacoffee.com/gabruu.saini)
+
+## License & Third-Party Notices
+
+Licensed under the **[MIT License](LICENSE)** — Copyright (c) 2026 **Ashween Singh Saini (Gabruu.Saini) / Rox Designs**.
+
+- `tv-launcher/` is derived from [kulwantnagi/android-tv-makeover](https://github.com/kulwantnagi/android-tv-makeover) (MIT License — Copyright (c) 2026 Kulwant Nagi; original notice preserved in [tv-launcher/LICENSE](tv-launcher/LICENSE)).

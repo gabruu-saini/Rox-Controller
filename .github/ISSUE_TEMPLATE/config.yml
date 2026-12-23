@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Setup & Troubleshooting Guide
+    url: https://github.com/gabruu-saini/Rox-Controller/blob/main/docs/SETUP.md
+    about: Step-by-step setup for phone remote, Rust tvd daemon, TV launcher, and AI providers.
+  - name: Security Vulnerability Report
+    url: https://github.com/gabruu-saini/Rox-Controller/blob/main/SECURITY.md
+    about: Please do not file public issues for security vulnerabilities.

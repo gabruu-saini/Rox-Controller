@@ -163,11 +163,17 @@ public final class MainActivity extends Activity {
     private boolean audioPermAsked;
     private boolean activityResumed;
     private boolean aiMicActive;
-    private String geminiKey = "";
+    private String aiProvider = AiAssistant.PROV_GEMINI;
+    private String aiLocalUrl = "http://192.168.1.100:11434/v1/chat/completions";
+    private int ramMemeIdx;
     private WakeWordEngine wakeEngine;
     private SpeechRecognizer inlineSr;
     private final JSONArray aiHistory = new JSONArray();
     private TextView aiStatusText;
+    private TextView aiProviderBtn;
+    private EditText aiKeyInput;
+    private EditText aiLocalUrlInput;
+    private EditText aiModelInput;
     private TextView aiDialogUser;
     private TextView aiDialogReply;
     private TextView aiStepsText;
@@ -317,7 +323,13 @@ public final class MainActivity extends Activity {
         hapticsEnabled = prefs.getBoolean("haptics", true);
         aiTtsEnabled = prefs.getBoolean("ai_tts", true);
         wakeEnabledFull = prefs.getBoolean("wake_full", false);
-        geminiKey = prefs.getString("gemini_key", "");
+        // Migrate legacy Gemini key seamlessly into per-provider storage
+        String legacyGemini = prefs.getString("gemini_key", "");
+        if (!legacyGemini.isEmpty() && !prefs.contains("ai_key_gemini")) {
+            prefs.edit().putString("ai_key_gemini", legacyGemini).apply();
+        }
+        aiProvider = prefs.getString("ai_provider", AiAssistant.PROV_GEMINI);
+        aiLocalUrl = prefs.getString("ai_local_url", "http://192.168.1.100:11434/v1/chat/completions");
         simpleMode = prefs.getBoolean("simple_mode", false);
         padMode = prefs.contains("pad_mode") ? prefs.getInt("pad_mode", 0)
                 : (prefs.getBoolean("use_dpad", false) ? 1 : 0);
@@ -1862,7 +1874,7 @@ public final class MainActivity extends Activity {
         raLp.topMargin = dp(2);
         box.addView(runningAppsBox, raLp);
 
-        // AI Voice Assistant settings (key stays privately in SharedPreferences, never in APK)
+        // Multi-provider AI Voice Assistant settings (keys stay privately in SharedPreferences, never in APK)
         TextView aiTitle = sectionLabel("AI VOICE ASSISTANT");
         aiTitle.setPadding(dp(4), dp(22), 0, dp(8));
         box.addView(aiTitle);
@@ -1873,42 +1885,92 @@ public final class MainActivity extends Activity {
         aiCard.setPadding(dp(16), dp(14), dp(16), dp(14));
 
         aiStatusText = new TextView(this);
-        updateAiStatusLabel();
         aiStatusText.setTextColor(colors.onSurfaceVariant);
         aiStatusText.setTextSize(12.5f);
         aiStatusText.setLineSpacing(dp(2), 1.05f);
         aiCard.addView(aiStatusText);
 
+        // Provider selector pill
+        aiProviderBtn = pillButton("", colors.surfaceHigh, colors.onSurface, 14, 10);
+        aiProviderBtn.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+        aiProviderBtn.setOnClickListener(v -> showAiProviderDialog());
+        LinearLayout.LayoutParams pvLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42));
+        pvLp.topMargin = dp(10);
+        aiCard.addView(aiProviderBtn, pvLp);
+
+        // Local server URL input (shown only for Offline Local AI / Ollama)
+        aiLocalUrlInput = new EditText(this);
+        aiLocalUrlInput.setHint("http://192.168.1.100:11434/v1/chat/completions");
+        aiLocalUrlInput.setHintTextColor(colors.onSurfaceMuted);
+        aiLocalUrlInput.setTextColor(colors.onSurface);
+        aiLocalUrlInput.setTextSize(13f);
+        aiLocalUrlInput.setSingleLine(true);
+        aiLocalUrlInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        aiLocalUrlInput.setBackground(UiKit.outlined(this, colors.surfaceLow, 99, colors.outlineVariant, 1));
+        aiLocalUrlInput.setPadding(dp(14), dp(9), dp(14), dp(9));
+        LinearLayout.LayoutParams luLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42));
+        luLp.topMargin = dp(8);
+        aiCard.addView(aiLocalUrlInput, luLp);
+
+        // Optional model override input
+        aiModelInput = new EditText(this);
+        aiModelInput.setHintTextColor(colors.onSurfaceMuted);
+        aiModelInput.setTextColor(colors.onSurface);
+        aiModelInput.setTextSize(13f);
+        aiModelInput.setSingleLine(true);
+        aiModelInput.setBackground(UiKit.outlined(this, colors.surfaceLow, 99, colors.outlineVariant, 1));
+        aiModelInput.setPadding(dp(14), dp(9), dp(14), dp(9));
+        LinearLayout.LayoutParams mmLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42));
+        mmLp.topMargin = dp(8);
+        aiCard.addView(aiModelInput, mmLp);
+
         LinearLayout keyRow = new LinearLayout(this);
         keyRow.setOrientation(LinearLayout.HORIZONTAL);
-        keyRow.setPadding(0, dp(10), 0, 0);
-        EditText keyInput = new EditText(this);
-        keyInput.setHint("Paste Gemini API key…");
-        keyInput.setHintTextColor(colors.onSurfaceMuted);
-        keyInput.setTextColor(colors.onSurface);
-        keyInput.setTextSize(13.5f);
-        keyInput.setSingleLine(true);
-        keyInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        keyInput.setBackground(UiKit.outlined(this, colors.surfaceLow, 99, colors.outlineVariant, 1));
-        keyInput.setPadding(dp(14), dp(9), dp(14), dp(9));
-        keyRow.addView(keyInput, new LinearLayout.LayoutParams(0, dp(42), 1f));
+        keyRow.setPadding(0, dp(8), 0, 0);
+        aiKeyInput = new EditText(this);
+        aiKeyInput.setHintTextColor(colors.onSurfaceMuted);
+        aiKeyInput.setTextColor(colors.onSurface);
+        aiKeyInput.setTextSize(13.5f);
+        aiKeyInput.setSingleLine(true);
+        aiKeyInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        aiKeyInput.setBackground(UiKit.outlined(this, colors.surfaceLow, 99, colors.outlineVariant, 1));
+        aiKeyInput.setPadding(dp(14), dp(9), dp(14), dp(9));
+        keyRow.addView(aiKeyInput, new LinearLayout.LayoutParams(0, dp(42), 1f));
 
         TextView saveKey = pillButton("Save", colors.primary, colors.onPrimary, 14, 9);
         saveKey.setGravity(Gravity.CENTER);
         saveKey.setOnClickListener(v -> {
-            String k = keyInput.getText().toString().trim();
-            geminiKey = k;
-            if (k.isEmpty()) prefs.edit().remove("gemini_key").apply();
-            else prefs.edit().putString("gemini_key", k).apply();
-            keyInput.setText("");
-            updateAiStatusLabel();
+            AiAssistant.ProviderMeta meta = AiAssistant.metaFor(aiProvider);
+            SharedPreferences.Editor ed = prefs.edit();
+            String k = aiKeyInput.getText().toString().trim();
+            if (!AiAssistant.PROV_NONE.equals(aiProvider)) {
+                if (k.isEmpty()) ed.remove("ai_key_" + aiProvider);
+                else ed.putString("ai_key_" + aiProvider, k);
+                if (AiAssistant.PROV_GEMINI.equals(aiProvider)) {
+                    if (k.isEmpty()) ed.remove("gemini_key");
+                    else ed.putString("gemini_key", k);
+                }
+            }
+            String m = aiModelInput.getText().toString().trim();
+            if (m.isEmpty()) ed.remove("ai_model_" + aiProvider);
+            else ed.putString("ai_model_" + aiProvider, m);
+            if (meta.isLocal) {
+                String u = aiLocalUrlInput.getText().toString().trim();
+                aiLocalUrl = u.isEmpty() ? "http://192.168.1.100:11434/v1/chat/completions" : u;
+                ed.putString("ai_local_url", aiLocalUrl);
+            }
+            ed.apply();
+            aiKeyInput.setText("");
+            refreshAiSettingsUi();
             UiKit.haptic(this, hapticsEnabled, true);
-            toast(k.isEmpty() ? "Cleared Gemini key" : "Gemini AI key saved");
+            toast(meta.label + " settings saved");
         });
         LinearLayout.LayoutParams skLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(42));
         skLp.leftMargin = dp(8);
         keyRow.addView(saveKey, skLp);
         aiCard.addView(keyRow);
+
+        refreshAiSettingsUi();
 
         TextView openAiBtn = pillButton("Open AI Assistant", colors.secondaryContainer, colors.onSecondaryContainer, 14, 10);
         openAiBtn.setGravity(Gravity.CENTER);
@@ -2062,6 +2124,46 @@ public final class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         hLp.topMargin = dp(2);
         box.addView(hCard, hLp);
+
+        // About & Open Source section
+        TextView aboutTitle = sectionLabel("ABOUT & OPEN SOURCE");
+        aboutTitle.setPadding(dp(4), dp(22), 0, dp(8));
+        box.addView(aboutTitle);
+
+        LinearLayout aboutCard = new LinearLayout(this);
+        aboutCard.setOrientation(LinearLayout.VERTICAL);
+        aboutCard.setBackground(UiKit.shapeRadii(this, colors.surfaceContainer, 22, 22));
+        aboutCard.setPadding(dp(16), dp(14), dp(16), dp(14));
+
+        TextView abHead = new TextView(this);
+        abHead.setText("Rox Controller v2.1.0");
+        abHead.setTextColor(colors.onSurface);
+        abHead.setTextSize(15.5f);
+        abHead.setTypeface(UiKit.sansBold());
+        aboutCard.addView(abHead);
+
+        TextView abSub = new TextView(this);
+        abSub.setText("Open source (MIT) by Ashween Singh Saini (Gabruu.Saini) · Fork, contribute, or report bugs on GitHub.");
+        abSub.setTextColor(colors.onSurfaceVariant);
+        abSub.setTextSize(12.5f);
+        abSub.setPadding(0, dp(3), 0, 0);
+        aboutCard.addView(abSub);
+
+        LinearLayout abRow = new LinearLayout(this);
+        abRow.setOrientation(LinearLayout.HORIZONTAL);
+        abRow.setPadding(0, dp(10), 0, 0);
+        TextView abPageBtn = pillButton("About Me", colors.secondaryContainer, colors.onSecondaryContainer, 14, 10);
+        abPageBtn.setGravity(Gravity.CENTER);
+        abPageBtn.setOnClickListener(v -> openAboutSheet());
+        TextView abCoffeeBtn = pillButton("Buy Me a Coffee", colors.primaryContainer, colors.onPrimaryContainer, 14, 10);
+        abCoffeeBtn.setGravity(Gravity.CENTER);
+        abCoffeeBtn.setOnClickListener(v -> openExternalUrl("https://buymeacoffee.com/gabruu.saini"));
+        LinearLayout.LayoutParams ab1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        ab1.rightMargin = dp(8);
+        abRow.addView(abPageBtn, ab1);
+        abRow.addView(abCoffeeBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f));
+        aboutCard.addView(abRow);
+        box.addView(aboutCard);
 
         TextView unpairBtn = pillButton("Unpair this phone", colors.errorContainer, colors.error, 16, 14);
         unpairBtn.setGravity(Gravity.CENTER);
@@ -4193,12 +4295,228 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private AiAssistant.Config currentAiConfig() {
+        String k = prefs.getString("ai_key_" + aiProvider, "");
+        if (k.isEmpty() && AiAssistant.PROV_GEMINI.equals(aiProvider)) {
+            k = prefs.getString("gemini_key", "");
+        }
+        String model = prefs.getString("ai_model_" + aiProvider, "");
+        return new AiAssistant.Config(aiProvider, k, model, aiLocalUrl);
+    }
+
+    private void refreshAiSettingsUi() {
+        AiAssistant.ProviderMeta meta = AiAssistant.metaFor(aiProvider);
+        AiAssistant.Config cfg = currentAiConfig();
+        if (aiProviderBtn != null) {
+            aiProviderBtn.setText("Provider: " + meta.label + "  ▾");
+        }
+        if (aiLocalUrlInput != null) {
+            aiLocalUrlInput.setVisibility(meta.isLocal ? View.VISIBLE : View.GONE);
+            aiLocalUrlInput.setText(aiLocalUrl);
+        }
+        if (aiModelInput != null) {
+            boolean showModel = !AiAssistant.PROV_NONE.equals(aiProvider);
+            aiModelInput.setVisibility(showModel ? View.VISIBLE : View.GONE);
+            aiModelInput.setHint("Model override (default: " + meta.defaultModelFast + ")");
+            aiModelInput.setText(prefs.getString("ai_model_" + aiProvider, ""));
+        }
+        if (aiKeyInput != null) {
+            boolean showKey = !AiAssistant.PROV_NONE.equals(aiProvider);
+            ((View) aiKeyInput.getParent()).setVisibility(showKey ? View.VISIBLE : View.GONE);
+            aiKeyInput.setHint(cfg.apiKey.isEmpty() ? meta.keyHint : "Saved (paste new key to replace, or empty + Save to clear)");
+        }
+        updateAiStatusLabel();
+    }
+
+    private void showAiProviderDialog() {
+        String[] labels = new String[AiAssistant.PROVIDERS.length];
+        int checked = 0;
+        for (int i = 0; i < AiAssistant.PROVIDERS.length; i++) {
+            labels[i] = AiAssistant.PROVIDERS[i].label;
+            if (AiAssistant.PROVIDERS[i].id.equals(aiProvider)) checked = i;
+        }
+        final String prevProvider = aiProvider;
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Choose AI Provider")
+                .setSingleChoiceItems(labels, checked, (d, which) -> {
+                    String chosen = AiAssistant.PROVIDERS[which].id;
+                    d.dismiss();
+                    if (AiAssistant.PROV_OLLAMA.equals(chosen)) {
+                        showRamMemeDialog(prevProvider);
+                    } else {
+                        aiProvider = chosen;
+                        prefs.edit().putString("ai_provider", chosen).apply();
+                        refreshAiSettingsUi();
+                        UiKit.haptic(this, hapticsEnabled, false);
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void showRamMemeDialog(String fallbackProvider) {
+        String[] memes = {
+            "Whoa there, Jeff Bezos.\n\nRunning an offline local LLM?! Did you refinance your house for 64 GB of DDR5 or sell a kidney for VRAM?\n\nMake sure your PC/Mac rig is awake on Wi-Fi.",
+            "Respect to the 1%.\n\nOnly people who survived the RAM price apocalypse with 128 GB unified memory tap \"Offline Local AI\".\n\nEnter your Ollama / LM Studio URL below.",
+            "Downloading more RAM from downloadmoreram.com…\n\nJust kidding, Chrome already ate 94% of it. Good luck hosting Llama just to turn TV volume to 12!",
+            "POV: You spent ₹40,000 extra on RAM so Rox can say \"Opening YouTube\" completely offline.\n\nGPU fans preparing for takeoff in 3… 2… 1…",
+            "Local AI unlocked!\n\nCurrent status: flexing VRAM on the group chat while your electricity meter spins like a fidget spinner.\n\nPlug in your LAN Ollama / llama.cpp URL below."
+        };
+        String joke = memes[ramMemeIdx % memes.length];
+        ramMemeIdx++;
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Big Money RAM Alert")
+                .setMessage(joke)
+                .setNegativeButton("I'm broke, use Cloud AI", (d, w) -> {
+                    aiProvider = AiAssistant.PROV_OLLAMA.equals(fallbackProvider) ? AiAssistant.PROV_GEMINI : fallbackProvider;
+                    prefs.edit().putString("ai_provider", aiProvider).apply();
+                    refreshAiSettingsUi();
+                })
+                .setPositiveButton("My RAM can handle it", (d, w) -> {
+                    aiProvider = AiAssistant.PROV_OLLAMA;
+                    prefs.edit().putString("ai_provider", aiProvider).apply();
+                    refreshAiSettingsUi();
+                    UiKit.haptic(this, hapticsEnabled, true);
+                })
+                .show();
+    }
+
+    private void openExternalUrl(String url) {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+        } catch (Exception e) {
+            toast("Couldn't open link: " + url);
+        }
+    }
+
+    private void openAboutSheet() {
+        UiKit.haptic(this, hapticsEnabled, false);
+        Dialog d = new Dialog(this, android.R.style.Theme_DeviceDefault_NoActionBar);
+        Window w = d.getWindow();
+        if (w != null) {
+            w.setBackgroundDrawableResource(android.R.color.transparent);
+            w.setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT);
+        }
+        FrameLayout scrim = new FrameLayout(this);
+        scrim.setBackgroundColor(0xA6000000);
+        scrim.setPadding(dp(12), dp(12), dp(12), Math.max(dp(20), lastInsetBottom + dp(10)));
+        scrim.setOnClickListener(v -> d.dismiss());
+
+        LinearLayout sheet = new LinearLayout(this);
+        sheet.setOrientation(LinearLayout.VERTICAL);
+        sheet.setBackground(UiKit.shape(this, colors.surfaceLow, 28));
+        sheet.setPadding(dp(18), dp(18), dp(18), dp(18));
+        sheet.setClickable(true);
+
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout tBox = new LinearLayout(this);
+        tBox.setOrientation(LinearLayout.VERTICAL);
+        TextView title = new TextView(this);
+        title.setText("Ashween Singh Saini");
+        title.setTextColor(colors.onSurface);
+        title.setTextSize(20);
+        title.setTypeface(UiKit.sansBold());
+        TextView sub = new TextView(this);
+        sub.setText("Gabruu.Saini · Rox Designs · Punjab, India");
+        sub.setTextColor(colors.primary);
+        sub.setTextSize(12.5f);
+        sub.setTypeface(UiKit.sansMedium());
+        tBox.addView(title);
+        tBox.addView(sub);
+        head.addView(tBox, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        FrameLayout closeBtn = new FrameLayout(this);
+        closeBtn.setBackground(UiKit.ripple(this, colors.surfaceHigh, 18, 0x26FFFFFF));
+        closeBtn.addView(new UiKit.IconView(this, UiKit.IconView.CLOSE, colors.onSurfaceVariant),
+                new FrameLayout.LayoutParams(dp(15), dp(15), Gravity.CENTER));
+        closeBtn.setOnClickListener(v -> d.dismiss());
+        head.addView(closeBtn, new LinearLayout.LayoutParams(dp(36), dp(36)));
+        sheet.addView(head);
+
+        TextView bio = new TextView(this);
+        bio.setText("Computer Science student, Rust systems builder & security researcher. Built Rox Controller to be fast, private, ad-free, and fork-ready for everyone.");
+        bio.setTextColor(colors.onSurfaceVariant);
+        bio.setTextSize(13.5f);
+        bio.setLineSpacing(dp(2), 1.08f);
+        bio.setPadding(0, dp(10), 0, dp(12));
+        sheet.addView(bio);
+
+        String[][] links = {
+            {"Website", "gabruu-saini.online", "https://gabruu-saini.online", "0"},
+            {"GitHub", "github.com/gabruu-saini", "https://github.com/gabruu-saini", "0"},
+            {"Instagram", "@gabruu.saini", "https://instagram.com/gabruu.saini", "0"},
+            {"Buy Me a Coffee", "buymeacoffee.com/gabruu.saini", "https://buymeacoffee.com/gabruu.saini", "1"},
+            {"Source Code & Fork", "Rox-Controller on GitHub", "https://github.com/gabruu-saini/Rox-Controller", "0"},
+            {"Report a Bug", "Open an issue on GitHub", "https://github.com/gabruu-saini/Rox-Controller/issues/new/choose", "0"},
+        };
+        for (int i = 0; i < links.length; i++) {
+            final String url = links[i][2];
+            boolean highlight = "1".equals(links[i][3]);
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setBackground(UiKit.ripple(this, highlight ? colors.primaryContainer : colors.surfaceContainer, 18, 0x26FFFFFF));
+            row.setPadding(dp(15), dp(12), dp(15), dp(12));
+
+            LinearLayout lText = new LinearLayout(this);
+            lText.setOrientation(LinearLayout.VERTICAL);
+            TextView lbl = new TextView(this);
+            lbl.setText(links[i][0]);
+            lbl.setTextColor(highlight ? colors.onPrimaryContainer : colors.onSurface);
+            lbl.setTextSize(14.5f);
+            lbl.setTypeface(UiKit.sansBold());
+            TextView hint = new TextView(this);
+            hint.setText(links[i][1]);
+            hint.setTextColor(highlight ? colors.onPrimaryContainer : colors.onSurfaceVariant);
+            hint.setTextSize(12f);
+            lText.addView(lbl);
+            lText.addView(hint);
+            row.addView(lText, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            TextView arrow = new TextView(this);
+            arrow.setText("↗");
+            arrow.setTextColor(highlight ? colors.onPrimaryContainer : colors.onSurfaceVariant);
+            arrow.setTextSize(16f);
+            arrow.setTypeface(UiKit.sansBold());
+            row.addView(arrow);
+
+            row.setOnClickListener(v -> openExternalUrl(url));
+            UiKit.attachExpressivePress(row);
+            LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (i > 0) rLp.topMargin = dp(7);
+            sheet.addView(row, rLp);
+        }
+
+        TextView foot = new TextView(this);
+        foot.setText("Rox Controller v2.1.0 · MIT License © 2026 Ashween Singh Saini (Gabruu.Saini). TV launcher based on kulwantnagi/android-tv-makeover (MIT).");
+        foot.setTextColor(colors.onSurfaceMuted);
+        foot.setTextSize(11f);
+        foot.setGravity(Gravity.CENTER);
+        foot.setPadding(dp(4), dp(14), dp(4), 0);
+        sheet.addView(foot);
+
+        scrim.addView(sheet, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
+        d.setContentView(scrim);
+        d.show();
+        UiKit.jellyEnter(sheet, 0, 28f);
+    }
+
     private void updateAiStatusLabel() {
         if (aiStatusText == null) return;
-        if (geminiKey != null && !geminiKey.isEmpty()) {
-            aiStatusText.setText("2-tier Gemini AI active ✓ — Flash-Lite for fast replies, Flash for multi-step & TV screen control in English, Hindi, Hinglish & Punjabi. Key stored only on this phone.");
+        AiAssistant.ProviderMeta meta = AiAssistant.metaFor(aiProvider);
+        AiAssistant.Config cfg = currentAiConfig();
+        if (AiAssistant.PROV_NONE.equals(aiProvider)) {
+            aiStatusText.setText("Built-in instant matcher only (apps, CCTV, channels, volume, sleep timer, routines). No API key or RAM flexing required.");
+        } else if (meta.isLocal) {
+            aiStatusText.setText("Offline Local AI active ✓ — point to your LAN Ollama / LM Studio / llama.cpp endpoint. Zero cloud fees, maximum RAM consumption.");
+        } else if (cfg.isReady()) {
+            aiStatusText.setText(meta.label + " active ✓ — English, Hindi, Hinglish, Punjabi & TV screen control. Key stored only on this phone.");
         } else {
-            aiStatusText.setText("Instant offline mode active (apps, CCTV, channels, volume, sleep timer, routines). Add a Gemini key for full smart TV control & Punjabi/Hindi AI.");
+            aiStatusText.setText("Instant offline mode active. Add your " + meta.label + " API key below (stays privately on this phone).");
         }
     }
 
@@ -4268,7 +4586,8 @@ public final class MainActivity extends Activity {
         title.setTypeface(UiKit.sansBold());
         head.addView(title);
 
-        TextView tierBadge = pillButton(geminiKey.isEmpty() ? "Offline" : "Smart TV",
+        AiAssistant.Config aiCfgInit = currentAiConfig();
+        TextView tierBadge = pillButton(aiCfgInit.isReady() ? AiAssistant.metaFor(aiCfgInit.provider).shortLabel : "Offline",
                 colors.secondaryContainer, colors.onSecondaryContainer, 10, 4);
         tierBadge.setTextSize(11);
         LinearLayout.LayoutParams tbLp = new LinearLayout.LayoutParams(
@@ -4283,7 +4602,7 @@ public final class MainActivity extends Activity {
         clearBtn.setOnClickListener(v -> {
             while (aiHistory.length() > 0) aiHistory.remove(0);
             if (aiDialogUser != null) aiDialogUser.setText("Say \"Hey Rox\" or tap the orb to speak");
-            if (aiDialogReply != null) aiDialogReply.setText(geminiKey.isEmpty()
+            if (aiDialogReply != null) aiDialogReply.setText(!currentAiConfig().isReady()
                     ? "Offline mode ready." : "Memory cleared. Ready for Punjabi, Hindi, Hinglish or English.");
             if (aiStepsText != null) aiStepsText.setVisibility(View.GONE);
             if (aiOrb != null) aiOrb.setState(VoiceOrbView.IDLE);
@@ -4328,8 +4647,8 @@ public final class MainActivity extends Activity {
         aiDialogUser.setTextColor(colors.onSurfaceVariant);
         aiDialogUser.setTextSize(13f);
         aiDialogReply = new TextView(this);
-        aiDialogReply.setText(geminiKey.isEmpty()
-                ? "Instant commands ready (add a Gemini key in More for full smart TV control)."
+        aiDialogReply.setText(!currentAiConfig().isReady()
+                ? "Instant commands ready (pick an AI provider in More for full smart TV control)."
                 : "Ready to control the TV.");
         aiDialogReply.setTextColor(colors.onSurface);
         aiDialogReply.setTextSize(15.5f);
@@ -4571,7 +4890,7 @@ public final class MainActivity extends Activity {
         ensureChannelsLoaded();
         List<AiAssistant.ChannelRef> refs = new ArrayList<>(fastwayChannels.size());
         for (TvChannel c : fastwayChannels) refs.add(new AiAssistant.ChannelRef(c.num, c.name, c.genre));
-        final String keySnapshot = geminiKey;
+        final AiAssistant.Config aiCfg = currentAiConfig();
         final boolean fwSnapshot = fastwayActive;
         final String nowTxt = nowTitle != null && nowTitle.getText() != null ? nowTitle.getText().toString() : "";
         final String stateSummary = "vol=" + (lastVol >= 0 ? lastVol : "?") + "/" + volMax
@@ -4587,16 +4906,16 @@ public final class MainActivity extends Activity {
             StringBuilder stepsLog = new StringBuilder();
 
             for (int loop = 0; loop < 3; loop++) {
-                AiAssistant.Plan plan = AiAssistant.plan(text, keySnapshot, refs, fwSnapshot, stateSummary, histSnapshot, screenObs);
+                AiAssistant.Plan plan = AiAssistant.plan(text, aiCfg, refs, fwSnapshot, stateSummary, histSnapshot, screenObs);
                 lastPlan = plan;
                 finalLang = plan.lang;
                 if (plan.fromAi) {
-                    appendStep(stepsLog, plan.usedTier2 ? "Flash" : "Flash-Lite");
+                    appendStep(stepsLog, plan.modelBadge.isEmpty() ? (plan.usedTier2 ? "Smart AI" : "Fast AI") : plan.modelBadge);
                     setAiStepStatus(stepsLog.toString());
                 }
-                ExecOutcome out = executeAiActions(plan, stepsLog, keySnapshot);
+                ExecOutcome out = executeAiActions(plan, stepsLog, aiCfg.isReady() ? "1" : "");
                 finalReply = out.reply;
-                if (out.nextScreenObs != null && loop < 2 && !keySnapshot.isEmpty()) {
+                if (out.nextScreenObs != null && loop < 2 && aiCfg.isReady()) {
                     screenObs = out.nextScreenObs;
                     appendStep(stepsLog, "Reading TV screen…");
                     setAiStepStatus(stepsLog.toString());

@@ -1,0 +1,73 @@
+name: Bug Report
+description: Report a crash, latency regression, TV command issue, or UI bug.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug in **Rox Controller**!
+        Before submitting, double-check you're not pasting any **API keys, pairing tokens, or personal IPs**.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected component
+      options:
+        - phone-app (Android remote)
+        - tv-daemon (Rust tvd)
+        - tv-launcher (Android TV launcher)
+        - scripts/deploy-tv-rust.sh
+        - docs / CI
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Device, OS & versions
+      placeholder: "e.g., Nothing Phone (3a) Pro (Android 17), MiTV4I (Android 9, armeabi-v7a), Rox Controller v2.1.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: ai_provider
+    attributes:
+      label: AI provider (if AI-related)
+      options:
+        - Not AI-related
+        - Built-in Instant Commands Only
+        - Google Gemini
+        - OpenAI (GPT)
+        - Anthropic Claude
+        - Groq (Llama)
+        - OpenRouter
+        - Offline Local AI (Ollama / LM Studio)
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open ...
+        2. Tap ...
+        3. See error ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs. actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs (scrub tokens/keys first!)
+      render: shell
+      placeholder: "adb logcat -d -s AndroidRuntime:E  or  tail -n 30 /data/local/tmp/tvd.log"
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Pre-submit checklist
+      options:
+        - label: I removed all API keys, tokens, and personal credentials from logs above.
+          required: true
+        - label: I checked existing issues for duplicates.
+          required: true

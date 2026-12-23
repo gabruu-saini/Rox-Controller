@@ -1,0 +1,18 @@
+# Changelog
+
+All notable changes to **Rox Controller** are documented here.
+
+## [2.1.0] - 2026-12-23
+### Added
+- **Multi-provider AI support** in `phone-app/`: Google Gemini, OpenAI (GPT), Anthropic Claude, Groq (Llama), OpenRouter, **Offline Local AI** (Ollama / LM Studio / llama.cpp), and Built-in Instant Commands Only.
+- Per-provider API keys and optional model overrides stored privately in `SharedPreferences` (with seamless migration of legacy `gemini_key`).
+- Playful **Big Money RAM Alert** meme popup when switching to Offline Local AI.
+- **About Me** page inside the app (`More → ABOUT & OPEN SOURCE`) linking to Website, GitHub, Instagram, Buy Me a Coffee, Source Code, and Bug Reports.
+- Full open-source repository setup: MIT `LICENSE`, `docs/SETUP.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `.github/FUNDING.yml`, issue/PR templates, and GitHub Actions CI.
+
+## [2.0.0] - 2026-12-23
+### Added
+- **Rox 2-tier voice AI agent** with ReAct TV screen reading (`/api/ui`, `/api/tap`), settings control (`/api/settings`), 6-turn memory, movie/bedtime routines, and multilingual TTS (English, Hinglish, Hindi, Punjabi).
+- **Hands-free in-app wake word** (`"Hey Rox"` / `"Oye Rox"`) — auto-ON in Simple Mode, toggleable in Full Mode.
+- **Sliding capsule toggles** (`SlidingSegView`) and audio-reactive tonal **`VoiceOrbView`**.
+- **Zero-crate Rust TV daemon (`tvd`)** (`298 KB` ARMv7 / `407 KB` ARM64, `2.6 MB` RSS) with hybrid `PhoneServer` supervisor and automatic pure-Java fallback.

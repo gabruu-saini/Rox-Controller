@@ -1,0 +1,32 @@
+name: Feature Request
+description: Suggest an improvement, new AI provider, TV shortcut, or UI enhancement.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - phone-app (Android remote)
+        - tv-daemon (Rust tvd)
+        - tv-launcher (Android TV launcher)
+        - General / Docs
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered (optional)
