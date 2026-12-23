@@ -4323,7 +4323,7 @@ public final class MainActivity extends Activity {
         if (aiKeyInput != null) {
             boolean showKey = !AiAssistant.PROV_NONE.equals(aiProvider);
             ((View) aiKeyInput.getParent()).setVisibility(showKey ? View.VISIBLE : View.GONE);
-            aiKeyInput.setHint(cfg.apiKey.isEmpty() ? meta.keyHint : "Saved (paste new key to replace, or empty + Save to clear)");
+            aiKeyInput.setHint(cfg.apiKey.isEmpty() ? meta.keyHint : "Key saved (paste to replace)");
         }
         updateAiStatusLabel();
     }
