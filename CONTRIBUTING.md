@@ -32,7 +32,7 @@ Thanks for contributing to **Rox Controller**! Everything is kept lightweight, f
 
 ## Adding a New AI Provider
 
-All AI providers live in `phone-app/app/src/main/java/com/gabruus/tvremote/AiAssistant.java`. Add a `ProviderMeta` entry in `PROVIDERS` and wire it in `plan()` (OpenAI-compatible endpoints reuse `callOpenAiCompat()`). Never hardcode API keys or ship default keys.
+All AI providers live in `phone-app/app/src/main/java/com/rox/controller/AiAssistant.java`. Add a `ProviderMeta` entry in `PROVIDERS` and wire it in `plan()` (OpenAI-compatible endpoints reuse `callOpenAiCompat()`). Never hardcode API keys or ship default keys.
 
 ## License
 

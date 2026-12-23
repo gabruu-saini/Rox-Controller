@@ -155,7 +155,7 @@ pub fn trigger_home_am() {
             "-c",
             "android.intent.category.HOME",
             "-p",
-            "com.kulwant.atvhome",
+            "com.rox.controller.tv",
         ])
         .spawn();
 }

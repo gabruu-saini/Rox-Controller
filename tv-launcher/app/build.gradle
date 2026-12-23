@@ -3,11 +3,11 @@ plugins {
 }
 
 android {
-    namespace 'com.kulwant.atvhome'
+    namespace 'com.rox.controller.tv'
     compileSdk 34
 
     defaultConfig {
-        applicationId 'com.kulwant.atvhome'
+        applicationId 'com.rox.controller.tv'
         minSdk 28
         //noinspection ExpiredTargetSdkVersion  sideloaded TV launcher, matches the TV's API level
         targetSdk 28

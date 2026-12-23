@@ -19,11 +19,18 @@ echo "Pushing $(basename "$BIN") -> /data/local/tmp/tvd ..."
 adb -s "$TV" push "$BIN" /data/local/tmp/tvd
 adb -s "$TV" shell "chmod 755 /data/local/tmp/tvd && /data/local/tmp/tvd --selftest && pkill -x tvd 2>/dev/null || true"
 
-echo "Installing AtvHome-smart.apk ..."
-adb -s "$TV" install -r "$DIR/AtvHome-smart.apk"
+if [ -f "$DIR/RoxControllerTV-1.0.apk" ]; then
+  APK="$DIR/RoxControllerTV-1.0.apk"
+elif [ -f "$DIR/AtvHome-smart.apk" ]; then
+  APK="$DIR/AtvHome-smart.apk"
+else
+  echo "Missing RoxControllerTV-1.0.apk (or AtvHome-smart.apk) in $DIR"; exit 1
+fi
+echo "Installing $(basename "$APK") ..."
+adb -s "$TV" install -r "$APK"
 
 echo "Restarting PhoneService ..."
-adb -s "$TV" shell "am force-stop com.kulwant.atvhome && am start -a android.intent.action.MAIN -c android.intent.category.HOME -p com.kulwant.atvhome"
+adb -s "$TV" shell "am force-stop com.rox.controller.tv && am start -a android.intent.action.MAIN -c android.intent.category.HOME -p com.rox.controller.tv"
 sleep 3
 
 echo "Checking tvd process and log ..."

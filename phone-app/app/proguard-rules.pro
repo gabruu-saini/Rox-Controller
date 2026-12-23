@@ -1,5 +1,5 @@
 -keepattributes *Annotation*
--keep public class com.gabruus.tvremote.MainActivity { *; }
+-keep public class com.rox.controller.MainActivity { *; }
 -keepclassmembers class * {
     @android.webkit.JavascriptInterface <methods>;
 }

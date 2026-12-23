@@ -109,7 +109,7 @@ Then set **Local URL** in the app to `http://<PC_LAN_IP>:11434/v1/chat/completio
 
 ## 7. Customizing for Your Fork
 
-- **TV Inputs / HDMI labels:** Search for `CCTV Viewer (NVR)` in `phone-app/app/src/main/java/com/gabruus/tvremote/MainActivity.java` and `UiKit.java`.
+- **TV Inputs / HDMI labels:** Search for `CCTV Viewer (NVR)` in `phone-app/app/src/main/java/com/rox/controller/MainActivity.java` and `UiKit.java`.
 - **TV Channel list:** Edit or replace `phone-app/app/src/main/assets/fastway_channels.json` (`[{"num":1,"name":"...","genre":"..."}]`).
 - **About Me links:** Search for `openAboutSheet()` in `MainActivity.java`.
 - **App name / icon:** `phone-app/app/src/main/res/values/strings.xml` and `res/drawable/ic_launcher_*.xml`.

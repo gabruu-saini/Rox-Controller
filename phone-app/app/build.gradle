@@ -3,11 +3,11 @@ plugins {
 }
 
 android {
-    namespace 'com.gabruus.tvremote'
+    namespace 'com.rox.controller'
     compileSdk 34
 
     defaultConfig {
-        applicationId 'com.gabruus.tvremote'
+        applicationId 'com.rox.controller'
         minSdk 26
         targetSdk 34
         versionCode 15
