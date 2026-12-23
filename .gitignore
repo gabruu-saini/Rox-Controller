@@ -1,0 +1,28 @@
+# Gradle & Android build outputs
+**/build/
+**/.gradle/
+**/local.properties
+**/personal.properties
+*.apk
+*.aab
+*.keystore
+*.jks
+*.idsig
+adbkey
+adbkey.pub
+
+# Rust build outputs & local NDK linker paths
+tv-daemon/target/
+tv-daemon/.cargo/config.toml
+
+# Secrets & environment files
+.env
+*.env
+*.pem
+*.key
+
+# OS / editor noise
+.DS_Store
+*.swp
+.idea/
+*.iml

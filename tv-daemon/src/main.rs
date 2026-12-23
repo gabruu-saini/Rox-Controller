@@ -1,0 +1,791 @@
+mod input;
+mod sys;
+
+use input::{InputEngine, INPUT_EVENT_SIZE};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::env;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const MAX_OPEN_BODY: usize = 4096;
+const MAX_AUTH_BODY: usize = 12 * 1024 * 1024;
+const WORKER_COUNT: usize = 8;
+
+struct Config {
+    backend: String,
+    secret: String,
+    mock: bool,
+}
+
+struct TokenState {
+    tokens: HashSet<String>,
+    last_refresh: Option<Instant>,
+}
+
+struct Shared {
+    cfg: Config,
+    input: Mutex<InputEngine>,
+    tokens: RwLock<TokenState>,
+}
+
+struct Req {
+    method: String,
+    raw_target: String,
+    path: String,
+    query: HashMap<String, String>,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+    client_ip: String,
+}
+
+fn main() {
+    let mut listen = "0.0.0.0:8080".to_string();
+    let mut backend = "127.0.0.1:8081".to_string();
+    let mut secret = env::var("TVD_SECRET").unwrap_or_default();
+    let mut mock = false;
+    let mut selftest = false;
+
+    let args: Vec<String> = env::args().collect();
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--listen" if i + 1 < args.len() => {
+                listen = args[i + 1].clone();
+                i += 1;
+            }
+            "--backend" if i + 1 < args.len() => {
+                backend = args[i + 1].clone();
+                i += 1;
+            }
+            "--secret" if i + 1 < args.len() => {
+                secret = args[i + 1].clone();
+                i += 1;
+            }
+            "--mock" => mock = true,
+            "--selftest" => selftest = true,
+            _ => {}
+        }
+        i += 1;
+    }
+
+    if selftest {
+        println!(
+            "tvd ok ptr_bits={} input_event_size={} mock_xml={}",
+            usize::BITS,
+            INPUT_EVENT_SIZE,
+            sys::parse_ui_nodes("<node text=\"Tutor &amp; More\" content-desc=\"\" clickable=\"true\" bounds=\"[100,200][500,300]\">")
+        );
+        return;
+    }
+
+    let input = InputEngine::new(mock);
+    eprintln!(
+        "tvd starting listen={} backend={} eventSize={} inputReady={} layout={}",
+        listen,
+        backend,
+        INPUT_EVENT_SIZE,
+        input.is_ready(),
+        input.describe()
+    );
+
+    let shared = Arc::new(Shared {
+        cfg: Config {
+            backend,
+            secret,
+            mock,
+        },
+        input: Mutex::new(input),
+        tokens: RwLock::new(TokenState {
+            tokens: HashSet::new(),
+            last_refresh: None,
+        }),
+    });
+
+    let listener = TcpListener::bind(&listen).unwrap_or_else(|e| {
+        eprintln!("tvd bind {} failed: {}", listen, e);
+        std::process::exit(1);
+    });
+
+    // Bounded worker pool (no unbounded thread spawning under burst traffic)
+    let queue: Arc<(Mutex<VecDeque<TcpStream>>, Condvar)> =
+        Arc::new((Mutex::new(VecDeque::new()), Condvar::new()));
+    for _ in 0..WORKER_COUNT {
+        let q = Arc::clone(&queue);
+        let st = Arc::clone(&shared);
+        thread::spawn(move || loop {
+            let stream = {
+                let (lock, cvar) = &*q;
+                let mut guard = lock.lock().unwrap();
+                while guard.is_empty() {
+                    guard = cvar.wait(guard).unwrap();
+                }
+                guard.pop_front().unwrap()
+            };
+            handle_conn(stream, &st);
+        });
+    }
+
+    for incoming in listener.incoming() {
+        if let Ok(stream) = incoming {
+            let _ = stream.set_nodelay(true);
+            let (lock, cvar) = &*queue;
+            let mut guard = lock.lock().unwrap();
+            if guard.len() < 64 {
+                guard.push_back(stream);
+                cvar.notify_one();
+            }
+        }
+    }
+}
+
+fn handle_conn(stream: TcpStream, st: &Shared) {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(45)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let client_ip = stream
+        .peer_addr()
+        .map(|a| a.ip().to_string())
+        .unwrap_or_default();
+    let is_loopback = client_ip == "127.0.0.1" || client_ip == "::1";
+
+    let Ok(write_stream) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::with_capacity(8192, stream);
+    let mut writer = write_stream;
+
+    for _ in 0..500 {
+        let Some((mut req, content_len)) = read_headers(&mut reader, &client_ip) else {
+            return;
+        };
+
+        let conn_hdr = req
+            .headers
+            .get("connection")
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let keep_alive = conn_hdr != "close";
+
+        // Internal loopback control routes (never reachable from Wi-Fi peers)
+        if is_loopback && req.path.starts_with("/internal/") {
+            if !secret_ok(&req, &st.cfg.secret) {
+                let _ = send_json(&mut writer, 403, "{\"ok\":false,\"error\":\"forbidden\"}", false);
+                return;
+            }
+            if content_len > MAX_OPEN_BODY || !read_body(&mut reader, content_len, &mut req.body) {
+                return;
+            }
+            handle_internal(&req, st, &mut writer, keep_alive);
+            if !keep_alive {
+                return;
+            }
+            continue;
+        }
+
+        // Preserve DNS-rebinding defense from PhoneServer.java (Host must be IP[:port])
+        let host = req.headers.get("host").map(|s| s.as_str()).unwrap_or("");
+        if !is_ip_host(host) {
+            let _ = send_raw(
+                &mut writer,
+                403,
+                "text/plain",
+                b"use the TV's IP address",
+                "no-store",
+                false,
+            );
+            return;
+        }
+
+        let is_open = is_open_path(&req.path);
+        let auth_ok = is_open || check_token(&req, st);
+        let max_len = if is_open {
+            MAX_OPEN_BODY
+        } else if auth_ok {
+            MAX_AUTH_BODY
+        } else {
+            0
+        };
+        if content_len > max_len {
+            let (code, msg) = if auth_ok {
+                (413, "{\"ok\":false,\"error\":\"too large\"}")
+            } else {
+                (401, "{\"ok\":false,\"error\":\"not paired\"}")
+            };
+            let _ = send_json(&mut writer, code, msg, false);
+            return;
+        }
+        if !read_body(&mut reader, content_len, &mut req.body) {
+            return;
+        }
+        if !auth_ok {
+            let _ = send_json(&mut writer, 401, "{\"ok\":false,\"error\":\"not paired\"}", keep_alive);
+            if !keep_alive {
+                return;
+            }
+            continue;
+        }
+
+        if route(&req, st, &mut writer, keep_alive).is_err() {
+            return;
+        }
+        if !keep_alive {
+            return;
+        }
+    }
+}
+
+fn handle_internal(req: &Req, st: &Shared, out: &mut TcpStream, ka: bool) {
+    match req.path.as_str() {
+        "/internal/ping" => {
+            let (in_ok, m_ok) = {
+                let eng = st.input.lock().unwrap();
+                (eng.is_ready(), eng.mouse_ready())
+            };
+            let body = format!(
+                "{{\"ok\":true,\"daemon\":\"tvd\",\"pid\":{},\"eventSize\":{},\"inputReady\":{},\"mouseReady\":{}}}",
+                std::process::id(),
+                INPUT_EVENT_SIZE,
+                in_ok,
+                m_ok
+            );
+            let _ = send_json(out, 200, &body, ka);
+        }
+        "/internal/reload-tokens" => {
+            let _ = refresh_tokens_from_backend(st, true);
+            let _ = send_json(out, 200, "{\"ok\":true}", ka);
+        }
+        _ => {
+            let _ = send_raw(out, 404, "text/plain", b"not found", "no-store", ka);
+        }
+    }
+}
+
+fn route(req: &Req, st: &Shared, out: &mut TcpStream, ka: bool) -> std::io::Result<()> {
+    match req.path.as_str() {
+        "/api/key" => {
+            let k = param(req, "k");
+            // Direct AudioManager volume stays inside PhoneServer (instant Binder call)
+            if k == "volup" || k == "voldown" || k == "mute" {
+                return proxy_to_backend(req, st, out, ka);
+            }
+            let n: usize = param(req, "n").parse().unwrap_or(1);
+            let res = {
+                let mut eng = st.input.lock().unwrap();
+                eng.press(&k, n)
+            };
+            match res {
+                Ok(()) => send_json(out, 200, "{\"ok\":true}", ka),
+                Err(e) => send_json(
+                    out,
+                    200,
+                    &format!("{{\"ok\":false,\"error\":\"{}\"}}", sys::json_escape(&e)),
+                    ka,
+                ),
+            }
+        }
+        "/api/mouse" => {
+            let dx: i32 = param(req, "dx").parse().unwrap_or(0);
+            let dy: i32 = param(req, "dy").parse().unwrap_or(0);
+            let w: i32 = param(req, "w").parse().unwrap_or(0);
+            let click: i32 = param(req, "click").parse().unwrap_or(0);
+            let res = {
+                let mut eng = st.input.lock().unwrap();
+                eng.mouse(dx, dy, w, click)
+            };
+            match res {
+                Ok(()) => send_json(out, 200, "{\"ok\":true}", ka),
+                Err(e) => send_json(
+                    out,
+                    200,
+                    &format!("{{\"ok\":false,\"error\":\"{}\"}}", sys::json_escape(&e)),
+                    ka,
+                ),
+            }
+        }
+        "/api/text" => {
+            let txt = param(req, "text");
+            let res = {
+                let mut eng = st.input.lock().unwrap();
+                eng.type_text(&txt)
+            };
+            match res {
+                Ok(()) => send_json(out, 200, "{\"ok\":true}", ka),
+                Err(e) => send_json(
+                    out,
+                    200,
+                    &format!("{{\"ok\":false,\"error\":\"{}\"}}", sys::json_escape(&e)),
+                    ka,
+                ),
+            }
+        }
+        "/api/home" => {
+            let ok = if st.cfg.mock {
+                true
+            } else {
+                let mut eng = st.input.lock().unwrap();
+                eng.press("home", 1).is_ok()
+            };
+            if !ok {
+                sys::trigger_home_am();
+            }
+            send_json(out, 200, "{\"ok\":true}", ka)
+        }
+        "/api/remote" => {
+            let (ready, layout, err) = {
+                let eng = st.input.lock().unwrap();
+                (eng.is_ready(), eng.describe(), eng.last_error.clone())
+            };
+            let body = if ready {
+                format!(
+                    "{{\"ok\":true,\"ready\":true,\"engine\":\"rust-tvd\",\"layout\":\"{}\"}}",
+                    sys::json_escape(&layout)
+                )
+            } else {
+                format!(
+                    "{{\"ok\":true,\"ready\":false,\"engine\":\"rust-tvd\",\"message\":\"{}\"}}",
+                    sys::json_escape(&err.unwrap_or_else(|| "Input device unavailable".into()))
+                )
+            };
+            send_json(out, 200, &body, ka)
+        }
+        "/api/health" => send_json(out, 200, &sys::health_json(), ka),
+        "/api/ui" => send_json(out, 200, &sys::ui_snapshot_json(st.cfg.mock), ka),
+        "/api/tap" => {
+            let x: i32 = param(req, "x").parse().unwrap_or(-1);
+            let y: i32 = param(req, "y").parse().unwrap_or(-1);
+            match sys::tap_screen(x, y, st.cfg.mock) {
+                Ok((cx, cy)) => {
+                    send_json(out, 200, &format!("{{\"ok\":true,\"x\":{},\"y\":{}}}", cx, cy), ka)
+                }
+                Err(e) => send_json(
+                    out,
+                    200,
+                    &format!("{{\"ok\":false,\"error\":\"{}\"}}", sys::json_escape(&e)),
+                    ka,
+                ),
+            }
+        }
+        "/api/unpair" => {
+            let res = proxy_to_backend(req, st, out, ka);
+            if let Some(tok) = extract_token(req) {
+                let mut g = st.tokens.write().unwrap();
+                g.tokens.remove(&tok);
+            }
+            res
+        }
+        _ => proxy_to_backend(req, st, out, ka),
+    }
+}
+
+fn proxy_to_backend(req: &Req, st: &Shared, out: &mut TcpStream, ka: bool) -> std::io::Result<()> {
+    let mut bstream = match TcpStream::connect_timeout(
+        &st.cfg.backend.parse().unwrap(),
+        Duration::from_millis(2500),
+    ) {
+        Ok(s) => s,
+        Err(_) => {
+            return send_json(
+                out,
+                503,
+                "{\"ok\":false,\"error\":\"TV launcher backend starting\"}",
+                ka,
+            );
+        }
+    };
+    let _ = bstream.set_nodelay(true);
+    let _ = bstream.set_read_timeout(Some(Duration::from_secs(20)));
+
+    let mut hdr = String::with_capacity(512);
+    hdr.push_str(&format!("{} {} HTTP/1.1\r\n", req.method, req.raw_target));
+    if let Some(h) = req.headers.get("host") {
+        hdr.push_str(&format!("Host: {}\r\n", h));
+    } else {
+        hdr.push_str("Host: 127.0.0.1:8080\r\n");
+    }
+    if let Some(ua) = req.headers.get("user-agent") {
+        hdr.push_str(&format!("User-Agent: {}\r\n", ua));
+    }
+    if let Some(tok) = req.headers.get("x-token") {
+        hdr.push_str(&format!("X-Token: {}\r\n", tok));
+    }
+    if let Some(ct) = req.headers.get("content-type") {
+        hdr.push_str(&format!("Content-Type: {}\r\n", ct));
+    }
+    if !st.cfg.secret.is_empty() {
+        hdr.push_str(&format!("X-Tvd-Secret: {}\r\n", st.cfg.secret));
+    }
+    hdr.push_str(&format!("X-Tvd-Ip: {}\r\n", req.client_ip));
+    hdr.push_str(&format!("Content-Length: {}\r\n", req.body.len()));
+    hdr.push_str("Connection: close\r\n\r\n");
+
+    if bstream.write_all(hdr.as_bytes()).is_err()
+        || (!req.body.is_empty() && bstream.write_all(&req.body).is_err())
+    {
+        return send_json(out, 502, "{\"ok\":false,\"error\":\"backend write error\"}", ka);
+    }
+
+    let mut br = BufReader::with_capacity(8192, bstream);
+    let mut status_line = String::new();
+    if br.read_line(&mut status_line).unwrap_or(0) == 0 {
+        return send_json(out, 502, "{\"ok\":false,\"error\":\"backend closed\"}", ka);
+    }
+    let code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(502);
+
+    let mut resp_type = "application/json; charset=utf-8".to_string();
+    let mut cache_ctl = "no-store".to_string();
+    let mut line = String::new();
+    while br.read_line(&mut line).unwrap_or(0) > 0 {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let kl = k.trim().to_ascii_lowercase();
+            let vt = v.trim();
+            if kl == "content-type" {
+                resp_type = vt.to_string();
+            } else if kl == "cache-control" {
+                cache_ctl = vt.to_string();
+            }
+        }
+        line.clear();
+    }
+    let mut resp_body = Vec::new();
+    let _ = br.read_to_end(&mut resp_body);
+    send_raw(out, code, &resp_type, &resp_body, &cache_ctl, ka)
+}
+
+fn check_token(req: &Req, st: &Shared) -> bool {
+    let Some(tok) = extract_token(req) else {
+        return false;
+    };
+    if tok.is_empty() {
+        return false;
+    }
+    {
+        let g = st.tokens.read().unwrap();
+        if g.tokens.contains(&tok) {
+            return true;
+        }
+    }
+    if refresh_tokens_from_backend(st, false) {
+        let g = st.tokens.read().unwrap();
+        return g.tokens.contains(&tok);
+    }
+    false
+}
+
+fn refresh_tokens_from_backend(st: &Shared, force: bool) -> bool {
+    {
+        let g = st.tokens.read().unwrap();
+        if !force {
+            if let Some(t) = g.last_refresh {
+                if t.elapsed() < Duration::from_millis(500) {
+                    return false;
+                }
+            }
+        }
+    }
+    let Ok(addr) = st.cfg.backend.parse() else {
+        return false;
+    };
+    let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_millis(1200)) else {
+        return false;
+    };
+    let _ = s.set_read_timeout(Some(Duration::from_millis(1500)));
+    let req = format!(
+        "GET /internal/tokens HTTP/1.1\r\nHost: 127.0.0.1:8081\r\nX-Tvd-Secret: {}\r\nConnection: close\r\n\r\n",
+        st.cfg.secret
+    );
+    if s.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut raw = Vec::new();
+    if s.read_to_end(&mut raw).is_err() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&raw);
+    let Some((_, body)) = text.split_once("\r\n\r\n") else {
+        return false;
+    };
+    if !text.starts_with("HTTP/1.1 200") && !text.starts_with("HTTP/1.0 200") {
+        return false;
+    }
+    let mut next = HashSet::new();
+    for line in body.lines() {
+        let t = line.trim();
+        if !t.is_empty() {
+            next.insert(t.to_string());
+        }
+    }
+    let mut g = st.tokens.write().unwrap();
+    g.tokens = next;
+    g.last_refresh = Some(Instant::now());
+    true
+}
+
+fn extract_token(req: &Req) -> Option<String> {
+    if let Some(t) = req.headers.get("x-token") {
+        if !t.is_empty() {
+            return Some(t.clone());
+        }
+    }
+    req.query.get("t").cloned()
+}
+
+fn secret_ok(req: &Req, expected: &str) -> bool {
+    if expected.is_empty() {
+        return false;
+    }
+    let Some(got) = req.headers.get("x-tvd-secret") else {
+        return false;
+    };
+    ct_eq(got.as_bytes(), expected.as_bytes())
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn is_open_path(p: &str) -> bool {
+    matches!(
+        p,
+        "/" | "/index.html" | "/icon.png" | "/favicon.ico" | "/api/pair" | "/api/pair/status"
+    )
+}
+
+fn is_ip_host(host: &str) -> bool {
+    let ip = match host.split_once(':') {
+        Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
+        Some(_) => return false,
+        None => host,
+    };
+    let mut parts = ip.split('.');
+    let mut count = 0;
+    for p in &mut parts {
+        if p.is_empty() || p.len() > 3 || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        if p.parse::<u16>().unwrap_or(999) > 255 {
+            return false;
+        }
+        count += 1;
+    }
+    count == 4
+}
+
+fn read_headers(reader: &mut BufReader<TcpStream>, client_ip: &str) -> Option<(Req, usize)> {
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).ok()?;
+    if n == 0 {
+        return None;
+    }
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = trimmed.split_whitespace();
+    let method = parts.next()?.to_string();
+    let raw_target = parts.next()?.to_string();
+
+    let (path, qs) = match raw_target.split_once('?') {
+        Some((p, q)) => (p.to_string(), q),
+        None => (raw_target.clone(), ""),
+    };
+    let mut query = HashMap::new();
+    for kv in qs.split('&') {
+        if kv.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = kv.split_once('=') {
+            query.insert(url_decode(k), url_decode(v));
+        } else {
+            query.insert(url_decode(kv), String::new());
+        }
+    }
+
+    let mut headers = HashMap::new();
+    let mut hdr_count = 0usize;
+    loop {
+        line.clear();
+        let bytes = reader.read_line(&mut line).ok()?;
+        if bytes == 0 || line.len() > 8192 || hdr_count > 100 {
+            return None;
+        }
+        let h = line.trim();
+        if h.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = h.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+        hdr_count += 1;
+    }
+
+    let content_len: usize = headers
+        .get("content-length")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+
+    Some((
+        Req {
+            method,
+            raw_target,
+            path,
+            query,
+            headers,
+            body: Vec::new(),
+            client_ip: client_ip.to_string(),
+        },
+        content_len,
+    ))
+}
+
+fn read_body(reader: &mut BufReader<TcpStream>, len: usize, out: &mut Vec<u8>) -> bool {
+    if len == 0 {
+        out.clear();
+        return true;
+    }
+    out.resize(len, 0);
+    reader.read_exact(out).is_ok()
+}
+
+fn param(req: &Req, name: &str) -> String {
+    if let Some(v) = req.query.get(name) {
+        return v.clone();
+    }
+    // Lightweight JSON string field extraction for POST {"text":"..."} without serde
+    if !req.body.is_empty() {
+        if let Ok(s) = std::str::from_utf8(&req.body) {
+            if let Some(v) = json_str_field(s, name) {
+                return v;
+            }
+        }
+    }
+    String::new()
+}
+
+fn json_str_field(json: &str, field: &str) -> Option<String> {
+    let needle = format!("\"{}\"", field);
+    let pos = json.find(&needle)?;
+    let rest = json[pos + needle.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'u' => {
+                    let mut hex = String::with_capacity(4);
+                    for _ in 0..4 {
+                        hex.push(chars.next()?);
+                    }
+                    if let Ok(cp) = u32::from_str_radix(&hex, 16) {
+                        if let Some(ch) = char::from_u32(cp) {
+                            out.push(ch);
+                        }
+                    }
+                }
+                other => out.push(other),
+            },
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+fn url_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < b.len() => {
+                if let (Some(hi), Some(lo)) = (hex_val(b[i + 1]), hex_val(b[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 2;
+                } else {
+                    out.push(b'%');
+                }
+            }
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn send_json(out: &mut TcpStream, code: u16, body: &str, ka: bool) -> std::io::Result<()> {
+    send_raw(out, code, "application/json; charset=utf-8", body.as_bytes(), "no-store", ka)
+}
+
+fn send_raw(
+    out: &mut TcpStream,
+    code: u16,
+    ctype: &str,
+    body: &[u8],
+    cache: &str,
+    ka: bool,
+) -> std::io::Result<()> {
+    let reason = match code {
+        200 => "OK",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        413 => "Payload Too Large",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        _ => "Error",
+    };
+    let conn = if ka {
+        "keep-alive\r\nKeep-Alive: timeout=45, max=500"
+    } else {
+        "close"
+    };
+    let head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: {}\r\nConnection: {}\r\n\r\n",
+        code,
+        reason,
+        ctype,
+        body.len(),
+        cache,
+        conn
+    );
+    // Single-packet write so small JSON responses never trigger Nagle/delayed-ACK splits
+    let mut pkt = Vec::with_capacity(head.len() + body.len());
+    pkt.extend_from_slice(head.as_bytes());
+    pkt.extend_from_slice(body);
+    out.write_all(&pkt)?;
+    out.flush()
+}

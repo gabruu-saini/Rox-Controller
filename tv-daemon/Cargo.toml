@@ -1,0 +1,15 @@
+[package]
+name = "tvd"
+version = "0.1.0"
+edition = "2021"
+
+# Zero external crates: instant builds, clean cross-compilation to armv7 & aarch64 Android,
+# tiny stripped binary (~400 KB), minimal RSS (~1-2 MB).
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
