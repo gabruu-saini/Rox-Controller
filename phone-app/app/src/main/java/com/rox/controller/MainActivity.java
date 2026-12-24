@@ -2235,7 +2235,7 @@ public final class MainActivity extends Activity {
         wizLbl.setTextSize(15);
         wizLbl.setTypeface(UiKit.sansMedium());
         TextView wizSub = new TextView(this);
-        wizSub.setText("Re-run TV pairing, AI, wake word & mode guide");
+        wizSub.setText("One-tap ADB TV install, AI personalization & Undo");
         wizSub.setTextColor(colors.onSurfaceVariant);
         wizSub.setTextSize(12);
         wizTxt.addView(wizLbl);
@@ -2250,6 +2250,37 @@ public final class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         wLp.topMargin = dp(2);
         box.addView(wizCard, wLp);
+
+        LinearLayout undoCard = new LinearLayout(this);
+        undoCard.setOrientation(LinearLayout.HORIZONTAL);
+        undoCard.setGravity(Gravity.CENTER_VERTICAL);
+        undoCard.setBackground(UiKit.rippleRadii(this, colors.surfaceContainer, 6, 22, 0x1AFFFFFF));
+        undoCard.setPadding(dp(16), dp(12), dp(16), dp(12));
+        LinearLayout undoTxt = new LinearLayout(this);
+        undoTxt.setOrientation(LinearLayout.VERTICAL);
+        TextView undoLbl = new TextView(this);
+        undoLbl.setText("Undo TV setup changes");
+        undoLbl.setTextColor(colors.onSurface);
+        undoLbl.setTextSize(15);
+        undoLbl.setTypeface(UiKit.sansMedium());
+        TextView undoSub = new TextView(this);
+        undoSub.setText("Restore launcher layout, animations, DNS & disabled apps");
+        undoSub.setTextColor(colors.onSurfaceVariant);
+        undoSub.setTextSize(12);
+        undoTxt.addView(undoLbl);
+        undoTxt.addView(undoSub);
+        undoCard.addView(undoTxt, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView undoRunBtn = pillButton("Undo", colors.errorContainer, colors.error, 13, 8);
+        undoRunBtn.setTextSize(12.5f);
+        Runnable runUndo = this::confirmUndoTvChanges;
+        undoRunBtn.setOnClickListener(v -> runUndo.run());
+        undoCard.addView(undoRunBtn);
+        undoCard.setOnClickListener(v -> runUndo.run());
+        undoCard.setVisibility(TvBackupStore.loadLatest(this) != null ? View.VISIBLE : View.GONE);
+        LinearLayout.LayoutParams uLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        uLp.topMargin = dp(2);
+        box.addView(undoCard, uLp);
 
         // About & Open Source section
         TextView aboutTitle = sectionLabel("ABOUT & OPEN SOURCE");
@@ -4784,7 +4815,141 @@ public final class MainActivity extends Activity {
         wizMicBtn.setTextColor(ok ? colors.onSecondaryContainer : colors.onPrimary);
     }
 
+    private void confirmUndoTvChanges() {
+        TvBackupStore.RollbackSnapshot snap = TvBackupStore.loadLatest(this);
+        if (snap == null) {
+            toast("No saved TV rollback snapshot yet.");
+            return;
+        }
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Undo TV Setup Changes?")
+                .setMessage("Restores your previous launcher layout, animation scales, Private DNS, Quick HDMI shortcut, and re-enables any apps disabled by setup.")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Undo", (d, w) -> {
+                    toast("Restoring TV settings…");
+                    TvSetupController ctrl = new TvSetupController(this, prefs, api, makeWizardCallbacks());
+                    ctrl.undoLastChanges(new TvSetupWizard.ApplySink() {
+                        @Override public void onStep(int i, int t, String l, String det, int p) {}
+                        @Override public void onLog(String line) {}
+                        @Override public void onDone(boolean ok, String summary, String hint) {
+                            toast(summary);
+                            ctrl.dispose();
+                        }
+                    });
+                })
+                .show();
+    }
+
+    private TvSetupController.Callbacks makeWizardCallbacks() {
+        return new TvSetupController.Callbacks() {
+            @Override
+            public AiAssistant.Config loadAiConfig(String providerId) {
+                String pid = (providerId == null || providerId.isEmpty()) ? aiProvider : providerId;
+                String k = prefs.getString("ai_key_" + pid, "");
+                if (k.isEmpty() && AiAssistant.PROV_GEMINI.equals(pid)) {
+                    k = prefs.getString("gemini_key", "");
+                }
+                String model = prefs.getString("ai_model_" + pid, "");
+                return new AiAssistant.Config(pid, k, model, aiLocalUrl);
+            }
+
+            @Override
+            public void saveAiConfig(String providerId, String key, String model, String localUrl) {
+                if (providerId == null || providerId.isEmpty()) return;
+                aiProvider = providerId;
+                SharedPreferences.Editor ed = prefs.edit().putString("ai_provider", providerId);
+                if (key != null && !key.trim().isEmpty()) {
+                    ed.putString("ai_key_" + providerId, key.trim());
+                }
+                if (model != null) {
+                    ed.putString("ai_model_" + providerId, model.trim());
+                }
+                if (localUrl != null && !localUrl.trim().isEmpty()) {
+                    aiLocalUrl = localUrl.trim();
+                    ed.putString("ai_local_url", aiLocalUrl);
+                }
+                ed.apply();
+                refreshAiSettingsUi();
+            }
+
+            @Override
+            public void showOllamaMeme(Runnable onAccepted) {
+                String[] memes = {
+                    "Whoa there, Jeff Bezos.\n\nRunning an offline local LLM?! Did you refinance your house for 64 GB of DDR5 or sell a kidney for VRAM?\n\nMake sure your PC/Mac rig is awake on Wi-Fi.",
+                    "Respect to the 1%.\n\nOnly people who survived the RAM price apocalypse with 128 GB unified memory tap \"Offline Local AI\".\n\nEnter your Ollama / LM Studio URL below.",
+                    "Downloading more RAM from downloadmoreram.com…\n\nJust kidding, Chrome already ate 94% of it. Good luck hosting Llama just to personalize a TV!"
+                };
+                String joke = memes[ramMemeIdx++ % memes.length];
+                new AlertDialog.Builder(MainActivity.this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                        .setTitle("Big Money RAM Alert")
+                        .setMessage(joke)
+                        .setNegativeButton("I'm broke, use Cloud AI", null)
+                        .setPositiveButton("My RAM can handle it", (d, w) -> {
+                            if (onAccepted != null) onAccepted.run();
+                        })
+                        .show();
+            }
+
+            @Override
+            public void onQuickHdmiUpdated(String inputName, String shortLabel) {
+                quickInputName = inputName;
+                quickInputLabel = sanitizeQuickLabel(shortLabel);
+                prefs.edit()
+                        .putString("quick_input_name", quickInputName)
+                        .putString("quick_input_label", quickInputLabel)
+                        .apply();
+                applyQuickToggleUi();
+            }
+
+            @Override
+            public void requestMicPermission() {
+                if (Build.VERSION.SDK_INT >= 23 && !hasAudioPerm()) {
+                    audioPermAsked = true;
+                    requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_PERM_AUDIO);
+                }
+            }
+
+            @Override
+            public boolean hasMicPermission() {
+                return hasAudioPerm();
+            }
+
+            @Override
+            public void onFinished(String tvIp, String tok, boolean launchSimpleMode) {
+                simpleMode = launchSimpleMode;
+                prefs.edit()
+                        .putBoolean("setup_done", true)
+                        .putBoolean("simple_mode", simpleMode)
+                        .apply();
+                if (simpleSwitch != null && simpleSwitch.isChecked() != simpleMode) {
+                    suppressSimpleSwitch = true;
+                    simpleSwitch.setChecked(simpleMode);
+                    suppressSimpleSwitch = false;
+                }
+                if (api.getToken().isEmpty()) {
+                    showPairScreen();
+                } else {
+                    showAppShell();
+                    if (!simpleMode) selectTab(currentTab);
+                    loadState();
+                    syncWakeWord();
+                }
+            }
+
+            @Override
+            public void onToast(String message) {
+                toast(message);
+            }
+        };
+    }
+
     private void openSetupWizard() {
+        if (setupDialog != null && setupDialog.isShowing()) return;
+        TvSetupController ctrl = new TvSetupController(this, prefs, api, makeWizardCallbacks());
+        TvSetupWizard.show(this, colors, ctrl);
+    }
+
+    private void openLegacySetupWizardUnused() {
         if (setupDialog != null && setupDialog.isShowing()) return;
         Dialog d = new Dialog(this, android.R.style.Theme_DeviceDefault_NoActionBar);
         setupDialog = d;

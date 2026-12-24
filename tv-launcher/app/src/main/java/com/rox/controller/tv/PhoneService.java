@@ -33,9 +33,20 @@ public class PhoneService extends Service {
                 .setContentTitle("Phone control is on")
                 .build();
         startForeground(1, n);
+        RuntimeConfig.importFromStagingIfPresent(this);
         server = new PhoneServer(this);
         server.start();
-        if (getResources().getBoolean(R.bool.show_recently_watched)) main.postDelayed(pollHistory, PlayHistory.POLL_MS);
+        RuntimeConfig.addListener(configListener);
+        updateHistoryPolling(RuntimeConfig.load(this).showRecentlyWatched);
+    }
+
+    private final RuntimeConfig.Listener configListener = cfg -> {
+        if (cfg != null) updateHistoryPolling(cfg.showRecentlyWatched);
+    };
+
+    private void updateHistoryPolling(boolean enabled) {
+        main.removeCallbacks(pollHistory);
+        if (enabled) main.postDelayed(pollHistory, PlayHistory.POLL_MS);
     }
 
     /** Notes what other apps are playing, for the "last played" row (see PlayHistory). */
@@ -56,6 +67,7 @@ public class PhoneService extends Service {
 
     @Override
     public void onDestroy() {
+        RuntimeConfig.removeListener(configListener);
         main.removeCallbacks(pollHistory);
         history.shutdownNow();
         if (server != null) server.stop();

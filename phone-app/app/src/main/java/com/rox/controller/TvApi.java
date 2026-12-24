@@ -310,6 +310,9 @@ final class TvApi {
     ApiResponse nowPlaying() { return getJson("/api/now"); }
     ApiResponse imeState() { return getJson("/api/ime"); }
     ApiResponse health() { return getJson("/api/health"); }
+    ApiResponse getTvConfig() { return getJson("/api/config"); }
+    ApiResponse postTvConfig(JSONObject cfg) { return postJson("/api/config", cfg); }
+    ApiResponse resetTvConfig() { return postJson("/api/config/reset", null); }
     ApiResponse uiDump() { return getJson("/api/ui"); }
     ApiResponse tapScreen(int x, int y) { return postJson("/api/tap?x=" + x + "&y=" + y, null); }
     ApiResponse tvSetting(String key, String value) {

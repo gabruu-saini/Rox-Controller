@@ -282,7 +282,7 @@ final class SettingsTray {
     // ---------------------------------------------------------------- state
 
     int timerSeconds() {
-        return prefs.getInt("wallpaper_seconds", c.getResources().getInteger(R.integer.wallpaper_seconds));
+        return prefs.getInt("wallpaper_seconds", RuntimeConfig.load(c).wallpaperSeconds);
     }
 
     private static String timerLabel(int s) {

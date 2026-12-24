@@ -239,10 +239,13 @@ final class PhoneServer {
                 r.ip = (realIp != null && !realIp.isEmpty()) ? realIp : sock.getInetAddress().getHostAddress();
                 String connHdr = r.headers.getOrDefault("connection", "").toLowerCase(Locale.US);
                 boolean keepAlive = !"close".equals(connHdr);
-                int max = OPEN.contains(r.path) ? MAX_OPEN_BODY : authorised(r) ? MAX_BODY : 0;
+                boolean isAuth = authorised(r);
+                int max = OPEN.contains(r.path) ? MAX_OPEN_BODY
+                        : ("/api/config".equals(r.path) && isAuth) ? RuntimeConfig.MAX_BYTES
+                        : isAuth ? MAX_BODY : 0;
                 if (r.length > max) {
-                    json(out, OPEN.contains(r.path) || authorised(r) ? 413 : 401,
-                            err(authorised(r) || OPEN.contains(r.path) ? "too large" : "not paired"), false);
+                    json(out, OPEN.contains(r.path) || isAuth ? 413 : 401,
+                            err(isAuth || OPEN.contains(r.path) ? "too large" : "not paired"), false);
                     return;
                 }
                 if (!readBody(in, r)) return;
@@ -314,8 +317,9 @@ final class PhoneServer {
     }
 
     private static void send(OutputStream out, int code, String type, byte[] body, String extra, boolean keepAlive) throws Exception {
-        String status = code == 200 ? "OK" : code == 401 ? "Unauthorized" : code == 404 ? "Not Found"
-                : code == 413 ? "Payload Too Large" : "Error";
+        String status = code == 200 ? "OK" : code == 400 ? "Bad Request" : code == 401 ? "Unauthorized"
+                : code == 404 ? "Not Found" : code == 405 ? "Method Not Allowed"
+                : code == 413 ? "Payload Too Large" : code == 500 ? "Internal Server Error" : "Error";
         String head = "HTTP/1.1 " + code + " " + status + "\r\n"
                 + "Content-Type: " + type + "\r\n"
                 + "Content-Length: " + body.length + "\r\n"
@@ -377,6 +381,19 @@ final class PhoneServer {
             case "/api/state":
                 json(out, 200, state(), ka);
                 return;
+            case "/api/config":
+                handleConfig(r, out, ka);
+                return;
+            case "/api/config/reset": {
+                if (!"POST".equals(r.method)) {
+                    json(out, 405, err("method not allowed"), ka);
+                    return;
+                }
+                RuntimeConfig.Config def = RuntimeConfig.reset(c);
+                invalidateApps();
+                json(out, 200, ok().put("config", RuntimeConfig.toJson(def)), ka);
+                return;
+            }
             case "/api/open":
                 json(out, 200, open(param(r, "app")), ka);
                 return;
@@ -900,6 +917,48 @@ final class PhoneServer {
     }
 
     // ---------------------------------------------------------------- actions
+
+    private synchronized void invalidateApps() {
+        apps = null;
+        appsAt = 0;
+        bannerPng.clear();
+    }
+
+    private void handleConfig(Req r, OutputStream out, boolean ka) throws Exception {
+        if ("GET".equals(r.method)) {
+            RuntimeConfig.Config cur = RuntimeConfig.load(c);
+            RuntimeConfig.Config def = RuntimeConfig.defaults(c);
+            json(out, 200, ok()
+                    .put("hasOverride", RuntimeConfig.hasOverride(c))
+                    .put("config", RuntimeConfig.toJson(cur))
+                    .put("defaults", RuntimeConfig.toJson(def)), ka);
+            return;
+        }
+        if ("POST".equals(r.method)) {
+            if (r.body.length > RuntimeConfig.MAX_BYTES) {
+                json(out, 413, err("config too large"), ka);
+                return;
+            }
+            if (r.body.length == 0) {
+                json(out, 400, err("empty JSON body"), ka);
+                return;
+            }
+            JSONObject parsed = RuntimeConfig.parseStrictObject(new String(r.body, StandardCharsets.UTF_8));
+            if (parsed == null) {
+                json(out, 400, err("invalid JSON object"), ka);
+                return;
+            }
+            RuntimeConfig.Config saved = RuntimeConfig.save(c, parsed);
+            if (saved == null) {
+                json(out, 500, err("failed to save config"), ka);
+                return;
+            }
+            invalidateApps();
+            json(out, 200, ok().put("config", RuntimeConfig.toJson(saved)), ka);
+            return;
+        }
+        json(out, 405, err("method not allowed"), ka);
+    }
 
     private synchronized AppRepo.Result apps() {
         if (apps == null || System.currentTimeMillis() - appsAt > 60_000) {

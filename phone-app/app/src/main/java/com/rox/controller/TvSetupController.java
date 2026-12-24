@@ -1,0 +1,735 @@
+package com.rox.controller;
+
+import android.app.Activity;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.os.Handler;
+import android.os.Looper;
+
+import org.json.JSONObject;
+
+import java.io.File;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.function.Consumer;
+
+/**
+ * Orchestrates TvSetupWizard against AdbTransport, TvProvisioner, TvAiPlanner, TvBackupStore, and TvApi.
+ * All blocking ADB/network/file operations run on a dedicated daemon worker thread so the UI never stalls.
+ */
+final class TvSetupController implements TvSetupWizard.Host {
+
+    interface Callbacks {
+        AiAssistant.Config loadAiConfig(String providerId);
+        void saveAiConfig(String providerId, String key, String model, String localUrl);
+        void showOllamaMeme(Runnable onAccepted);
+        void onQuickHdmiUpdated(String inputName, String shortLabel);
+        void requestMicPermission();
+        boolean hasMicPermission();
+        void onFinished(String tvIp, String token, boolean launchSimpleMode);
+        void onToast(String message);
+    }
+
+    private final Activity activity;
+    private final SharedPreferences prefs;
+    private final TvApi api;
+    private final Callbacks cb;
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final ExecutorService worker = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "rox-tv-setup");
+        t.setDaemon(true);
+        return t;
+    });
+
+    private volatile TvProvisioner activeProvisioner;
+    private volatile AdbTransport activeAdb;
+    private volatile TvProfile lastProfile;
+    private volatile TvPersonalizePlan lastPlan;
+    private volatile String activeHost;
+    private volatile int activePort = 5555;
+    private volatile boolean disposed;
+
+    TvSetupController(Activity activity, SharedPreferences prefs, TvApi api, Callbacks cb) {
+        this.activity = activity;
+        this.prefs = prefs;
+        this.api = api;
+        this.cb = cb;
+        this.activeHost = api != null ? api.getHost() : "192.168.1.6";
+    }
+
+    @Override
+    public String initialHost() {
+        String h = api != null ? api.getHost() : prefs.getString("host", "192.168.1.6");
+        return h == null || h.trim().isEmpty() ? "192.168.1.6" : h.trim();
+    }
+
+    @Override
+    public boolean hasExistingRollback() {
+        try {
+            return TvBackupStore.loadLatest(activity) != null;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    @Override
+    public AiAssistant.Config loadAiConfig(String providerId) {
+        return cb.loadAiConfig(providerId);
+    }
+
+    @Override
+    public void saveAiConfig(String providerId, String key, String model, String localUrl) {
+        cb.saveAiConfig(providerId, key, model, localUrl);
+    }
+
+    @Override
+    public void onShowOllamaMeme(Runnable onAccepted) {
+        cb.showOllamaMeme(onAccepted);
+    }
+
+    @Override
+    public void findTv(Consumer<String> onFound, Consumer<String> onError) {
+        final String hint = initialHost();
+        worker.execute(() -> {
+            try {
+                String found = TvApi.discoverTv(activity.getApplicationContext(), hint);
+                if (found != null && !found.trim().isEmpty()) {
+                    main.post(() -> {
+                        if (onFound != null) onFound.accept(found.trim());
+                    });
+                } else {
+                    main.post(() -> {
+                        if (onError != null) onError.accept("No TV found on port 8080 yet. Enter the TV IP manually and make sure ADB debugging is on.");
+                    });
+                }
+            } catch (Exception e) {
+                String msg = safeMsg(e, "Network scan failed. Enter the TV IP manually.");
+                main.post(() -> {
+                    if (onError != null) onError.accept(msg);
+                });
+            }
+        });
+    }
+
+    @Override
+    public void startProvision(String tvIp, int port, TvSetupWizard.ProgressSink sink) {
+        final String host = tvIp == null ? "" : tvIp.trim();
+        final int targetPort = port > 0 && port <= 65535 ? port : 5555;
+        activeHost = host;
+        activePort = targetPort;
+        if (host.isEmpty()) {
+            postComplete(sink, new TvSetupWizard.ProvisionSummary(
+                    false, "", "", "", 0, "", false, false,
+                    new ArrayList<>(), new ArrayList<>(),
+                    "TV IP address is empty.",
+                    "Enter your TV's Wi-Fi IP address (Settings → Network) and try again."));
+            return;
+        }
+        worker.execute(() -> {
+            TvProvisioner prov = new TvProvisioner(activity.getApplicationContext());
+            activeProvisioner = prov;
+            AdbTransport adb = null;
+            try {
+                adb = AdbTransport.createDefault(activity.getApplicationContext(), host, targetPort);
+                activeAdb = adb;
+                TvProvisioner.ProvisionResult res = prov.provision(
+                        activity.getApplicationContext(),
+                        adb,
+                        new TvProvisioner.ProgressListener() {
+                            @Override
+                            public void onStep(int stepIdx, int totalSteps, String title, String detail, int percent) {
+                                main.post(() -> sink.onStep(stepIdx, totalSteps, title, detail, percent));
+                            }
+
+                            @Override
+                            public void onLog(String line) {
+                                main.post(() -> sink.onLog(line));
+                            }
+                        });
+
+                if (res.snapshot != null) {
+                    lastProfile = toProfile(host, res.snapshot);
+                }
+
+                // If phone is not yet paired with the TV (or token invalid), trigger normal TV prompt cleanly
+                if (res.ok && res.healthOk && api != null) {
+                    api.setHost(host);
+                    prefs.edit().putString("host", host).apply();
+                    ensurePairedIfNeeded(sink);
+                }
+
+                List<TvSetupWizard.UiApp> uiApps = new ArrayList<>();
+                List<String> hdmi = new ArrayList<>();
+                String release = "";
+                if (res.snapshot != null) {
+                    release = res.snapshot.androidRelease == null ? "" : res.snapshot.androidRelease;
+                    if (res.snapshot.apps != null) {
+                        for (TvProvisioner.AppEntry a : res.snapshot.apps) {
+                            uiApps.add(new TvSetupWizard.UiApp(a.pkg, a.label, a.isSystem, a.isEnabled));
+                        }
+                    }
+                    if (res.snapshot.hdmiInputs != null) hdmi.addAll(res.snapshot.hdmiInputs);
+                }
+
+                postComplete(sink, new TvSetupWizard.ProvisionSummary(
+                        res.ok,
+                        res.tvModel == null ? "" : res.tvModel,
+                        res.abi == null ? "" : res.abi,
+                        release,
+                        res.ramMb,
+                        res.artifactSource == null ? "" : res.artifactSource,
+                        res.tvdRunning,
+                        res.healthOk,
+                        uiApps,
+                        hdmi,
+                        res.error,
+                        res.hint));
+            } catch (Exception e) {
+                postComplete(sink, new TvSetupWizard.ProvisionSummary(
+                        false, "", "", "", 0, "", false, false,
+                        new ArrayList<>(), new ArrayList<>(),
+                        safeMsg(e, "Provisioning failed unexpectedly."),
+                        "Verify Wi-Fi and ADB debugging on the TV, then tap Retry Setup."));
+            } finally {
+                closeQuietly(adb);
+                if (activeAdb == adb) activeAdb = null;
+                if (activeProvisioner == prov) activeProvisioner = null;
+            }
+        });
+    }
+
+    @Override
+    public void cancelProvision() {
+        TvProvisioner prov = activeProvisioner;
+        if (prov != null) prov.cancel();
+        AdbTransport adb = activeAdb;
+        if (adb != null) {
+            new Thread(() -> closeQuietly(adb), "rox-adb-cancel").start();
+        }
+    }
+
+    @Override
+    public void generatePlan(TvSetupWizard.PrefsInput input, TvSetupWizard.PlanSink sink) {
+        worker.execute(() -> {
+            try {
+                main.post(() -> sink.onStatus(input != null && input.skipAi
+                        ? "Building smart offline TV layout…"
+                        : "Inspecting installed apps & asking AI…"));
+
+                TvProfile profile = lastProfile;
+                if (profile == null) {
+                    // Best-effort live inspection if user skipped provisioning or re-opened directly
+                    profile = inspectQuickFallback(activeHost, activePort);
+                    if (profile != null) lastProfile = profile;
+                }
+                if (profile == null) {
+                    profile = new TvProfile(activeHost, "Android TV", "", "armeabi-v7a", 28, "9",
+                            1024, 300, 1024, "", new ArrayList<>(), new ArrayList<>(),
+                            1f, 1f, 1f, "opportunistic", "");
+                }
+
+                TvAiPlanner.UserPrefs up = toUserPrefs(input);
+                AiAssistant.Config aiCfg = null;
+                if (input != null && !input.skipAi) {
+                    String pid = input.aiProvider == null ? AiAssistant.PROV_GEMINI : input.aiProvider;
+                    if (!AiAssistant.PROV_NONE.equals(pid)) {
+                        saveAiConfig(pid,
+                                input.aiKey == null ? "" : input.aiKey,
+                                input.aiModel == null ? "" : input.aiModel,
+                                input.aiLocalUrl == null ? "" : input.aiLocalUrl);
+                        aiCfg = loadAiConfig(pid);
+                    }
+                }
+
+                TvPersonalizePlan plan = TvAiPlanner.plan(aiCfg, profile, up);
+                lastPlan = plan;
+                TvSetupWizard.UiPlan uiPlan = toUiPlan(plan, profile);
+                if (input != null && input.adBlockDns && input.dnsHost != null
+                        && TvPersonalizePlan.isAllowedDnsHost(input.dnsHost.trim())
+                        && !input.dnsHost.trim().isEmpty()) {
+                    uiPlan.enableAdBlockDns = true;
+                    uiPlan.privateDnsHost = input.dnsHost.trim();
+                }
+                main.post(() -> sink.onReady(uiPlan));
+            } catch (Exception e) {
+                String msg = safeMsg(e, "Couldn't generate personalization plan.");
+                main.post(() -> sink.onError(msg));
+            }
+        });
+    }
+
+    @Override
+    public void applyPlan(TvSetupWizard.UiPlan approvedUiPlan, TvSetupWizard.ApplySink sink) {
+        worker.execute(() -> {
+            AdbTransport adb = null;
+            try {
+                final int total = 5;
+                emitApply(sink, 0, total, "Saving rollback snapshot", "Capturing current TV settings for safe Undo…", 10);
+
+                TvProfile profile = lastProfile;
+                TvPersonalizePlan plan = fromUiPlan(approvedUiPlan, profile);
+                lastPlan = plan;
+
+                // Connect fresh ADB session (if available) to snapshot & apply system tweaks
+                adb = AdbTransport.createDefault(activity.getApplicationContext(), activeHost, activePort);
+                boolean adbReady = false;
+                try {
+                    adb.connect(5000, 20000);
+                    adbReady = true;
+                    emitLog(sink, "ADB connected to " + activeHost + ":" + activePort);
+                } catch (Exception e) {
+                    emitLog(sink, "ADB unavailable during apply (" + safeMsg(e, "connection failed") + ") — will still apply launcher layout via HTTP if paired.");
+                }
+
+                // Capture previous launcher config over HTTP if paired
+                JSONObject prevLauncherCfg = null;
+                boolean hadPrevOverride = false;
+                if (api != null && !api.getToken().isEmpty()) {
+                    TvApi.ApiResponse cfgResp = api.getTvConfig();
+                    if (cfgResp.code == 200 && cfgResp.json != null && cfgResp.json.optBoolean("ok", false)) {
+                        hadPrevOverride = cfgResp.json.optBoolean("hasOverride", false);
+                        prevLauncherCfg = cfgResp.json.optJSONObject("config");
+                    }
+                }
+
+                // Build & atomically save rollback snapshot before modifying anything on TV
+                List<String> plannedDisable = new ArrayList<>();
+                for (TvPersonalizePlan.DisableCandidate dc : plan.disableCandidates) {
+                    if (dc.enabled && !TvPersonalizePlan.isProtectedPackage(dc.pkg, profile)) {
+                        plannedDisable.add(dc.pkg);
+                    }
+                }
+                TvBackupStore.RollbackSnapshot snap = new TvBackupStore.RollbackSnapshot(
+                        System.currentTimeMillis(),
+                        activeHost,
+                        profile != null ? profile.model : "",
+                        prevLauncherCfg,
+                        hadPrevOverride,
+                        profile != null ? profile.animWindow : 1f,
+                        profile != null ? profile.animTransition : 1f,
+                        profile != null ? profile.animAnimator : 1f,
+                        profile != null ? profile.privateDnsMode : "opportunistic",
+                        profile != null ? profile.privateDnsSpecifier : "",
+                        plannedDisable,
+                        prefs.getString("quick_input_name", "CCTV Viewer (NVR)"),
+                        prefs.getString("quick_input_label", "CCTV"));
+                TvBackupStore.saveSnapshot(activity.getApplicationContext(), snap);
+                emitLog(sink, "Saved rollback snapshot (" + plannedDisable.size() + " reversible app change(s)).");
+
+                // Step 1: Apply TV launcher RuntimeConfig (HTTP live reload + ADB staging fallback)
+                emitApply(sink, 1, total, "Updating TV launcher layout", "Applying dock order, columns, greeting & wallpaper…", 35);
+                JSONObject launcherJson = plan.toLauncherConfigJson();
+                boolean configApplied = false;
+                if (api != null && !api.getToken().isEmpty()) {
+                    TvApi.ApiResponse postResp = api.postTvConfig(launcherJson);
+                    if (postResp.code == 200 && postResp.json != null && postResp.json.optBoolean("ok", false)) {
+                        configApplied = true;
+                        emitLog(sink, "Launcher config updated live via /api/config.");
+                    } else {
+                        emitLog(sink, "Live /api/config failed (HTTP " + postResp.code + "), falling back to ADB staging push.");
+                    }
+                }
+                if (!configApplied && adbReady) {
+                    new TvProvisioner(activity.getApplicationContext()).pushStagingRuntimeConfig(adb, launcherJson.toString());
+                    adb.shell("am start -a android.intent.action.MAIN -c android.intent.category.HOME -p com.rox.controller.tv");
+                    configApplied = true;
+                    emitLog(sink, "Pushed runtime config via ADB staging file & reloaded Home.");
+                }
+                if (!configApplied) {
+                    main.post(() -> sink.onDone(false,
+                            "Couldn't reach the TV to apply launcher layout.",
+                            "Keep ADB debugging on (or pair the phone first), then tap Apply again."));
+                    return;
+                }
+
+                // Step 2: Apply validated safe system commands via ADB (animations, trim-caches, DNS, disable-user)
+                List<String> cmds = TvBackupStore.buildApplyCommands(plan, profile);
+                emitApply(sink, 2, total, "Applying safe optimizations",
+                        adbReady ? ("Running " + cmds.size() + " validated TV setting(s)…") : "Skipping ADB system tweaks (no ADB link)",
+                        65);
+                int okCount = 0;
+                if (adbReady) {
+                    for (String cmd : cmds) {
+                        if (!TvBackupStore.isSafeShellCommand(cmd)) {
+                            emitLog(sink, "BLOCKED unsafe command: " + cmd);
+                            continue;
+                        }
+                        AdbTransport.ShellResult sr = adb.shell(cmd);
+                        if (sr.isOk()) okCount++;
+                        emitLog(sink, (sr.isOk() ? "OK " : "WARN(" + sr.exitCode + ") ") + cmd);
+                    }
+                }
+
+                // Step 3: Save Quick HDMI toggle preferences locally on this phone
+                emitApply(sink, 3, total, "Syncing remote shortcuts", "Updating Quick HDMI toggle & preferences…", 88);
+                if (plan.quickHdmiInput != null && !plan.quickHdmiInput.isEmpty()
+                        && plan.quickHdmiName != null && !plan.quickHdmiName.isEmpty()) {
+                    String inName = plan.quickHdmiInput;
+                    String shortLbl = plan.quickHdmiName;
+                    main.post(() -> cb.onQuickHdmiUpdated(inName, shortLbl));
+                    emitLog(sink, "Quick HDMI toggle synced: " + shortLbl + " -> " + inName);
+                }
+
+                // Step 4: Done!
+                String summary = "Applied layout (" + plan.dockPackages.size() + " dock apps"
+                        + (adbReady ? (", " + okCount + "/" + cmds.size() + " optimizations") : "")
+                        + "). Rollback saved for one-tap Undo.";
+                emitApply(sink, 4, total, "All set!", summary, 100);
+                main.post(() -> sink.onDone(true, summary, null));
+            } catch (Exception e) {
+                String msg = safeMsg(e, "Failed while applying TV settings.");
+                emitLog(sink, "ERROR: " + msg);
+                main.post(() -> sink.onDone(false, msg,
+                        "Your previous settings were saved. You can Retry or tap Undo TV Changes."));
+            } finally {
+                closeQuietly(adb);
+            }
+        });
+    }
+
+    @Override
+    public void undoLastChanges(TvSetupWizard.ApplySink sink) {
+        worker.execute(() -> {
+            AdbTransport adb = null;
+            try {
+                TvBackupStore.RollbackSnapshot snap = TvBackupStore.loadLatest(activity.getApplicationContext());
+                if (snap == null) {
+                    main.post(() -> sink.onDone(false, "No rollback snapshot found.",
+                            "Undo becomes available after applying a setup plan."));
+                    return;
+                }
+                final int total = 3;
+                emitApply(sink, 0, total, "Restoring TV settings", "Loading rollback snapshot from " + snap.tvModel + "…", 20);
+
+                String host = snap.tvHost == null || snap.tvHost.isEmpty() ? activeHost : snap.tvHost;
+                adb = AdbTransport.createDefault(activity.getApplicationContext(), host, activePort);
+                boolean adbReady = false;
+                try {
+                    adb.connect(5000, 20000);
+                    adbReady = true;
+                } catch (Exception e) {
+                    emitLog(sink, "ADB unavailable during Undo: " + safeMsg(e, "connection failed"));
+                }
+
+                List<String> undoCmds = TvBackupStore.buildUndoCommands(snap);
+                int okCount = 0;
+                if (adbReady) {
+                    for (String cmd : undoCmds) {
+                        if (!TvBackupStore.isSafeShellCommand(cmd)) continue;
+                        AdbTransport.ShellResult sr = adb.shell(cmd);
+                        if (sr.isOk()) okCount++;
+                        emitLog(sink, (sr.isOk() ? "OK " : "WARN ") + cmd);
+                    }
+                }
+
+                emitApply(sink, 1, total, "Restoring launcher layout", "Reverting dock, grid & wallpaper settings…", 65);
+                if (api != null && !api.getToken().isEmpty()) {
+                    if (snap.hadPreviousLauncherOverride && snap.previousLauncherConfig != null) {
+                        api.postTvConfig(snap.previousLauncherConfig);
+                        emitLog(sink, "Restored previous /api/config override.");
+                    } else {
+                        api.resetTvConfig();
+                        emitLog(sink, "Reset TV launcher to config.xml defaults via /api/config/reset.");
+                    }
+                } else if (adbReady) {
+                    if (snap.hadPreviousLauncherOverride && snap.previousLauncherConfig != null) {
+                        new TvProvisioner(activity.getApplicationContext())
+                                .pushStagingRuntimeConfig(adb, snap.previousLauncherConfig.toString());
+                    }
+                    adb.shell("am start -a android.intent.action.MAIN -c android.intent.category.HOME -p com.rox.controller.tv");
+                }
+
+                if (snap.prevQuickHdmiInput != null && !snap.prevQuickHdmiInput.isEmpty()
+                        && snap.prevQuickHdmiName != null && !snap.prevQuickHdmiName.isEmpty()) {
+                    String prevIn = snap.prevQuickHdmiInput;
+                    String prevLbl = snap.prevQuickHdmiName;
+                    main.post(() -> cb.onQuickHdmiUpdated(prevIn, prevLbl));
+                }
+
+                String msg = "Restored TV launcher"
+                        + (adbReady ? (" and " + okCount + "/" + undoCmds.size() + " system settings.") : " layout (reconnect ADB to re-enable apps/DNS).");
+                emitApply(sink, 2, total, "Undo complete", msg, 100);
+                main.post(() -> sink.onDone(true, msg, null));
+            } catch (Exception e) {
+                String msg = safeMsg(e, "Undo failed.");
+                main.post(() -> sink.onDone(false, msg, "Make sure the TV is awake with ADB enabled and try Undo again."));
+            } finally {
+                closeQuietly(adb);
+            }
+        });
+    }
+
+    @Override
+    public void exportProfile(TvSetupWizard.UiPlan uiPlan, Consumer<String> onResult) {
+        worker.execute(() -> {
+            try {
+                TvProfile profile = lastProfile;
+                TvPersonalizePlan plan = fromUiPlan(uiPlan, profile);
+                String json = TvBackupStore.exportProfileJson(profile, plan);
+                File saved = TvBackupStore.saveProfileExport(activity.getApplicationContext(), profile, plan);
+                main.post(() -> {
+                    try {
+                        ClipboardManager cm = (ClipboardManager) activity.getSystemService(Context.CLIPBOARD_SERVICE);
+                        if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("Rox TV Profile", json));
+                    } catch (Exception ignored) {
+                    }
+                    String msg = "Saved " + saved.getName() + " & copied JSON to clipboard.";
+                    if (onResult != null) onResult.accept(msg);
+                    else cb.onToast(msg);
+                });
+            } catch (Exception e) {
+                String msg = "Export failed: " + safeMsg(e, "storage error");
+                main.post(() -> {
+                    if (onResult != null) onResult.accept(msg);
+                });
+            }
+        });
+    }
+
+    @Override
+    public void requestMicPermission() {
+        cb.requestMicPermission();
+    }
+
+    @Override
+    public boolean hasMicPermission() {
+        return cb.hasMicPermission();
+    }
+
+    @Override
+    public void onWizardFinished(String tvIp, boolean launchSimpleMode) {
+        if (tvIp != null && !tvIp.trim().isEmpty()) {
+            activeHost = tvIp.trim();
+            if (api != null) api.setHost(activeHost);
+            prefs.edit().putString("host", activeHost).apply();
+        }
+        prefs.edit().putBoolean("setup_done", true).apply();
+        String tok = api != null ? api.getToken() : prefs.getString("token", "");
+        dispose();
+        cb.onFinished(activeHost, tok, launchSimpleMode);
+    }
+
+    void dispose() {
+        if (disposed) return;
+        disposed = true;
+        cancelProvision();
+        worker.shutdownNow();
+    }
+
+    // ------------------------------------------------------------ helpers
+
+    private void ensurePairedIfNeeded(TvSetupWizard.ProgressSink sink) {
+        if (api == null) return;
+        // Check existing token first so re-running setup never wipes or re-prompts valid pairings
+        if (!api.getToken().isEmpty()) {
+            TvApi.ApiResponse chk = api.state();
+            if (chk.code == 200) {
+                main.post(() -> sink.onLog("Existing pairing token verified — keeping saved pairing."));
+                return;
+            }
+        }
+        main.post(() -> sink.onLog("Requesting pairing prompt on TV (tap Allow with your remote)…"));
+        TvApi.ApiResponse pairRes = api.pair();
+        if (pairRes.code != 200 || pairRes.json == null || !pairRes.json.optBoolean("ok", false)) {
+            main.post(() -> sink.onLog("Pairing skipped (" + (pairRes.error != null ? pairRes.error : "HTTP " + pairRes.code) + ") — you can pair right after setup."));
+            return;
+        }
+        String id = pairRes.json.optString("id", "");
+        if (id.isEmpty()) return;
+        long deadline = System.currentTimeMillis() + 25_000L;
+        while (System.currentTimeMillis() < deadline && !disposed) {
+            try { Thread.sleep(1000); } catch (InterruptedException ie) { return; }
+            TvApi.ApiResponse st = api.pairStatus(id);
+            if (st.code != 200 || st.json == null) continue;
+            String state = st.json.optString("state", "");
+            if ("allowed".equals(state)) {
+                String tok = st.json.optString("token", "");
+                if (!tok.isEmpty()) {
+                    api.setToken(tok);
+                    prefs.edit().putString("token", tok).apply();
+                    main.post(() -> sink.onLog("Paired phone automatically with TV."));
+                }
+                return;
+            }
+            if ("refused".equals(state) || "expired".equals(state)) {
+                main.post(() -> sink.onLog("TV pairing prompt was " + state + " — you can pair later."));
+                return;
+            }
+        }
+    }
+
+    private TvProfile inspectQuickFallback(String host, int port) {
+        AdbTransport adb = null;
+        try {
+            adb = AdbTransport.createDefault(activity.getApplicationContext(), host, port);
+            adb.connect(4000, 10000);
+            TvProvisioner.TvSnapshot snap = new TvProvisioner(activity.getApplicationContext()).inspectTv(adb, null);
+            return snap != null ? toProfile(host, snap) : null;
+        } catch (Exception ignored) {
+            return null;
+        } finally {
+            closeQuietly(adb);
+        }
+    }
+
+    private static TvProfile toProfile(String host, TvProvisioner.TvSnapshot s) {
+        List<TvProfile.AppItem> apps = new ArrayList<>();
+        if (s.apps != null) {
+            for (TvProvisioner.AppEntry a : s.apps) {
+                apps.add(new TvProfile.AppItem(a.pkg, a.label, a.isSystem, a.isEnabled));
+            }
+        }
+        return new TvProfile(host, s.model, s.manufacturer, s.abi, s.sdkInt, s.androidRelease,
+                s.ramTotalMb, s.ramAvailMb, s.storageFreeMb, s.homePkg, apps, s.hdmiInputs,
+                parseScale(s.animWindow), parseScale(s.animTransition), parseScale(s.animAnimator),
+                s.privateDnsMode, s.privateDnsSpecifier);
+    }
+
+    private static float parseScale(String raw) {
+        if (raw == null || raw.trim().isEmpty() || "null".equalsIgnoreCase(raw.trim())) return 1f;
+        try {
+            return Float.parseFloat(raw.trim());
+        } catch (NumberFormatException ignored) {
+            return 1f;
+        }
+    }
+
+    private static TvAiPlanner.UserPrefs toUserPrefs(TvSetupWizard.PrefsInput in) {
+        if (in == null) return TvAiPlanner.UserPrefs.defaults();
+        return new TvAiPlanner.UserPrefs(
+                in.preset == null ? "minimal" : in.preset,
+                in.greetingName == null ? "" : in.greetingName,
+                in.voiceLang == null ? "en" : in.voiceLang,
+                in.columns,
+                in.useWallpaper,
+                in.wallpaperSeconds,
+                in.showRecentlyWatched,
+                in.optimizeDebloat,
+                in.adBlockDns,
+                in.quickHdmiInput == null ? "" : in.quickHdmiInput,
+                in.quickHdmiName == null ? "" : in.quickHdmiName);
+    }
+
+    private static TvSetupWizard.UiPlan toUiPlan(TvPersonalizePlan p, TvProfile profile) {
+        TvSetupWizard.UiPlan u = new TvSetupWizard.UiPlan();
+        u.source = p.source;
+        u.summary = p.summary;
+        u.greetingName = p.greetingName;
+        u.columns = p.columns;
+        u.dockColumns = p.dockColumns;
+        u.dockPackages = new ArrayList<>(p.dockPackages);
+        u.hiddenPackages = new ArrayList<>(p.hiddenPackages);
+        u.showRecentlyWatched = p.showRecentlyWatched;
+        u.useWallpaper = p.useWallpaper;
+        u.wallpaperSeconds = p.wallpaperSeconds;
+        u.animScale = p.animScale;
+        u.trimCaches = p.trimCaches;
+        u.enableAdBlockDns = p.enableAdBlockDns;
+        u.privateDnsHost = p.privateDnsHost;
+        u.quickHdmiInput = p.quickHdmiInput;
+        u.quickHdmiName = p.quickHdmiName;
+        u.voiceLang = p.voiceLang;
+        u.rejectedNotes = new ArrayList<>(p.rejectedNotes);
+        u.disableItems = new ArrayList<>();
+        for (TvPersonalizePlan.DisableCandidate dc : p.disableCandidates) {
+            boolean locked = TvPersonalizePlan.isProtectedPackage(dc.pkg, profile);
+            u.disableItems.add(new TvSetupWizard.UiDisableItem(
+                    dc.pkg, dc.label, dc.reason, dc.risk, !locked && dc.enabled, locked));
+        }
+        Map<String, String> labels = new LinkedHashMap<>();
+        if (profile != null && profile.apps != null) {
+            for (TvProfile.AppItem a : profile.apps) {
+                labels.put(a.pkg, a.label);
+            }
+        }
+        u.appLabels = labels;
+        return u;
+    }
+
+    private static TvPersonalizePlan fromUiPlan(TvSetupWizard.UiPlan u, TvProfile profile) {
+        if (u == null) {
+            return new TvPersonalizePlan("heuristic", "", "", 4, 6,
+                    new ArrayList<>(), new ArrayList<>(), false, true, 30,
+                    1f, false, false, "", "", "", "en",
+                    new ArrayList<>(), new ArrayList<>());
+        }
+        List<String> dock = new ArrayList<>();
+        if (u.dockPackages != null) {
+            for (String pkg : u.dockPackages) {
+                if (TvPersonalizePlan.isValidPackageName(pkg) && !dock.contains(pkg) && dock.size() < 12) {
+                    dock.add(pkg);
+                }
+            }
+        }
+        List<String> hidden = new ArrayList<>();
+        if (u.hiddenPackages != null) {
+            for (String pkg : u.hiddenPackages) {
+                if (TvPersonalizePlan.isValidPackageName(pkg) && !dock.contains(pkg)
+                        && !hidden.contains(pkg) && hidden.size() < 64) {
+                    hidden.add(pkg);
+                }
+            }
+        }
+        String dns = u.privateDnsHost == null ? "" : u.privateDnsHost.trim();
+        String safeDns = (u.enableAdBlockDns && TvPersonalizePlan.isAllowedDnsHost(dns) && !dns.isEmpty())
+                ? dns : (u.enableAdBlockDns ? TvPersonalizePlan.DNS_ADGUARD : "");
+        List<TvPersonalizePlan.DisableCandidate> disables = new ArrayList<>();
+        if (u.disableItems != null) {
+            for (TvSetupWizard.UiDisableItem item : u.disableItems) {
+                if (item == null || !TvPersonalizePlan.isValidPackageName(item.pkg)) continue;
+                boolean locked = item.locked || TvPersonalizePlan.isProtectedPackage(item.pkg, profile);
+                disables.add(new TvPersonalizePlan.DisableCandidate(
+                        item.pkg, item.label, item.reason, !locked && item.selected, item.risk));
+            }
+        }
+        return new TvPersonalizePlan(
+                u.source == null ? "heuristic" : u.source,
+                u.summary,
+                u.greetingName,
+                u.columns,
+                u.dockColumns,
+                dock,
+                hidden,
+                u.showRecentlyWatched,
+                u.useWallpaper,
+                u.wallpaperSeconds,
+                u.animScale,
+                u.trimCaches,
+                u.enableAdBlockDns,
+                safeDns,
+                u.quickHdmiInput,
+                u.quickHdmiName,
+                u.voiceLang,
+                disables,
+                u.rejectedNotes);
+    }
+
+    private void postComplete(TvSetupWizard.ProgressSink sink, TvSetupWizard.ProvisionSummary summary) {
+        main.post(() -> sink.onComplete(summary));
+    }
+
+    private void emitApply(TvSetupWizard.ApplySink sink, int idx, int total, String label, String detail, int pct) {
+        main.post(() -> sink.onStep(idx, total, label, detail, pct));
+    }
+
+    private void emitLog(TvSetupWizard.ApplySink sink, String line) {
+        main.post(() -> sink.onLog(line));
+    }
+
+    private static void closeQuietly(AdbTransport adb) {
+        if (adb != null) {
+            try { adb.close(); } catch (Exception ignored) {}
+        }
+    }
+
+    private static String safeMsg(Exception e, String fallback) {
+        String m = e == null ? null : e.getMessage();
+        return (m == null || m.trim().isEmpty()) ? fallback : m.trim();
+    }
+}

@@ -114,6 +114,20 @@ final class AiAssistant {
         "gemini-flash-lite-latest"
     };
 
+    static final class RawResult {
+        final boolean ok;
+        final String text;
+        final String providerBadge;
+        final String error;
+
+        RawResult(boolean ok, String text, String providerBadge, String error) {
+            this.ok = ok;
+            this.text = text == null ? "" : text;
+            this.providerBadge = providerBadge == null ? "" : providerBadge;
+            this.error = error;
+        }
+    }
+
     static final class Plan {
         final String reply;
         final String lang; // "en", "hi", "pa", "hinglish"
@@ -217,6 +231,53 @@ final class AiAssistant {
             case PROV_GEMINI:
             default:
                 return callGemini(cfg.apiKey, cfg.customModel, systemPrompt, history, userMsg, smart);
+        }
+    }
+
+    static RawResult callJsonPrompt(Config cfg, String systemPrompt, String userPrompt,
+                                    boolean useTier2, int maxTokens) {
+        if (cfg == null || PROV_NONE.equals(cfg.provider)) {
+            return new RawResult(false, "", "Offline", "no_provider");
+        }
+        ProviderMeta meta = metaFor(cfg.provider);
+        if (meta.needsKey && cfg.apiKey.isEmpty()) {
+            return new RawResult(false, "", "No Key", "no_key");
+        }
+        String sys = systemPrompt == null ? "" : systemPrompt;
+        String usr = userPrompt == null ? "" : userPrompt;
+        int tokens = Math.max(128, Math.min(4096, maxTokens));
+        int readTimeoutMs = 18000;
+
+        switch (cfg.provider) {
+            case PROV_OPENAI:
+                return callOpenAiCompatRaw("https://api.openai.com/v1/chat/completions",
+                        cfg.apiKey,
+                        pickModel(cfg.customModel, useTier2 ? meta.defaultModelSmart : meta.defaultModelFast),
+                        sys, null, usr, meta.shortLabel, false, true, tokens, readTimeoutMs);
+            case PROV_GROQ:
+                return callOpenAiCompatRaw("https://api.groq.com/openai/v1/chat/completions",
+                        cfg.apiKey,
+                        pickModel(cfg.customModel, useTier2 ? meta.defaultModelSmart : meta.defaultModelFast),
+                        sys, null, usr, meta.shortLabel, false, true, tokens, readTimeoutMs);
+            case PROV_OPENROUTER:
+                return callOpenAiCompatRaw("https://openrouter.ai/api/v1/chat/completions",
+                        cfg.apiKey,
+                        pickModel(cfg.customModel, useTier2 ? meta.defaultModelSmart : meta.defaultModelFast),
+                        sys, null, usr, meta.shortLabel, true, false, tokens, readTimeoutMs);
+            case PROV_OLLAMA: {
+                String endpoint = normalizeLocalEndpoint(cfg.localUrl);
+                return callOpenAiCompatRaw(endpoint,
+                        cfg.apiKey,
+                        pickModel(cfg.customModel, meta.defaultModelFast),
+                        sys, null, usr, "Local AI", false, false, tokens, readTimeoutMs);
+            }
+            case PROV_ANTHROPIC:
+                return callAnthropicRaw(cfg.apiKey,
+                        pickModel(cfg.customModel, useTier2 ? meta.defaultModelSmart : meta.defaultModelFast),
+                        sys, null, usr, useTier2, tokens, readTimeoutMs);
+            case PROV_GEMINI:
+            default:
+                return callGeminiRaw(cfg.apiKey, cfg.customModel, sys, null, usr, useTier2, tokens, readTimeoutMs);
         }
     }
 
@@ -598,68 +659,109 @@ final class AiAssistant {
 
     private static Plan callGemini(String apiKey, String customModel, String systemPrompt,
                                    JSONArray history, String userMsg, boolean useTier2) {
-        JSONArray contents = new JSONArray();
+        byte[] body = buildGeminiBody(systemPrompt, history, userMsg, 420);
+        if (body == null) {
+            return new Plan("Couldn't build AI request.", "en", null, true, useTier2, "Gemini", "build_error");
+        }
+        String[] chain = geminiModelChain(customModel, useTier2);
+        String lastErr = "AI unavailable";
+
+        for (String model : chain) {
+            boolean isT2 = "gemini-3-flash-preview".equals(model);
+            String badge = isT2 ? "Gemini Flash" : "Gemini Lite";
+            RawResult res = postGeminiOnce(apiKey, model, body, badge, 12000);
+            if (!res.ok) {
+                lastErr = res.error != null ? res.error : lastErr;
+                if ("HTTP 400".equals(res.error) || "HTTP 401".equals(res.error) || "HTTP 403".equals(res.error)) {
+                    return new Plan("Check your Gemini API key in More → AI Voice Assistant.", "en", null, true, useTier2, "Gemini", lastErr);
+                }
+                continue;
+            }
+            Plan parsed = parsePlanText(res.text, true, isT2, badge);
+            if (parsed != null) return parsed;
+        }
+        return new Plan("Couldn't reach Gemini right now. Try again in a moment.", "en", null, true, useTier2, "Gemini", lastErr);
+    }
+
+    private static RawResult callGeminiRaw(String apiKey, String customModel, String systemPrompt,
+                                           JSONArray history, String userMsg, boolean useTier2,
+                                           int maxTokens, int readTimeoutMs) {
+        byte[] body = buildGeminiBody(systemPrompt, history, userMsg, maxTokens);
+        if (body == null) {
+            return new RawResult(false, "", "Gemini", "build_error");
+        }
+        String[] chain = geminiModelChain(customModel, useTier2);
+        String lastErr = "AI unavailable";
+        for (String model : chain) {
+            boolean isT2 = "gemini-3-flash-preview".equals(model);
+            String badge = isT2 ? "Gemini Flash" : "Gemini Lite";
+            RawResult res = postGeminiOnce(apiKey, model, body, badge, readTimeoutMs);
+            if (res.ok && !res.text.trim().isEmpty()) return res;
+            lastErr = res.error != null ? res.error : lastErr;
+            if ("HTTP 400".equals(res.error) || "HTTP 401".equals(res.error) || "HTTP 403".equals(res.error)) {
+                return new RawResult(false, "", "Gemini", lastErr);
+            }
+        }
+        return new RawResult(false, "", "Gemini", lastErr);
+    }
+
+    private static String[] geminiModelChain(String customModel, boolean useTier2) {
+        return (customModel != null && !customModel.trim().isEmpty())
+                ? new String[]{customModel.trim()}
+                : (useTier2 ? GEMINI_TIER2_MODELS : GEMINI_TIER1_MODELS);
+    }
+
+    private static byte[] buildGeminiBody(String systemPrompt, JSONArray history, String userMsg, int maxTokens) {
         try {
+            JSONArray contents = new JSONArray();
             if (history != null) {
                 int start = Math.max(0, history.length() - 6);
                 for (int i = start; i < history.length(); i++) contents.put(history.getJSONObject(i));
             }
             contents.put(new JSONObject().put("role", "user")
                     .put("parts", new JSONArray().put(new JSONObject().put("text", userMsg))));
-        } catch (Exception e) {
-            return new Plan("Couldn't build AI request.", "en", null, true, useTier2, "Gemini", e.getMessage());
-        }
-
-        JSONObject payload = new JSONObject();
-        try {
+            JSONObject payload = new JSONObject();
             payload.put("systemInstruction", new JSONObject().put("parts",
                     new JSONArray().put(new JSONObject().put("text", systemPrompt))));
             payload.put("contents", contents);
             payload.put("generationConfig", new JSONObject()
                     .put("responseMimeType", "application/json")
                     .put("temperature", 0.15)
-                    .put("maxOutputTokens", 420));
+                    .put("maxOutputTokens", maxTokens));
+            return payload.toString().getBytes(StandardCharsets.UTF_8);
         } catch (Exception e) {
-            return new Plan("Couldn't build AI request.", "en", null, true, useTier2, "Gemini", e.getMessage());
+            return null;
         }
+    }
 
-        String[] chain = (customModel != null && !customModel.trim().isEmpty())
-                ? new String[]{customModel.trim()}
-                : (useTier2 ? GEMINI_TIER2_MODELS : GEMINI_TIER1_MODELS);
-        byte[] body = payload.toString().getBytes(StandardCharsets.UTF_8);
-        String lastErr = "AI unavailable";
-
-        for (String model : chain) {
-            HttpURLConnection conn = null;
-            try {
-                URL url = new URL("https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent?key=" + apiKey);
-                conn = openPost(url, body, null, false);
-                int code = conn.getResponseCode();
-                String respStr = readResp(conn, code);
-                if (code != 200) {
-                    lastErr = "HTTP " + code;
-                    if (code == 400 || code == 401 || code == 403) {
-                        return new Plan("Check your Gemini API key in More → AI Voice Assistant.", "en", null, true, useTier2, "Gemini", lastErr);
-                    }
-                    continue;
-                }
-                JSONObject root = new JSONObject(respStr);
-                JSONArray cands = root.optJSONArray("candidates");
-                if (cands == null || cands.length() == 0) continue;
-                JSONArray parts = cands.getJSONObject(0).getJSONObject("content").optJSONArray("parts");
-                if (parts == null || parts.length() == 0) continue;
-                StringBuilder sb = new StringBuilder();
-                for (int i = 0; i < parts.length(); i++) sb.append(parts.getJSONObject(i).optString("text", ""));
-                boolean isT2 = "gemini-3-flash-preview".equals(model);
-                Plan parsed = parsePlanText(sb.toString(), true, isT2, isT2 ? "Gemini Flash" : "Gemini Lite");
-                if (parsed != null) return parsed;
-            } catch (Exception e) {
-                lastErr = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
-            } finally {
-                if (conn != null) conn.disconnect();
+    private static RawResult postGeminiOnce(String apiKey, String model, byte[] body, String badge, int readTimeoutMs) {
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL("https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent?key=" + apiKey);
+            conn = openPost(url, body, null, false, readTimeoutMs);
+            int code = conn.getResponseCode();
+            String respStr = readResp(conn, code);
+            if (code != 200) {
+                return new RawResult(false, "", "Gemini", "HTTP " + code);
             }
+            JSONObject root = new JSONObject(respStr);
+            JSONArray cands = root.optJSONArray("candidates");
+            if (cands == null || cands.length() == 0) {
+                return new RawResult(false, "", badge, "empty");
+            }
+            JSONArray parts = cands.getJSONObject(0).getJSONObject("content").optJSONArray("parts");
+            if (parts == null || parts.length() == 0) {
+                return new RawResult(false, "", badge, "empty");
+            }
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < parts.length(); i++) sb.append(parts.getJSONObject(i).optString("text", ""));
+            return new RawResult(true, sb.toString(), badge, null);
+        } catch (Exception e) {
+            String err = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+            return new RawResult(false, "", "Gemini", err);
+        } finally {
+            if (conn != null) conn.disconnect();
         }
-        return new Plan("Couldn't reach Gemini right now. Try again in a moment.", "en", null, true, useTier2, "Gemini", lastErr);
     }
 
     // ------------------------------------------------------------ Providers 2-5: OpenAI-compatible (OpenAI, Groq, OpenRouter, Ollama/Local)
@@ -668,6 +770,33 @@ final class AiAssistant {
                                          String systemPrompt, JSONArray history, String userMsg,
                                          String badge, boolean useTier2, boolean isOpenRouter,
                                          boolean forceJsonObj) {
+        RawResult res = callOpenAiCompatRaw(endpoint, apiKey, model, systemPrompt, history, userMsg,
+                badge, isOpenRouter, forceJsonObj, 420, 12000);
+        if (res.ok) {
+            Plan parsed = parsePlanText(res.text, true, useTier2, badge);
+            if (parsed != null) return parsed;
+            return new Plan("Couldn't parse " + badge + " reply as TV command JSON.", "en", null, true, useTier2, badge, "bad_json");
+        }
+        String err = res.error == null ? "" : res.error;
+        if ("HTTP 401".equals(err) || "HTTP 403".equals(err)) {
+            return new Plan("Check your " + badge + " API key in More → AI Voice Assistant.", "en", null, true, useTier2, badge, err);
+        }
+        if (err.startsWith("HTTP ")) {
+            return new Plan(badge + " returned " + err + ". Check model/endpoint settings.", "en", null, true, useTier2, badge, err);
+        }
+        if ("empty".equals(err)) {
+            return new Plan(badge + " returned an empty response.", "en", null, true, useTier2, badge, "empty");
+        }
+        String msg = "Local AI".equals(badge)
+                ? "Can't reach local AI server. Is your RAM-heavy PC/Mac rig awake on Wi-Fi?"
+                : "Couldn't reach " + badge + " right now. Try again in a moment.";
+        return new Plan(msg, "en", null, true, useTier2, badge, err);
+    }
+
+    private static RawResult callOpenAiCompatRaw(String endpoint, String apiKey, String model,
+                                                 String systemPrompt, JSONArray history, String userMsg,
+                                                 String badge, boolean isOpenRouter, boolean forceJsonObj,
+                                                 int maxTokens, int readTimeoutMs) {
         JSONArray messages = new JSONArray();
         try {
             messages.put(new JSONObject().put("role", "system").put("content", systemPrompt));
@@ -688,7 +817,7 @@ final class AiAssistant {
                     .put("model", model)
                     .put("messages", messages)
                     .put("temperature", 0.15)
-                    .put("max_tokens", 420);
+                    .put("max_tokens", maxTokens);
             if (forceJsonObj) {
                 payload.put("response_format", new JSONObject().put("type", "json_object"));
             }
@@ -696,32 +825,24 @@ final class AiAssistant {
             byte[] body = payload.toString().getBytes(StandardCharsets.UTF_8);
             HttpURLConnection conn = null;
             try {
-                conn = openPost(new URL(endpoint), body, apiKey, isOpenRouter);
+                conn = openPost(new URL(endpoint), body, apiKey, isOpenRouter, readTimeoutMs);
                 int code = conn.getResponseCode();
                 String respStr = readResp(conn, code);
                 if (code != 200) {
-                    if (code == 401 || code == 403) {
-                        return new Plan("Check your " + badge + " API key in More → AI Voice Assistant.", "en", null, true, useTier2, badge, "HTTP " + code);
-                    }
-                    return new Plan(badge + " returned HTTP " + code + ". Check model/endpoint settings.", "en", null, true, useTier2, badge, "HTTP " + code);
+                    return new RawResult(false, "", badge, "HTTP " + code);
                 }
                 JSONObject root = new JSONObject(respStr);
                 JSONArray choices = root.optJSONArray("choices");
                 if (choices == null || choices.length() == 0) {
-                    return new Plan(badge + " returned an empty response.", "en", null, true, useTier2, badge, "empty");
+                    return new RawResult(false, "", badge, "empty");
                 }
                 String txt = choices.getJSONObject(0).getJSONObject("message").optString("content", "");
-                Plan parsed = parsePlanText(txt, true, useTier2, badge);
-                if (parsed != null) return parsed;
-                return new Plan("Couldn't parse " + badge + " reply as TV command JSON.", "en", null, true, useTier2, badge, "bad_json");
+                return new RawResult(true, txt, badge, null);
             } finally {
                 if (conn != null) conn.disconnect();
             }
         } catch (Exception e) {
-            String msg = "Local AI".equals(badge)
-                    ? "Can't reach local AI server. Is your RAM-heavy PC/Mac rig awake on Wi-Fi?"
-                    : "Couldn't reach " + badge + " right now. Try again in a moment.";
-            return new Plan(msg, "en", null, true, useTier2, badge, e.getMessage());
+            return new RawResult(false, "", badge, e.getMessage());
         }
     }
 
@@ -729,6 +850,25 @@ final class AiAssistant {
 
     private static Plan callAnthropic(String apiKey, String model, String systemPrompt,
                                       JSONArray history, String userMsg, boolean useTier2) {
+        RawResult res = callAnthropicRaw(apiKey, model, systemPrompt, history, userMsg, useTier2, 420, 10000);
+        if (res.ok) {
+            Plan parsed = parsePlanText(res.text, true, useTier2, res.providerBadge);
+            if (parsed != null) return parsed;
+            return new Plan("Couldn't parse Claude reply as TV command JSON.", "en", null, true, useTier2, "Claude", "bad_json");
+        }
+        String err = res.error == null ? "" : res.error;
+        if ("HTTP 401".equals(err) || "HTTP 403".equals(err)) {
+            return new Plan("Check your Claude API key in More → AI Voice Assistant.", "en", null, true, useTier2, "Claude", err);
+        }
+        if (err.startsWith("HTTP ")) {
+            return new Plan("Claude returned " + err + ". Check model/key settings.", "en", null, true, useTier2, "Claude", err);
+        }
+        return new Plan("Couldn't reach Claude right now. Try again in a moment.", "en", null, true, useTier2, "Claude", err);
+    }
+
+    private static RawResult callAnthropicRaw(String apiKey, String model, String systemPrompt,
+                                              JSONArray history, String userMsg, boolean useTier2,
+                                              int maxTokens, int readTimeoutMs) {
         JSONArray messages = new JSONArray();
         try {
             if (history != null) {
@@ -746,7 +886,7 @@ final class AiAssistant {
 
             JSONObject payload = new JSONObject()
                     .put("model", model)
-                    .put("max_tokens", 420)
+                    .put("max_tokens", maxTokens)
                     .put("temperature", 0.15)
                     .put("system", systemPrompt)
                     .put("messages", messages);
@@ -757,7 +897,7 @@ final class AiAssistant {
                 conn = (HttpURLConnection) new URL("https://api.anthropic.com/v1/messages").openConnection();
                 conn.setRequestMethod("POST");
                 conn.setConnectTimeout(4500);
-                conn.setReadTimeout(10000);
+                conn.setReadTimeout(readTimeoutMs);
                 conn.setDoOutput(true);
                 conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
                 conn.setRequestProperty("x-api-key", apiKey);
@@ -768,10 +908,7 @@ final class AiAssistant {
                 int code = conn.getResponseCode();
                 String respStr = readResp(conn, code);
                 if (code != 200) {
-                    if (code == 401 || code == 403) {
-                        return new Plan("Check your Claude API key in More → AI Voice Assistant.", "en", null, true, useTier2, "Claude", "HTTP " + code);
-                    }
-                    return new Plan("Claude returned HTTP " + code + ". Check model/key settings.", "en", null, true, useTier2, "Claude", "HTTP " + code);
+                    return new RawResult(false, "", "Claude", "HTTP " + code);
                 }
                 JSONObject root = new JSONObject(respStr);
                 JSONArray content = root.optJSONArray("content");
@@ -782,24 +919,23 @@ final class AiAssistant {
                         if ("text".equals(blk.optString("type"))) sb.append(blk.optString("text", ""));
                     }
                 }
-                Plan parsed = parsePlanText(sb.toString(), true, useTier2, useTier2 ? "Claude Sonnet" : "Claude Haiku");
-                if (parsed != null) return parsed;
-                return new Plan("Couldn't parse Claude reply as TV command JSON.", "en", null, true, useTier2, "Claude", "bad_json");
+                return new RawResult(true, sb.toString(), useTier2 ? "Claude Sonnet" : "Claude Haiku", null);
             } finally {
                 if (conn != null) conn.disconnect();
             }
         } catch (Exception e) {
-            return new Plan("Couldn't reach Claude right now. Try again in a moment.", "en", null, true, useTier2, "Claude", e.getMessage());
+            return new RawResult(false, "", "Claude", e.getMessage());
         }
     }
 
     // ------------------------------------------------------------ HTTP & JSON helpers
 
-    private static HttpURLConnection openPost(URL url, byte[] body, String bearerToken, boolean isOpenRouter) throws Exception {
+    private static HttpURLConnection openPost(URL url, byte[] body, String bearerToken, boolean isOpenRouter,
+                                              int readTimeoutMs) throws Exception {
         HttpURLConnection conn = (HttpURLConnection) url.openConnection();
         conn.setRequestMethod("POST");
         conn.setConnectTimeout(4500);
-        conn.setReadTimeout(12000);
+        conn.setReadTimeout(readTimeoutMs);
         conn.setDoOutput(true);
         conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
         if (bearerToken != null && !bearerToken.isEmpty()) {
@@ -833,7 +969,7 @@ final class AiAssistant {
         }
     }
 
-    private static String extractJsonObject(String raw) {
+    static String extractJsonObject(String raw) {
         if (raw == null) return null;
         String s = raw.replaceAll("```(?:json)?", "").replace("```", "").trim();
         int start = s.indexOf('{');
