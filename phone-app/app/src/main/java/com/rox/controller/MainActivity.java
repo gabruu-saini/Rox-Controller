@@ -179,6 +179,7 @@ public final class MainActivity extends Activity {
     private boolean ttsReady;
     private boolean ttsSpeaking;
     private boolean aiTtsEnabled = true;
+    private boolean wakeEnabledSimple = true;
     private boolean wakeEnabledFull;
     private boolean audioPermAsked;
     private boolean activityResumed;
@@ -349,6 +350,7 @@ public final class MainActivity extends Activity {
         prefs = getSharedPreferences("tvremote", MODE_PRIVATE);
         hapticsEnabled = prefs.getBoolean("haptics", true);
         aiTtsEnabled = prefs.getBoolean("ai_tts", true);
+        wakeEnabledSimple = prefs.getBoolean("wake_simple", true);
         wakeEnabledFull = prefs.getBoolean("wake_full", false);
         // Migrate legacy Gemini key seamlessly into per-provider storage
         String legacyGemini = prefs.getString("gemini_key", "");
@@ -661,7 +663,7 @@ public final class MainActivity extends Activity {
         simpleWakeBadge.setTextSize(12);
         simpleWakeBadge.setVisibility(View.GONE);
         simpleWakeBadge.setOnClickListener(v -> {
-            if (!hasAudioPerm()) {
+            if (wakeEnabledSimple && !hasAudioPerm()) {
                 audioPermAsked = false;
                 syncWakeWord();
             } else {
@@ -2070,6 +2072,40 @@ public final class MainActivity extends Activity {
         aiCard.addView(openAiBtn, oaLp);
         box.addView(aiCard);
 
+        LinearLayout wakeSimpleCard = new LinearLayout(this);
+        wakeSimpleCard.setOrientation(LinearLayout.HORIZONTAL);
+        wakeSimpleCard.setGravity(Gravity.CENTER_VERTICAL);
+        wakeSimpleCard.setBackground(UiKit.shapeRadii(this, colors.surfaceContainer, 6, 6));
+        wakeSimpleCard.setPadding(dp(16), dp(12), dp(16), dp(12));
+        LinearLayout wakeSimpleBox = new LinearLayout(this);
+        wakeSimpleBox.setOrientation(LinearLayout.VERTICAL);
+        TextView wakeSimpleLbl = new TextView(this);
+        wakeSimpleLbl.setText("Always-on Rox (Simple Mode)");
+        wakeSimpleLbl.setTextColor(colors.onSurface);
+        wakeSimpleLbl.setTextSize(15);
+        wakeSimpleLbl.setTypeface(UiKit.sansMedium());
+        TextView wakeSimpleDesc = new TextView(this);
+        wakeSimpleDesc.setText("\"Hey Rox\" / \"Oye Rox\" while app is open (default: on)");
+        wakeSimpleDesc.setTextColor(colors.onSurfaceVariant);
+        wakeSimpleDesc.setTextSize(12);
+        wakeSimpleBox.addView(wakeSimpleLbl);
+        wakeSimpleBox.addView(wakeSimpleDesc);
+        wakeSimpleCard.addView(wakeSimpleBox, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Switch wakeSimpleSwitch = new Switch(this);
+        wakeSimpleSwitch.setChecked(wakeEnabledSimple);
+        wakeSimpleSwitch.setOnCheckedChangeListener((btn, checked) -> {
+            wakeEnabledSimple = checked;
+            prefs.edit().putBoolean("wake_simple", checked).apply();
+            if (checked) audioPermAsked = false;
+            syncWakeWord();
+            UiKit.haptic(this, hapticsEnabled, false);
+        });
+        wakeSimpleCard.addView(wakeSimpleSwitch);
+        LinearLayout.LayoutParams wksLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        wksLp.topMargin = dp(2);
+        box.addView(wakeSimpleCard, wksLp);
+
         LinearLayout wakeCard = new LinearLayout(this);
         wakeCard.setOrientation(LinearLayout.HORIZONTAL);
         wakeCard.setGravity(Gravity.CENTER_VERTICAL);
@@ -2078,12 +2114,12 @@ public final class MainActivity extends Activity {
         LinearLayout wakeLblBox = new LinearLayout(this);
         wakeLblBox.setOrientation(LinearLayout.VERTICAL);
         TextView wakeLbl = new TextView(this);
-        wakeLbl.setText("Hands-free \"Hey Rox\" / \"Oye Rox\"");
+        wakeLbl.setText("Always-on Rox (Full Mode)");
         wakeLbl.setTextColor(colors.onSurface);
         wakeLbl.setTextSize(15);
         wakeLbl.setTypeface(UiKit.sansMedium());
         TextView wakeDesc = new TextView(this);
-        wakeDesc.setText("Active only while app is open (always on in Simple Mode)");
+        wakeDesc.setText("\"Hey Rox\" / \"Oye Rox\" while app is open (default: off)");
         wakeDesc.setTextColor(colors.onSurfaceVariant);
         wakeDesc.setTextSize(12);
         wakeLblBox.addView(wakeLbl);
@@ -4707,7 +4743,8 @@ public final class MainActivity extends Activity {
 
     private void syncWakeWord() {
         if (wakeEngine == null) return;
-        boolean want = activityResumed && !api.getToken().isEmpty() && (simpleMode || wakeEnabledFull);
+        boolean want = activityResumed && !api.getToken().isEmpty()
+                && (simpleMode ? wakeEnabledSimple : wakeEnabledFull);
         boolean sheetOpen = aiDialog != null && aiDialog.isShowing();
         if (!want) {
             wakeEngine.stop();
@@ -4741,7 +4778,7 @@ public final class MainActivity extends Activity {
         }
         if (simpleWakeBadge == null) return;
         boolean permOk = hasAudioPerm();
-        if (!permOk) {
+        if (!permOk && wakeEnabledSimple) {
             simpleWakeBadge.setText("Enable Mic");
             simpleWakeBadge.setBackground(UiKit.ripple(this, colors.tertiaryContainer, 19, 0x26FFFFFF));
             simpleWakeBadge.setTextColor(colors.onTertiaryContainer);
