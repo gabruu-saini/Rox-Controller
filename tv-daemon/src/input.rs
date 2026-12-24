@@ -95,8 +95,9 @@ impl InputEngine {
     }
 
     fn init_device(&mut self) {
-        self.device_path = find_remote_node();
-        self.load_layout();
+        let (node, kl_from_dump) = find_remote_and_layout();
+        self.device_path = node;
+        self.load_layout(kl_from_dump);
         self.open_input();
     }
 
@@ -133,7 +134,7 @@ impl InputEngine {
                 .unwrap_or_else(|| "null".to_string())
         };
         format!(
-            "{} {} up={} ok={} back={} home={} playpause={} enter={}",
+            "{} {} up={} ok={} back={} home={} playpause={} enter={} power={}",
             self.device_path,
             self.layout_file,
             get("up"),
@@ -141,7 +142,8 @@ impl InputEngine {
             get("back"),
             get("home"),
             get("playpause"),
-            get("enter")
+            get("enter"),
+            get("power")
         )
     }
 
@@ -302,20 +304,22 @@ impl InputEngine {
             .map_err(|e| format!("uhid write: {}", e))
     }
 
-    fn load_layout(&mut self) {
+    fn load_layout(&mut self, kl_hint: Option<String>) {
         self.codes.clear();
-        let mut kl: Option<String> = None;
-        if let Ok(out) = Command::new("dumpsys").arg("input").output() {
-            let dump = String::from_utf8_lossy(&out.stdout);
-            let mut in_dev = false;
-            for line in dump.lines() {
-                let t = line.trim();
-                if let Some(rest) = t.strip_prefix("Path:") {
-                    in_dev = rest.trim() == self.device_path;
-                } else if in_dev {
-                    if let Some(rest) = t.strip_prefix("KeyLayoutFile:") {
-                        kl = Some(rest.trim().to_string());
-                        break;
+        let mut kl = kl_hint;
+        if kl.is_none() {
+            if let Ok(out) = Command::new("dumpsys").arg("input").output() {
+                let dump = String::from_utf8_lossy(&out.stdout);
+                let mut in_dev = false;
+                for line in dump.lines() {
+                    let t = line.trim();
+                    if let Some(rest) = t.strip_prefix("Path:") {
+                        in_dev = rest.trim() == self.device_path;
+                    } else if in_dev {
+                        if let Some(rest) = t.strip_prefix("KeyLayoutFile:") {
+                            kl = Some(rest.trim().to_string());
+                            break;
+                        }
                     }
                 }
             }
@@ -371,6 +375,74 @@ fn is_modifier_name(name: &str) -> bool {
         || name.starts_with("ALT_")
         || name.starts_with("META_")
         || name == "CAPS_LOCK"
+}
+
+/// Discovers the remote input node + KeyLayoutFile from `dumpsys input` (works under strict SELinux).
+fn find_remote_and_layout() -> (String, Option<String>) {
+    if let Ok(out) = Command::new("dumpsys").arg("input").output() {
+        let dump = String::from_utf8_lossy(&out.stdout);
+        let mut cur_name = String::new();
+        let mut cur_path = String::new();
+        let mut cur_kl: Option<String> = None;
+        let mut best: Option<(String, Option<String>)> = None;
+        let mut fallback: Option<(String, Option<String>)> = None;
+
+        let commit = |name: &str,
+                      path: &str,
+                      kl: &Option<String>,
+                      best: &mut Option<(String, Option<String>)>,
+                      fallback: &mut Option<(String, Option<String>)>| {
+            if !path.starts_with("/dev/input/event") {
+                return;
+            }
+            let nl = name.to_ascii_lowercase();
+            if nl.contains("aml_keypad") {
+                *best = Some((path.to_string(), kl.clone()));
+            } else if fallback.is_none()
+                && (nl.contains("keypad") || nl.contains("remote") || nl.contains("_ir"))
+            {
+                *fallback = Some((path.to_string(), kl.clone()));
+            }
+        };
+
+        let mut in_devices = false;
+        for line in dump.lines() {
+            let t = line.trim();
+            if t == "Devices:" {
+                in_devices = true;
+                continue;
+            }
+            if !in_devices {
+                continue;
+            }
+            if t.starts_with("Input Reader State:") {
+                commit(&cur_name, &cur_path, &cur_kl, &mut best, &mut fallback);
+                break;
+            }
+            // Device headers look like "3: aml_keypad" (4-space indent)
+            if line.starts_with("    ") && !line.starts_with("      ") {
+                if let Some((idx, name)) = t.split_once(':') {
+                    if idx.trim().parse::<i32>().is_ok() {
+                        commit(&cur_name, &cur_path, &cur_kl, &mut best, &mut fallback);
+                        cur_name = name.trim().to_string();
+                        cur_path.clear();
+                        cur_kl = None;
+                    }
+                }
+            } else if let Some(rest) = t.strip_prefix("Path:") {
+                cur_path = rest.trim().to_string();
+            } else if let Some(rest) = t.strip_prefix("KeyLayoutFile:") {
+                cur_kl = Some(rest.trim().to_string());
+            }
+        }
+        if let Some(b) = best {
+            return b;
+        }
+        if let Some(f) = fallback {
+            return f;
+        }
+    }
+    (find_remote_node(), None)
 }
 
 fn find_remote_node() -> String {
