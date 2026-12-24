@@ -6033,6 +6033,60 @@ public final class MainActivity extends Activity {
         return best;
     }
 
+    private boolean isAppRunningOnTv(String targetPkg) {
+        TvApi.ApiResponse hr = api.health();
+        if (!hr.isOk() || hr.json == null) return false;
+        JSONArray apps = hr.json.optJSONArray("runningApps");
+        if (apps == null) return false;
+        for (int i = 0; i < apps.length(); i++) {
+            JSONObject app = apps.optJSONObject(i);
+            if (app != null && targetPkg.equals(app.optString("pkg", ""))) return true;
+        }
+        return false;
+    }
+
+    private static boolean titleMatchesQuery(String title, String query) {
+        if (title == null || title.isEmpty() || query == null) return false;
+        String tl = title.toLowerCase(Locale.US);
+        String[] toks = query.toLowerCase(Locale.US).replaceAll("[^a-z0-9 ]", " ").trim().split("\\s+");
+        for (String tok : toks) {
+            if (tok.length() >= 3 && !tok.equals("the") && !tok.equals("and") && !tok.equals("song")
+                    && !tok.equals("music") && !tok.equals("from") && tl.contains(tok)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private JSONObject waitForSpotifyTrackStart(String prevTitle, boolean prevPlaying, String query)
+            throws InterruptedException {
+        // PhoneServer caches /api/now for ~1.8s; polling at 2.4s and 4.4s catches buffering -> playing.
+        long[] waits = {2400L, 2000L};
+        for (long w : waits) {
+            Thread.sleep(w);
+            TvApi.ApiResponse nr = api.nowPlaying();
+            if (!nr.isOk() || nr.json == null) continue;
+            String pkg = nr.json.optString("pkg", "");
+            if (!pkg.contains("spotify")) continue;
+            String title = nr.json.optString("title", "").trim();
+            boolean playing = nr.json.optBoolean("playing", false);
+            if (title.isEmpty()) continue;
+            boolean changed = !title.equalsIgnoreCase(prevTitle);
+            boolean started = playing && (!prevPlaying || changed || titleMatchesQuery(title, query));
+            if (started || changed) return nr.json;
+        }
+        return null;
+    }
+
+    private static String formatSpotifyReply(JSONObject now, String fallbackQuery) {
+        String title = now.optString("title", fallbackQuery).trim();
+        String artist = now.optString("artist", "").trim();
+        if (!artist.isEmpty() && !artist.equalsIgnoreCase(title)) {
+            return "Playing " + title + " by " + artist + " on Spotify.";
+        }
+        return "Playing " + title + " on Spotify.";
+    }
+
     private ExecOutcome executeAiActions(AiAssistant.Plan plan, StringBuilder stepsLog, String keySnapshot) {
         StringBuilder extra = new StringBuilder();
         String overrideReply = null;
@@ -6140,27 +6194,62 @@ public final class MainActivity extends Activity {
                     }
                     case "play_spotify": {
                         String sq = a.optString("query").trim();
+                        boolean wasRunning = isAppRunningOnTv("com.spotify.tv.android");
+                        String prevTitle = "";
+                        boolean prevPlaying = false;
+                        TvApi.ApiResponse before = api.nowPlaying();
+                        if (before.isOk() && before.json != null) {
+                            prevTitle = before.json.optString("title", "").trim();
+                            prevPlaying = before.json.optBoolean("playing", false);
+                        }
                         TvApi.ApiResponse pr = api.playMedia("spotify", sq, null, true);
                         if (pr.isOk()) {
                             appendStep(stepsLog, "Spotify search ✓");
                             setAiStepStatus(stepsLog.toString());
-                            Thread.sleep(2200);
+                            // Warm Spotify renders search results in ~3s; cold launch takes ~10-15s on 1 GB TVs.
+                            Thread.sleep(wasRunning ? 3000L : 10000L);
                             TvApi.ApiResponse ui = api.uiDump();
                             if (ui.isOk() && ui.json != null && !ui.json.optBoolean("secure", false)) {
                                 JSONObject hit = findBestTrackNode(ui.json, sq);
                                 if (hit != null) {
                                     api.tapScreen(hit.optInt("x"), hit.optInt("y"));
+                                    JSONObject started = waitForSpotifyTrackStart(prevTitle, prevPlaying, sq);
                                     appendStep(stepsLog, "Playing track ✓");
                                     setAiStepStatus(stepsLog.toString());
-                                    overrideReply = "Playing " + hit.optString("t", sq) + " on Spotify.";
-                                    break;
-                                } else if (!keySnapshot.isEmpty()) {
-                                    nextScreenObs = compactUiObs(ui.json);
-                                    overrideReply = "Looking for " + sq + " on Spotify…";
+                                    overrideReply = started != null
+                                            ? formatSpotifyReply(started, sq)
+                                            : ("Playing " + hit.optString("t", sq) + " on Spotify.");
                                     break;
                                 }
                             }
-                            overrideReply = "Opened Spotify search for " + sq + " on TV.";
+                            // Spotify TV returns null root node to uiautomator; search focus starts on search bar.
+                            // Down -> Filter chips, Down -> Top result #1, OK -> Play immediately.
+                            int maxAttempts = 2;
+                            JSONObject started = null;
+                            for (int attempt = 0; attempt < maxAttempts; attempt++) {
+                                if (attempt > 0) {
+                                    appendStep(stepsLog, "Retrying Spotify…");
+                                    setAiStepStatus(stepsLog.toString());
+                                    api.playMedia("spotify", sq, null, true);
+                                    Thread.sleep(3200L);
+                                }
+                                api.key("down", 1);
+                                Thread.sleep(350L);
+                                api.key("down", 1);
+                                Thread.sleep(350L);
+                                api.key("ok", 1);
+                                started = waitForSpotifyTrackStart(prevTitle, prevPlaying, sq);
+                                if (started != null) break;
+                            }
+                            if (started != null) {
+                                appendStep(stepsLog, "Playing track ✓");
+                                setAiStepStatus(stepsLog.toString());
+                                overrideReply = formatSpotifyReply(started, sq);
+                            } else {
+                                appendStep(stepsLog, "Top result selected");
+                                setAiStepStatus(stepsLog.toString());
+                                overrideReply = "Selected the top result for " + sq + " on Spotify.";
+                            }
                             break;
                         }
                         if (pr.code == 404) {
