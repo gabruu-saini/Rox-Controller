@@ -5,7 +5,7 @@
 <h1 align="center">Rox Controller</h1>
 
 <p align="center">
-  <strong>v0.8</strong> · Fast, open-source Android TV remote, multi-provider voice AI (<strong>Rox</strong>), and zero-crate Rust TV daemon.
+  <strong>v0.9</strong> · Fast, open-source Android TV remote, multi-provider voice AI (<strong>Rox</strong>), and zero-crate Rust TV daemon.
 </p>
 
 <p align="center">
@@ -15,14 +15,45 @@
   <a href="https://buymeacoffee.com/gabruu.saini"><img src="https://img.shields.io/badge/Buy%20Me%20a%20Coffee-gabruu.saini-FFDD00?logo=buy-me-a-coffee&logoColor=black" alt="Buy Me a Coffee" /></a>
 </p>
 
-- **Phone Remote (`phone-app/`):** Pure Java Android app with Material 3 Expressive + Dynamic Color (`~110 KB` R8 release APK). Trackpad, D-Pad, `/dev/uhid` Mouse pointer, contextual Speak + Type bar, 446 offline Fastway channels with favorites, Simple Mode, TV Health & Quick Fixes, HDMI 3 CCTV Viewer (NVR) shortcut, **Rox** multi-provider voice AI, and built-in **About Me** page.
-- **Rust TV Daemon (`tv-daemon/`):** Zero-crate Rust HTTP/1.1 keep-alive server (`298 KB` ARMv7 / `407 KB` ARM64 stripped, `2.6 MB` RSS) running natively on port `8080` for direct `/dev/input`, `/dev/uhid`, `/proc`, and XML screen-reading calls with zero JVM or ADB shell-pipe overhead.
-- **TV Launcher (`tv-launcher/`):** Android TV launcher with a hybrid `PhoneServer` supervisor (derived from [kulwantnagi/android-tv-makeover](https://github.com/kulwantnagi/android-tv-makeover), MIT). Proxies app-only routes behind `tvd` on loopback `127.0.0.1:8081` and automatically falls back to pure Java on `:8080` if `tvd` is absent.
+## Screenshots
+
+<p align="center">
+  <img src="docs/screenshots/full-remote.png" width="230" alt="Full Remote with live Now Playing card, D-Pad, Trackpad, Mouse, and Power" />
+  &nbsp;
+  <img src="docs/screenshots/simple-mode.png" width="230" alt="Simple Mode with large labeled buttons, Spotify-tinted Now Playing bar, and inline Mic" />
+  &nbsp;
+  <img src="docs/screenshots/ai-voice.png" width="230" alt="Rox voice assistant with AGSL liquid aurora edge glow and multilingual input" />
+</p>
+<p align="center">
+  <sub><strong>Full Remote</strong> (Now Playing · Trackpad/D-Pad/Mouse) &nbsp;·&nbsp; <strong>Simple Mode</strong> (Big tiles · Inline Mic) &nbsp;·&nbsp; <strong>Rox Voice AI</strong> (AGSL Liquid Aurora)</sub>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/tv-health.png" width="230" alt="TV Health and Quick Fixes showing live RAM, storage, and running apps" />
+  &nbsp;
+  <img src="docs/screenshots/settings-ai.png" width="230" alt="Always-on Rox toggles, Quick HDMI toggle, and Setup Wizard settings" />
+</p>
+<p align="center">
+  <sub><strong>TV Health &amp; Quick Fixes</strong> (RAM · Storage · App killer) &nbsp;·&nbsp; <strong>AI &amp; Quick HDMI Settings</strong> (Per-mode wake word)</sub>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/tv-home.png" width="720" alt="Minimal Android TV Home Launcher on MiTV4I" />
+</p>
+<p align="center">
+  <sub><strong>Minimal Android TV Launcher</strong> (R8 release APK · <code>1.2 MB</code>)</sub>
+</p>
+
+## What's Included
+
+- **Phone Remote (`phone-app/`):** Pure Java Android app with Material 3 Expressive + Dynamic Color (`134 KB` R8 release APK). Live app-tinted **Now Playing** card with animated equalizer and shimmer bar, Trackpad, D-Pad, `/dev/uhid` Mouse pointer, contextual Speak + Type bar, 446 offline Fastway channels with favorites, **Simple Mode**, **TV Health & Quick Fixes**, customizable **Quick HDMI toggle** (input, icon, 5-letter label), top-bar **Power** button (long-press to restart), 4-step **Setup Wizard**, **Rox** multi-provider voice AI with Android 13+ AGSL liquid aurora wake animation, and built-in **About Me** page.
+- **Rust TV Daemon (`tv-daemon/`):** Zero-crate Rust HTTP/1.1 keep-alive server (`299 KB` ARMv7 / `409 KB` ARM64 stripped, `2.4 MB` RSS) running natively on port `8080` for direct `/dev/input`, `/dev/uhid`, `/proc`, and XML screen-reading calls with zero JVM or ADB shell-pipe overhead.
+- **TV Launcher (`tv-launcher/`):** Minimal Android TV launcher (`1.2 MB` R8 release APK, down from `5.3 MB` debug) with a hybrid `PhoneServer` supervisor. Proxies app-only routes behind `tvd` on loopback `127.0.0.1:8081` and automatically falls back to pure Java on `:8080` if `tvd` is absent.
 
 ## Architecture
 
 ```text
-Phone (Rox Controller, ~110 KB APK)
+Phone (Rox Controller, 134 KB R8 APK)
   └── HTTP/1.1 Keep-Alive + TCP_NODELAY (:8080)
         └── tvd (Rust daemon, zero crates)
               ├── Native hot paths: /api/key, /api/mouse, /api/text,
@@ -49,8 +80,9 @@ Every API key is stored **privately per phone** in `SharedPreferences` — never
 | **Built-in Instant Only** | — | — | Offline regex matcher (`<5 ms`), zero key required |
 
 ### Voice Features
-- **Hands-free wake word:** `"Hey Rox"` / `"Oye Rox"` (only while app is open & resumed; auto-ON in Simple Mode, toggleable in Full Mode).
-- **ReAct TV screen control:** Reads visible TV UI nodes (`/api/ui`), taps buttons (`/api/tap`), auto-taps top Spotify search matches, controls sleep timers/settings (`/api/settings`), keeps 6-turn memory, and speaks replies in **English, Hinglish, Hindi (`hi-IN`), and Punjabi (`pa-IN`)**.
+- **Hands-free wake word:** `"Hey Rox"` / `"Oye Rox"` (only while app is open & resumed; separate toggles in **More → AI Voice Assistant** — Simple Mode defaults **ON**, Full Mode defaults **OFF**).
+- **Liquid Aurora wake animation:** Android 13+ AGSL `RuntimeShader` SDF edge glow with hardware corner matching (`SweepGradient` fallback on older Android versions) and harmonized `VoiceOrbView`.
+- **ReAct TV screen control:** Reads visible TV UI nodes (`/api/ui`), taps buttons (`/api/tap`), auto-plays Spotify songs/playlists/albums/artists/podcasts/liked songs with `next`/`prev`/`stop` media keys, controls sleep timers/settings (`/api/settings`), keeps 6-turn memory, and speaks replies in **English, Hinglish, Hindi (`hi-IN`), and Punjabi (`pa-IN`)**.
 
 ## Quick Start
 
@@ -63,8 +95,8 @@ cd phone-app && ./gradlew assembleRelease
 # 2. Rust TV daemon (optional, recommended)
 cd ../tv-daemon && cargo build --release && ./target/release/tvd --selftest
 
-# 3. TV launcher
-cd ../tv-launcher && ./gradlew assembleDebug
+# 3. TV launcher (R8 minified release APK)
+cd ../tv-launcher && ./gradlew assembleRelease
 
 # 4. Deploy TV launcher + matching ARMv7/ARM64 tvd binary
 ./scripts/deploy-tv-rust.sh <TV_IP>:5555
@@ -91,4 +123,4 @@ Built by **Ashween Singh Saini (`Gabruu.Saini` · Rox Designs)** — Computer Sc
 
 Licensed under the **[MIT License](LICENSE)** — Copyright (c) 2026 **Ashween Singh Saini (Gabruu.Saini) / Rox Designs**.
 
-- `tv-launcher/` is derived from [kulwantnagi/android-tv-makeover](https://github.com/kulwantnagi/android-tv-makeover) (MIT License — Copyright (c) 2026 Kulwant Nagi; original notice preserved in [tv-launcher/LICENSE](tv-launcher/LICENSE)).
+- Third-party MIT license notices for derived components in `tv-launcher/` are preserved in [tv-launcher/LICENSE](tv-launcher/LICENSE).

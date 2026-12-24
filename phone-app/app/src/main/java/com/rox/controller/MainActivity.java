@@ -80,9 +80,9 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * Material 3 Expressive + Dynamic Color Android TV Remote for kulwantnagi/android-tv-makeover.
- * Designed around real tonal elevation, connected button groups, proper Android 17 insets,
- * one-tap HDMI 3 CCTV Viewer (NVR), Gemini/Google Assistant routines, and home-screen pinning.
+ * Material 3 Expressive + Dynamic Color Android TV Remote for Rox Controller.
+ * Designed around real tonal elevation, connected button groups, proper edge-to-edge insets,
+ * customizable HDMI quick toggle, Gemini/Google Assistant routines, and home-screen pinning.
  */
 public final class MainActivity extends Activity {
     private static final int REQ_ADD_PHOTOS = 101;
@@ -2262,7 +2262,7 @@ public final class MainActivity extends Activity {
         aboutCard.setPadding(dp(16), dp(14), dp(16), dp(14));
 
         TextView abHead = new TextView(this);
-        abHead.setText("Rox Controller v0.8");
+        abHead.setText("Rox Controller v0.9");
         abHead.setTextColor(colors.onSurface);
         abHead.setTextSize(15.5f);
         abHead.setTypeface(UiKit.sansBold());
@@ -4856,7 +4856,7 @@ public final class MainActivity extends Activity {
         step0.addView(wTitle);
 
         TextView wSub = new TextView(this);
-        wSub.setText("v0.8 · Fast, Private & Open Source");
+        wSub.setText("v0.9 · Fast, Private & Open Source");
         wSub.setTextColor(colors.primary);
         wSub.setTextSize(13.5f);
         wSub.setTypeface(UiKit.sansMedium());
@@ -5558,7 +5558,7 @@ public final class MainActivity extends Activity {
         }
 
         TextView foot = new TextView(this);
-        foot.setText("Rox Controller v0.8 · MIT License © 2026 Ashween Singh Saini (Gabruu.Saini). TV launcher based on kulwantnagi/android-tv-makeover (MIT).");
+        foot.setText("Rox Controller v0.9 · MIT License © 2026 Ashween Singh Saini (Gabruu.Saini) / Rox Designs.");
         foot.setTextColor(colors.onSurfaceMuted);
         foot.setTextSize(11f);
         foot.setGravity(Gravity.CENTER);

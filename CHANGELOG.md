@@ -2,6 +2,19 @@
 
 All notable changes to **Rox Controller** are documented here.
 
+## [0.9] - 2026-12-24
+### Added
+- **AGSL Liquid Aurora wake animation (`RoxAuraView`):** Real Android 13+ AGSL `RuntimeShader` edge glow with hardware rounded-corner matching, domain-warped palette sweep (`STANDBY`, `WAKE_BURST`, `LISTENING`, `THINKING`, `SPEAKING`), `SweepGradient` fallback on older Android versions, reduced-motion support, and harmonized `VoiceOrbView`.
+- **Upgraded `NowPlayingCard`:** Live app-tinted squircle with animated 3-bar equalizer (`EqBarsView`), marquee title, `App · Artist`, `Prev`/`Play-Pause`/`Next` controls, and `3dp` playing shimmer bar. In **Simple Mode**, the live bar replaces the separate `"Speak to TV"` button with an inline Mic trigger.
+- **Universal Spotify TV & media key control:** Added `next`, `prev`, and `stop` media keys in `tvd` and `KeyInjector`, buffering state (`state=6`) reporting in `PhoneServer`, entity-aware AI routing (songs, playlists, albums, artists, podcasts, liked songs, search-only), and warm/cold auto-play recovery.
+- **Separate Always-on Rox toggles:** Independent toggles in **More → AI Voice Assistant** for Simple Mode (default **on**) and Full Mode (default **off**).
+- **Hardened wake word (`"Hey Rox"` / `"Oye Rox"`):** Expanded `en-IN` phonetic patterns, merged wake-word handling, deferred recognizer shutdown, fallback from on-device SODA to standard `SpeechRecognizer`, `320 ms` wake-to-mic handoff, and live **`Rox` / `Enable Mic`** badge.
+
+### Changed
+- **Release optimization:** Enabled R8 code minification, resource shrinking (`keep.xml` for dynamic shelf/wallpaper drawables), and `proguard-android-optimize.txt` for `tv-launcher/` release builds; switched CI TV launcher build to `assembleRelease`.
+- **Fastway channel tuning stability:** Added player-readiness polling, launch deduplication, and paced digit entry to avoid Fastway splash crashes.
+- **Release cleanup & documentation:** Bumped all modules to `0.9` (`0.9.0` for `tv-daemon`), removed legacy project/debug repo references and stray old package strings, and added README screenshots.
+
 ## [0.8] - 2026-12-23
 ### Changed
 - Re-versioned the public open-source release to **`0.8`** (`0.8.0` for `tv-daemon` SemVer) across `phone-app/`, `tv-launcher/`, and `tv-daemon/`.

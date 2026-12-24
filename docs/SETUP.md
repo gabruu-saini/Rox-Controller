@@ -30,9 +30,9 @@ adb install -r app/build/outputs/apk/release/app-release.apk
 2. Build and install:
    ```bash
    cd tv-launcher
-   ./gradlew assembleDebug
+   ./gradlew assembleRelease
    adb connect <TV_IP>:5555
-   adb -s <TV_IP>:5555 install -r app/build/outputs/apk/debug/app-debug.apk
+   adb -s <TV_IP>:5555 install -r app/build/outputs/apk/release/app-release.apk
    ```
 3. On the TV, set **Rox / Home** as the default Home app and allow **Display over other apps** so phone pairing prompts can appear.
 
@@ -56,7 +56,7 @@ adb install -r app/build/outputs/apk/release/app-release.apk
    cargo build --release
    ./target/release/tvd --selftest
    ```
-5. Put `tvd-armv7` (renamed from `target/armv7-linux-androideabi/release/tvd`), `tvd-aarch64` (from `target/aarch64-linux-android/release/tvd`), and `AtvHome-smart.apk` in the same folder as `scripts/deploy-tv-rust.sh`, then run:
+5. Put `tvd-armv7` (renamed from `target/armv7-linux-androideabi/release/tvd`), `tvd-aarch64` (from `target/aarch64-linux-android/release/tvd`), and `RoxControllerTV-0.9.apk` in the same folder as `scripts/deploy-tv-rust.sh`, then run:
    ```bash
    ./scripts/deploy-tv-rust.sh <TV_IP>:5555
    ```
@@ -101,8 +101,7 @@ Then set **Local URL** in the app to `http://<PC_LAN_IP>:11434/v1/chat/completio
 ## 6. Hands-Free Wake Word (`"Hey Rox"` / `"Oye Rox"`)
 
 - Runs **only while the app is open and resumed** (no background battery drain).
-- Automatically ON in **Simple Mode** (shows a `Rox` badge in the top bar).
-- Toggleable in Full Mode under **More → AI VOICE ASSISTANT → Hands-free "Hey Rox" / "Oye Rox"**.
+- Independent toggles under **More → AI VOICE ASSISTANT**: **Simple Mode** defaults to **ON** (shows a `Rox` / `Enable Mic` badge in the top bar); **Full Mode** defaults to **OFF**.
 - Grant Android's **Microphone** permission when prompted.
 
 ---

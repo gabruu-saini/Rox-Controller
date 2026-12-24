@@ -531,7 +531,7 @@ fn build_uhid_create2() -> Vec<u8> {
     ];
     let mut pkt = vec![0u8; 4 + 128 + 64 + 64 + 2 + 2 + 4 + 4 + 4 + 4 + RD.len()];
     pkt[0] = 11; // UHID_CREATE2
-    let name = b"TVRemote Mouse";
+    let name = b"RoxController Mouse";
     pkt[4..4 + name.len()].copy_from_slice(name);
     let off = 4 + 128 + 64 + 64;
     let rd_len = RD.len() as u16;

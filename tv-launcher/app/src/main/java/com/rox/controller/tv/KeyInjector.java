@@ -338,7 +338,7 @@ final class KeyInjector {
         // + vendor(4) + product(4) + version(4) + country(4) + rd_data[rd.length]
         byte[] pkt = new byte[4 + 128 + 64 + 64 + 2 + 2 + 4 + 4 + 4 + 4 + rd.length];
         pkt[0] = 11; // UHID_CREATE2
-        byte[] name = "TVRemote Mouse".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+        byte[] name = "RoxController Mouse".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
         System.arraycopy(name, 0, pkt, 4, name.length);
         int off = 4 + 128 + 64 + 64;
         pkt[off] = (byte) (rd.length & 0xFF);

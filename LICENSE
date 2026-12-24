@@ -22,7 +22,5 @@ SOFTWARE.
 
 -------------------------------------------------------------------------------
 Third-Party Notice:
-The `tv-launcher/` directory is derived from kulwantnagi/android-tv-makeover
-(https://github.com/kulwantnagi/android-tv-makeover), licensed under the MIT
-License — Copyright (c) 2026 Kulwant Nagi. Its original license notice is
+Original MIT license notices for derived components in `tv-launcher/` are
 preserved in `tv-launcher/LICENSE`.

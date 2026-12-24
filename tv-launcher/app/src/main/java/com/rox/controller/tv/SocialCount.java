@@ -24,7 +24,7 @@ final class SocialCount {
     private static final Pattern YOUTUBE = Pattern.compile("\"subscriberCountText\":\"([^\"]+?) subscribers?\"");
     // Instagram: og:description "98K Followers, 961 Following, ..."
     private static final Pattern INSTAGRAM = Pattern.compile("content=\"([0-9][0-9.,]*[KMB]?) Followers");
-    // Facebook: og:description "Kulwant Nagi. 92,256 followers &#xb7; ..."
+    // Facebook: og:description "Example Name. 92,256 followers &#xb7; ..."
     private static final Pattern FACEBOOK = Pattern.compile("([0-9][0-9.,]*[KMB]?) followers");
 
     private SocialCount() {}

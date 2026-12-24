@@ -750,7 +750,7 @@ final class PhoneServer {
                 cachedNowAt = 0;
                 return ok().put("message", "Closed " + killed + " background apps");
             case "kill_one":
-                if (pkg.isEmpty() || pkg.equals("com.rox.controller.tv") || pkg.equals("app.tellyscope.mirror")
+                if (pkg.isEmpty() || pkg.equals("com.rox.controller.tv")
                         || pkg.startsWith("com.android.") || pkg.startsWith("com.google.android.gms")) {
                     return err("Can't stop protected app");
                 }

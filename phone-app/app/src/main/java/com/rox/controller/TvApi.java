@@ -31,7 +31,7 @@ import java.util.concurrent.atomic.AtomicReference;
  */
 final class TvApi {
     static final int PORT = 8080;
-    private static final String UA = "Android phone TVRemote/1.4";
+    private static final String UA = "RoxController/0.9 (Android)";
 
     static final class ApiResponse {
         final int code;
