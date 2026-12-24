@@ -1221,8 +1221,10 @@ public final class TvProvisioner {
             String p = parts[i].trim();
             if (p.isEmpty()) continue;
             String lower = p.toLowerCase(Locale.US);
-            if (i > 0 && (lower.equals("tv") || lower.equals("android") || lower.equals("app")
-                    || lower.equals("leanback") || lower.equals("prod") || lower.equals("release"))) {
+            if (i > 0 && (lower.equals("tv") || lower.equals("atv") || lower.equals("android") || lower.equals("app")
+                    || lower.equals("leanback") || lower.equals("prod") || lower.equals("release")
+                    || lower.equals("pro") || lower.equals("one") || lower.equals("lite")
+                    || lower.equals("live") || lower.equals("mobile"))) {
                 continue;
             }
             return humanizeToken(p);
@@ -1269,6 +1271,10 @@ public final class TvProvisioner {
         m.put("tv.pluto.android", "Pluto TV");
         m.put("tv.twitch.android.app", "Twitch");
         m.put("com.spotify.tv.android", "Spotify");
+        m.put("com.vzy.one.atv", "VZY");
+        m.put("com.fastway.fastwaylivetv", "Fastway Live TV");
+        m.put("com.nk.live_tv", "Live TV");
+        m.put("ca.dstudio.atvlauncher.pro", "ATV Launcher Pro");
         m.put("com.google.android.youtube.tvmusic", "YouTube Music");
         m.put("org.xbmc.kodi", "Kodi");
         m.put("com.plexapp.android", "Plex");

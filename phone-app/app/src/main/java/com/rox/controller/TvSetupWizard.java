@@ -396,7 +396,7 @@ final class TvSetupWizard {
             this.colors = colors;
             this.host = host;
 
-            this.dialog = new Dialog(activity, android.R.style.Theme_DeviceDefault_NoActionBar_Fullscreen) {
+            this.dialog = new Dialog(activity, android.R.style.Theme_DeviceDefault_NoActionBar) {
                 @Override
                 public void onBackPressed() {
                     handleBackNavigation();
@@ -425,6 +425,16 @@ final class TvSetupWizard {
             if (w != null) {
                 w.setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT);
                 w.setBackgroundDrawable(new ColorDrawable(colors.surface));
+                w.setStatusBarColor(colors.surface);
+                w.setNavigationBarColor(colors.surface);
+                if (Build.VERSION.SDK_INT >= 28) {
+                    WindowManager.LayoutParams lp = w.getAttributes();
+                    lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                    w.setAttributes(lp);
+                }
+                if (Build.VERSION.SDK_INT >= 30) {
+                    w.setDecorFitsSystemWindows(false);
+                }
                 w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
                         | WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN);
             }
@@ -432,6 +442,7 @@ final class TvSetupWizard {
             LinearLayout root = new LinearLayout(activity);
             root.setOrientation(LinearLayout.VERTICAL);
             root.setBackgroundColor(colors.surface);
+            root.setFocusableInTouchMode(true);
 
             final int hPad = dp(16);
             root.setPadding(hPad, dp(24), hPad, dp(16));
@@ -597,6 +608,10 @@ final class TvSetupWizard {
 
             float dir = target > prev ? 1f : -1f;
             UiKit.jellySwap(stepViews[prev], stepViews[target], dir);
+            if (stepViews[target] instanceof ScrollView) {
+                final ScrollView sv = (ScrollView) stepViews[target];
+                sv.post(() -> sv.scrollTo(0, 0));
+            }
             updateHeader(target, true);
             rebuildBottomBarForStep(target);
         }
@@ -699,7 +714,7 @@ final class TvSetupWizard {
             safePill.setPadding(dp(12), dp(9), dp(12), dp(9));
             TextView safeText = makeText(
                     "Re-running setup keeps your existing pairings & favorites safe.",
-                    12.5f, colors.onPrimaryContainer, false);
+                    12.5f, colors.onSurface, false);
             safePill.addView(safeText);
             LinearLayout.LayoutParams safeLp = matchWrap();
             safeLp.bottomMargin = dp(14);
