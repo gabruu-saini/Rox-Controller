@@ -199,7 +199,9 @@ public final class MainActivity extends Activity {
     private TextView aiStepsText;
     private TextView aiMicLabel;
     private VoiceOrbView aiOrb;
+    private RoxAuraView aiAura;
     private Dialog aiDialog;
+    private boolean wokeFromEngine;
 
     private View pairScreen;
     private EditText pairIpInput;
@@ -375,6 +377,7 @@ public final class MainActivity extends Activity {
         netPool.execute(this::ensureChannelsLoaded);
         wakeEngine = new WakeWordEngine(this, trailing -> main.post(() -> {
             UiKit.haptic(this, hapticsEnabled, true);
+            wokeFromEngine = true;
             if (trailing != null && !trailing.isEmpty()) {
                 openAiVoice(false);
                 runAiCommand(trailing);
@@ -4722,10 +4725,22 @@ public final class MainActivity extends Activity {
 
     private void updateWakeBadge(boolean listening) {
         if (simpleWakeBadge == null) return;
-        simpleWakeBadge.setText(listening ? "Rox" : "Mic");
+        boolean permOk = hasAudioPerm();
+        if (!permOk) {
+            simpleWakeBadge.setText("Enable Mic");
+            simpleWakeBadge.setBackground(UiKit.ripple(this, colors.tertiaryContainer, 19, 0x26FFFFFF));
+            simpleWakeBadge.setTextColor(colors.onTertiaryContainer);
+            simpleWakeBadge.animate().cancel();
+            simpleWakeBadge.setAlpha(1f);
+            return;
+        }
+        simpleWakeBadge.setText(listening ? "● Rox" : "Rox");
         simpleWakeBadge.setBackground(UiKit.ripple(this,
                 listening ? colors.primaryContainer : colors.surfaceHigh, 19, 0x26FFFFFF));
         simpleWakeBadge.setTextColor(listening ? colors.onPrimaryContainer : colors.onSurfaceVariant);
+        if (listening && !UiKit.motionReduced(this)) {
+            UiKit.jellyPop(simpleWakeBadge, 0.90f, 0.90f, 260);
+        }
     }
 
     @Override
@@ -5599,11 +5614,24 @@ public final class MainActivity extends Activity {
         if (w != null) {
             w.setBackgroundDrawableResource(android.R.color.transparent);
             w.setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT);
+            w.setStatusBarColor(Color.TRANSPARENT);
+            w.setNavigationBarColor(Color.TRANSPARENT);
+            if (Build.VERSION.SDK_INT >= 30) {
+                w.setDecorFitsSystemWindows(false);
+            }
         }
+        // Full edge-to-edge scrim so RoxAuraView glows smoothly along the actual screen glass edges
         FrameLayout scrim = new FrameLayout(this);
         scrim.setBackgroundColor(0xA6000000);
-        scrim.setPadding(dp(12), dp(12), dp(12), Math.max(dp(20), lastInsetBottom + dp(10)));
         scrim.setOnClickListener(v -> d.dismiss());
+
+        FrameLayout sheetWrap = new FrameLayout(this);
+        sheetWrap.setPadding(dp(12), dp(12), dp(12), Math.max(dp(20), lastInsetBottom + dp(10)));
+        sheetWrap.setClickable(false);
+        scrim.addView(sheetWrap, matchParent());
+
+        aiAura = new RoxAuraView(this);
+        scrim.addView(aiAura, matchParent());
 
         LinearLayout sheet = new LinearLayout(this);
         sheet.setOrientation(LinearLayout.VERTICAL);
@@ -5710,7 +5738,7 @@ public final class MainActivity extends Activity {
         hsv.setHorizontalScrollBarEnabled(false);
         LinearLayout chips = new LinearLayout(this);
         chips.setOrientation(LinearLayout.HORIZONTAL);
-        for (String ex : new String[]{"Play Tutor by Cheema Y on YouTube", "Play Tutor by Cheema Y on Spotify", "Movie mode", "Sleep in 30 min", "CCTV", "PTC Punjabi", "Clear caches"}) {
+        for (String ex : new String[]{"Play Tutor by Cheema Y on Spotify", "Play Punjabi 101 playlist", "Next song", "Play Pogo on Fastway", "Movie mode", "Sleep in 30 min", "CCTV"}) {
             TextView tv = pillButton(ex, colors.surfaceHigh, colors.onSurface, 13, 8);
             tv.setTextSize(12.5f);
             tv.setOnClickListener(v -> runAiCommand(ex));
@@ -5790,11 +5818,15 @@ public final class MainActivity extends Activity {
         mbLp.topMargin = dp(10);
         sheet.addView(micBtn, mbLp);
 
-        scrim.addView(sheet, new FrameLayout.LayoutParams(
+        sheetWrap.addView(sheet, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
         d.setContentView(scrim);
         d.setOnDismissListener(dlg -> {
             stopInlineMic();
+            if (aiAura != null) {
+                aiAura.setState(RoxAuraView.HIDDEN);
+                aiAura = null;
+            }
             aiDialog = null;
             aiDialogUser = null;
             aiDialogReply = null;
@@ -5805,8 +5837,25 @@ public final class MainActivity extends Activity {
         });
         d.show();
         UiKit.jellyEnter(sheet, 0, 32f);
+        if (aiAura != null) aiAura.setState(launchMicImmediately ? RoxAuraView.LISTENING : RoxAuraView.THINKING);
 
-        if (launchMicImmediately) startAiMic();
+        if (launchMicImmediately) {
+            // After a hands-free "Hey Rox" wake, wait ~280ms so on-device SODA finishes releasing AudioRecord.
+            boolean fromWake = wokeFromEngine;
+            wokeFromEngine = false;
+            if (fromWake) {
+                if (aiDialogUser != null) aiDialogUser.setText("I'm listening…");
+                if (aiOrb != null) aiOrb.setState(VoiceOrbView.LISTENING);
+                if (aiMicLabel != null) aiMicLabel.setText("Listening…");
+                main.postDelayed(() -> {
+                    if (aiDialog == d && d.isShowing()) startAiMic();
+                }, 280L);
+            } else {
+                startAiMic();
+            }
+        } else {
+            wokeFromEngine = false;
+        }
     }
 
     private void startAiMic() {
@@ -5818,6 +5867,7 @@ public final class MainActivity extends Activity {
             stopInlineMic();
             aiMicActive = true;
             if (aiOrb != null) aiOrb.setState(VoiceOrbView.LISTENING);
+            if (aiAura != null) aiAura.setState(RoxAuraView.LISTENING);
             if (aiMicLabel != null) aiMicLabel.setText("Listening…");
             if (aiDialogUser != null) aiDialogUser.setText("Listening…");
             try {
@@ -5827,17 +5877,30 @@ public final class MainActivity extends Activity {
                     @Override public void onBeginningOfSpeech() {}
                     @Override public void onRmsChanged(float rmsdB) {
                         if (aiOrb != null) aiOrb.setRms(rmsdB);
+                        if (aiAura != null) aiAura.setRms(rmsdB);
                     }
                     @Override public void onBufferReceived(byte[] buffer) {}
                     @Override public void onEndOfSpeech() {
                         if (aiOrb != null) aiOrb.setState(VoiceOrbView.THINKING);
+                        if (aiAura != null) aiAura.setState(RoxAuraView.THINKING);
                     }
                     @Override public void onError(int error) {
                         stopInlineMic();
                         if (aiMicLabel != null) aiMicLabel.setText("Speak command");
                         if (aiOrb != null) aiOrb.setState(VoiceOrbView.IDLE);
-                        if (aiDialogUser != null && error == SpeechRecognizer.ERROR_NO_MATCH) {
-                            aiDialogUser.setText("Didn't catch that — tap orb or Speak to try again.");
+                        if (aiAura != null) aiAura.setState(RoxAuraView.HIDDEN);
+                        if (aiDialogUser != null) {
+                            if (error == SpeechRecognizer.ERROR_NO_MATCH
+                                    || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
+                                aiDialogUser.setText("Didn't catch that — tap orb or Speak to try again.");
+                            } else if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                                aiDialogUser.setText("Mic permission needed — tap Enable Mic or allow in Settings.");
+                            } else if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
+                                    || error == SpeechRecognizer.ERROR_AUDIO) {
+                                aiDialogUser.setText("Mic was busy — tap Speak to try again.");
+                            } else {
+                                aiDialogUser.setText("Voice error (" + error + ") — tap Speak to retry.");
+                            }
                         }
                     }
                     @Override public void onPartialResults(Bundle partial) {
@@ -5920,6 +5983,7 @@ public final class MainActivity extends Activity {
         if (aiDialogUser != null) aiDialogUser.setText("You: \"" + text + "\"");
         if (aiDialogReply != null) aiDialogReply.setText("Thinking…");
         if (aiOrb != null) aiOrb.setState(VoiceOrbView.THINKING);
+        if (aiAura != null) aiAura.setState(RoxAuraView.THINKING);
         setAiStepStatus("");
 
         ensureChannelsLoaded();
@@ -5968,6 +6032,7 @@ public final class MainActivity extends Activity {
             final String langToSpeak = finalLang;
             main.post(() -> {
                 if (aiOrb != null) aiOrb.setState(VoiceOrbView.DONE);
+                if (aiAura != null) aiAura.setState(RoxAuraView.DONE);
                 if (aiDialogReply != null) {
                     aiDialogReply.setText(replyToShow);
                     UiKit.jellyPop(aiDialogReply, 0.96f, 0.96f, 240);

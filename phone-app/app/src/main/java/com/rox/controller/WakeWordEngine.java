@@ -9,6 +9,7 @@ import android.os.Looper;
 import android.speech.RecognitionListener;
 import android.speech.RecognizerIntent;
 import android.speech.SpeechRecognizer;
+import android.util.Log;
 
 import java.util.ArrayList;
 import java.util.Locale;
@@ -25,8 +26,9 @@ final class WakeWordEngine {
         void onWake(String trailingCommand);
     }
 
+    private static final String TAG = "RoxWake";
     private static final Pattern WAKE_PATTERN = Pattern.compile(
-            "\\b(?:hey|oye|oy|hi|ok|okay|aye|oi|hei)\\s+(?:rox|rocks|roks|roxy|roxie|roxx|rax|rux|brox|roksie)\\b[,\\s]*(.*)$",
+            "\\b(?:hey|oye|oy|hi|ok|okay|aye|oi|hei|oh|eh|hello)\\s+(?:rox|rocks|roks|roxy|roxie|roxx|rax|rux|brox|roksie|rock|rocs|rochs|roxz|roxas|racks|roxs)\\b[,\\s]*(.*)$",
             Pattern.CASE_INSENSITIVE
     );
 
@@ -37,6 +39,8 @@ final class WakeWordEngine {
     private boolean running;
     private boolean paused;
     private boolean listeningNow;
+    private boolean forceStandardRecognizer;
+    private int consecutiveHardErrors;
     private final Runnable restartRunnable = this::startCycle;
 
     WakeWordEngine(Context ctx, Listener listener) {
@@ -75,14 +79,21 @@ final class WakeWordEngine {
 
     private void ensureRecognizer() {
         if (sr != null) return;
-        if (Build.VERSION.SDK_INT >= 31 && SpeechRecognizer.isOnDeviceRecognitionAvailable(ctx)) {
+        if (!forceStandardRecognizer && Build.VERSION.SDK_INT >= 31
+                && SpeechRecognizer.isOnDeviceRecognitionAvailable(ctx)) {
             sr = SpeechRecognizer.createOnDeviceSpeechRecognizer(ctx);
         } else if (SpeechRecognizer.isRecognitionAvailable(ctx)) {
             sr = SpeechRecognizer.createSpeechRecognizer(ctx);
         }
-        if (sr == null) return;
+        if (sr == null) {
+            Log.w(TAG, "No SpeechRecognizer available");
+            return;
+        }
         sr.setRecognitionListener(new RecognitionListener() {
-            @Override public void onReadyForSpeech(Bundle params) { listeningNow = true; }
+            @Override public void onReadyForSpeech(Bundle params) {
+                listeningNow = true;
+                consecutiveHardErrors = 0;
+            }
             @Override public void onBeginningOfSpeech() {}
             @Override public void onRmsChanged(float rmsdB) {}
             @Override public void onBufferReceived(byte[] buffer) {}
@@ -92,14 +103,35 @@ final class WakeWordEngine {
             public void onError(int error) {
                 listeningNow = false;
                 if (!running || paused) return;
-                long delay = (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
-                        || error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) ? 2000 : 450;
                 if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                    Log.w(TAG, "Mic permission missing; stopping wake listener");
                     running = false;
                     return;
                 }
-                main.removeCallbacks(restartRunnable);
-                main.postDelayed(restartRunnable, delay);
+                if (error == SpeechRecognizer.ERROR_NO_MATCH
+                        || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
+                    scheduleNext(260);
+                    return;
+                }
+                Log.d(TAG, "onError=" + error + " fallback=" + forceStandardRecognizer);
+                consecutiveHardErrors++;
+                // Destroy poisoned recognizer instances after hard/busy/server errors so listening never stalls.
+                final boolean switchToStandard = !forceStandardRecognizer && consecutiveHardErrors >= 2
+                        && (error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED
+                        || error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE
+                        || error == SpeechRecognizer.ERROR_SERVER_DISCONNECTED
+                        || error == SpeechRecognizer.ERROR_CLIENT
+                        || error == SpeechRecognizer.ERROR_AUDIO);
+                final long delay = (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) ? 1600 : 850;
+                main.post(() -> {
+                    if (switchToStandard) {
+                        forceStandardRecognizer = true;
+                        consecutiveHardErrors = 0;
+                        Log.i(TAG, "Falling back to standard SpeechRecognizer");
+                    }
+                    stopRecognizer();
+                    scheduleNext(delay);
+                });
             }
 
             @Override
@@ -125,11 +157,16 @@ final class WakeWordEngine {
             if (phrase == null) continue;
             Matcher m = WAKE_PATTERN.matcher(phrase.trim());
             if (m.find()) {
-                String trailing = m.group(1) == null ? "" : m.group(1).trim();
+                final String trailing = m.group(1) == null ? "" : m.group(1).trim();
                 paused = true;
+                listeningNow = false;
                 main.removeCallbacks(restartRunnable);
-                stopRecognizer();
-                listener.onWake(trailing);
+                Log.d(TAG, "wake triggered");
+                // Defer destroy() off the RecognitionListener callback thread so SODA releases AudioRecord cleanly.
+                main.post(() -> {
+                    stopRecognizer();
+                    listener.onWake(trailing);
+                });
                 return true;
             }
         }
@@ -151,7 +188,10 @@ final class WakeWordEngine {
             intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
             intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag());
             intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
-            intent.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true);
+            if (!forceStandardRecognizer && Build.VERSION.SDK_INT >= 31
+                    && SpeechRecognizer.isOnDeviceRecognitionAvailable(ctx)) {
+                intent.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true);
+            }
             intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3);
             sr.startListening(intent);
         } catch (Exception e) {
