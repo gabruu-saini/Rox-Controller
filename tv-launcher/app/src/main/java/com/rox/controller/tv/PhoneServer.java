@@ -571,7 +571,7 @@ final class PhoneServer {
                     String[] parts = desc.split(", ");
                     title = parts.length > 0 && !"null".equals(parts[0]) ? parts[0].trim() : "";
                     artist = parts.length > 1 && !"null".equals(parts[1]) ? parts[1].trim() : "";
-                    if (st == 3 && !title.isEmpty()) {
+                    if ((st == 3 || st == 6) && !title.isEmpty()) {
                         bestPkg = pkg; bestSt = st; bestTitle = title; bestArtist = artist;
                         break;
                     }
@@ -583,7 +583,8 @@ final class PhoneServer {
             if (!bestTitle.isEmpty()) {
                 AppRepo.App found = findApp(bestPkg);
                 out.put("active", true)
-                   .put("playing", bestSt == 3)
+                   .put("playing", bestSt == 3 || bestSt == 6)
+                   .put("buffering", bestSt == 6)
                    .put("pkg", bestPkg)
                    .put("app", found != null ? found.label : bestPkg)
                    .put("title", bestTitle)
@@ -1039,6 +1040,8 @@ final class PhoneServer {
         if (a.contains("youtube") || a.equals("yt")) return "com.google.android.youtube.tv";
         if (a.contains("hotstar")) return "in.startv.hotstar";
         if (a.contains("prime") || a.contains("amazon")) return "com.amazon.amazonvideo.livingroom";
+        if (a.contains("netflix")) return "com.netflix.ninja";
+        if (a.contains("vzy")) return "com.vzy.one.atv";
         if (a.contains("vlc")) return "org.videolan.vlc";
         AppRepo.App found = findApp(a);
         return found != null ? found.pkg : "";

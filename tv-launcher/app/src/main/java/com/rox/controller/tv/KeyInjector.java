@@ -35,6 +35,9 @@ final class KeyInjector {
         KEYS.put("home", "HOME");
         KEYS.put("menu", "MENU");
         KEYS.put("playpause", "MEDIA_PLAY_PAUSE");
+        KEYS.put("next", "MEDIA_NEXT");
+        KEYS.put("prev", "MEDIA_PREVIOUS");
+        KEYS.put("stop", "MEDIA_STOP");
         KEYS.put("rewind", "MEDIA_REWIND");
         KEYS.put("forward", "MEDIA_FAST_FORWARD");
         KEYS.put("volup", "VOLUME_UP");

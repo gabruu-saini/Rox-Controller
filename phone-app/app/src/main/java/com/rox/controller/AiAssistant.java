@@ -151,12 +151,18 @@ final class AiAssistant {
     static Plan plan(String rawText, Config cfg, List<ChannelRef> channels,
                      boolean isFastway, String tvStateSummary, JSONArray history,
                      String screenObservation) {
+        return plan(rawText, cfg, channels, isFastway, false, tvStateSummary, history, screenObservation);
+    }
+
+    static Plan plan(String rawText, Config cfg, List<ChannelRef> channels,
+                     boolean isFastway, boolean isSpotify, String tvStateSummary, JSONArray history,
+                     String screenObservation) {
         String text = rawText == null ? "" : rawText.trim();
         if (text.isEmpty()) return new Plan("Tell me what to do on the TV.", "en", null, false, false, "", null);
 
         // If continuing a ReAct screen-reading loop, skip offline matcher and call AI directly
         if (screenObservation == null) {
-            Plan local = tryLocal(text, channels, isFastway);
+            Plan local = tryLocal(text, channels, isFastway, isSpotify);
             if (local != null) return local;
         }
 
@@ -253,7 +259,7 @@ final class AiAssistant {
 
     // ------------------------------------------------------------ Tier 0: Instant offline matcher
 
-    private static Plan tryLocal(String raw, List<ChannelRef> channels, boolean isFastway) {
+    private static Plan tryLocal(String raw, List<ChannelRef> channels, boolean isFastway, boolean isSpotify) {
         String q = raw.toLowerCase(Locale.US).replaceAll("[^a-z0-9\\s+\\-]", " ").replaceAll("\\s+", " ").trim();
         if (q.isEmpty()) return null;
         String lang = detectLangCode(raw);
@@ -323,17 +329,48 @@ final class AiAssistant {
                 return single("Checking what's playing…", "en", new JSONObject().put("type", "now_playing"));
             }
 
-            Matcher playOn = Pattern.compile("^(?:play|search|find|listen to|put on|watch|start) (.+?) (?:on|in|from|via) (spotify|youtube|hotstar|jiohotstar|prime video|prime|netflix)(?: app| tv| please)?$").matcher(q);
+            // Media transport (next / prev / stop) before generic play regex
+            if (q.matches("^(next|next song|next track|skip|skip song|skip track|skip this|agla gaana|agla song)$")) {
+                return single("Skipping to next track.", "en", new JSONObject().put("type", "key").put("k", "next").put("n", 1));
+            }
+            if (q.matches("^(prev|previous|previous song|previous track|last song|prev track|pichla gaana|pichla song)$")) {
+                return single("Going to previous track.", "en", new JSONObject().put("type", "key").put("k", "prev").put("n", 1));
+            }
+            if (q.matches("^(stop music|stop song|stop playback|stop audio|gaana band|music band)$")) {
+                return single("Stopping playback.", "en", new JSONObject().put("type", "key").put("k", "stop").put("n", 1));
+            }
+            if (q.matches("^(hit play|press play|start playing|play this|play it)$")) {
+                return single("Starting playback.", "en",
+                        new JSONObject().put("type", "key").put("k", isSpotify ? "ok" : "playpause").put("n", 1));
+            }
+            if (q.matches("^(?:play |open |put on |listen to )?(?:my )?(?:liked songs|liked music|favourite songs|favorite songs|saved songs)(?: on spotify| please)?$")) {
+                return single("Opening your Liked Songs on Spotify.", "en",
+                        new JSONObject().put("type", "play_spotify")
+                                .put("uri", "spotify:collection:tracks")
+                                .put("query", "Liked Songs")
+                                .put("kind", "playlist")
+                                .put("autoPlay", true));
+            }
+
+            Matcher playOn = Pattern.compile("^(play|search|find|listen to|put on|watch|start) (.+?) (?:on|in|from|via) (spotify|youtube|hotstar|jiohotstar|prime video|prime|netflix|vzy)(?: app| tv| please)?$").matcher(q);
             if (playOn.matches()) {
-                String mediaQ = playOn.group(1).replaceFirst("^(the song|song|track|music|video|movie|show) ", "").trim();
-                String app = playOn.group(2);
+                String verb = playOn.group(1);
+                boolean autoPlay = !verb.equals("search") && !verb.equals("find");
+                String mediaQ = playOn.group(2).replaceFirst("^(the song|song|track|music|video|movie|show|the) ", "").trim();
+                String app = playOn.group(3);
                 if (!mediaQ.isEmpty()) {
                     if (app.contains("spotify")) {
-                        return single("Playing " + mediaQ + " on Spotify.", "en",
-                                new JSONObject().put("type", "play_spotify").put("query", mediaQ));
+                        String kind = detectSpotifyKind(mediaQ);
+                        return single((autoPlay ? "Playing " : "Searching ") + mediaQ + " on Spotify.", "en",
+                                new JSONObject().put("type", "play_spotify")
+                                        .put("query", mediaQ)
+                                        .put("kind", kind)
+                                        .put("autoPlay", autoPlay));
                     } else if (app.contains("youtube")) {
-                        return single("Playing " + mediaQ + " on YouTube.", "en",
-                                new JSONObject().put("type", "play_youtube").put("query", mediaQ));
+                        return single((autoPlay ? "Playing " : "Searching ") + mediaQ + " on YouTube.", "en",
+                                new JSONObject().put("type", autoPlay ? "play_youtube" : "play_media")
+                                        .put("app", "youtube")
+                                        .put("query", mediaQ));
                     } else {
                         return single("Opening " + mediaQ + " on " + app + ".", "en",
                                 new JSONObject().put("type", "play_media").put("app", app).put("query", mediaQ));
@@ -432,6 +469,17 @@ final class AiAssistant {
             if (playAny.matches()) {
                 String mediaQ = playAny.group(1).replaceFirst(" (please|on tv)$", "").trim();
                 if (!mediaQ.matches("^(pause|resume|music|tv|video|movie)$")) {
+                    String spKind = detectSpotifyKind(mediaQ);
+                    boolean explicitAudioEntity = !"song".equals(spKind)
+                            && mediaQ.matches(".*\\b(playlist|album|podcast|show|mix|discography)\\b.*");
+                    boolean forceYoutube = mediaQ.matches(".*\\b(video|trailer|vlog|tutorial|match|highlights|review|live)\\b.*");
+                    if ((explicitAudioEntity || isSpotify) && !forceYoutube) {
+                        return single("Playing " + mediaQ + " on Spotify.", "en",
+                                new JSONObject().put("type", "play_spotify")
+                                        .put("query", mediaQ)
+                                        .put("kind", spKind)
+                                        .put("autoPlay", true));
+                    }
                     return single("Playing " + mediaQ + " on YouTube.", "en",
                             new JSONObject().put("type", "play_youtube").put("query", mediaQ));
                 }
@@ -439,6 +487,15 @@ final class AiAssistant {
         } catch (Exception ignored) {
         }
         return null;
+    }
+
+    private static String detectSpotifyKind(String query) {
+        String s = query == null ? "" : query.toLowerCase(Locale.US);
+        if (s.contains("playlist") || s.contains("mix") || s.contains("liked songs")) return "playlist";
+        if (s.contains("album") || s.contains("ep ")) return "album";
+        if (s.contains("podcast") || s.contains("episode") || s.contains("show")) return "podcast";
+        if (s.matches("^songs? (by|of) .*") || s.contains("discography") || s.contains("artist")) return "artist";
+        return "song";
     }
 
     private static ChannelRef findChannelByNum(List<ChannelRef> list, int num) {
@@ -512,13 +569,14 @@ final class AiAssistant {
             + "- {\"type\":\"open_input\",\"name\":\"CCTV Viewer (NVR)|HDMI1|HDMI2\"}\n"
             + "- {\"type\":\"tune_channel\",\"number\":88,\"name\":\"PTC Punjabi\"}\n"
             + "- {\"type\":\"play_youtube\",\"query\":\"song/video artist\"}\n"
-            + "- {\"type\":\"play_spotify\",\"query\":\"song artist\"}\n"
-            + "- {\"type\":\"play_media\",\"app\":\"hotstar|prime|netflix\",\"query\":\"title\"}\n"
+            + "- {\"type\":\"play_spotify\",\"query\":\"name artist\",\"kind\":\"song|playlist|album|artist|podcast\",\"autoPlay\":true}\n"
+            + "- {\"type\":\"play_spotify\",\"uri\":\"spotify:collection:tracks\",\"query\":\"Liked Songs\",\"kind\":\"playlist\",\"autoPlay\":true}\n"
+            + "- {\"type\":\"play_media\",\"app\":\"hotstar|prime|netflix|vzy|youtube\",\"query\":\"title\"}\n"
             + "- {\"type\":\"youtube_url\",\"url\":\"https://youtu.be/...\"}\n"
             + "- {\"type\":\"volume\",\"value\":0-50}\n"
             + "- {\"type\":\"volume_delta\",\"delta\":-5}\n"
             + "- {\"type\":\"mute\",\"mute\":true|false}\n"
-            + "- {\"type\":\"key\",\"k\":\"up|down|left|right|ok|back|home|menu|playpause|rewind|forward|chup|chdown|backspace|enter\",\"n\":1-10}\n"
+            + "- {\"type\":\"key\",\"k\":\"up|down|left|right|ok|back|home|menu|playpause|next|prev|stop|rewind|forward|chup|chdown|backspace|enter\",\"n\":1-10}\n"
             + "- {\"type\":\"type\",\"text\":\"printable ASCII text\"}\n"
             + "- {\"type\":\"home\"}\n"
             + "- {\"type\":\"get_screen\"}\n"
@@ -529,6 +587,9 @@ final class AiAssistant {
             + "- {\"type\":\"health\"}\n"
             + "- {\"type\":\"now_playing\"}\n"
             + "- {\"type\":\"wait_ms\",\"ms\":500-3000}\n"
+            + "Spotify routing: include 'playlist', 'album', or 'podcast' in query & set kind when requested; set autoPlay:false only for 'search/find'. "
+            + "Use 'next'/'prev'/'stop' for skip/previous/stop track ('agla gaana', 'pichla gaana'). "
+            + "Prefer play_spotify for music/playlists/albums/podcasts/liked songs when Spotify is mentioned or open; prefer play_youtube for videos/trailers. "
             + "Live TV state: " + (tvStateSummary != null ? tvStateSummary : ("Fastway open=" + isFastway + ", vol range 0..50")) + ". "
             + "Known Fastway channels: " + chHint;
     }
