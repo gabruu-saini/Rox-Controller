@@ -48,9 +48,9 @@ jobs:
           yes | "$SM" --licenses > /dev/null || true
           "$SM" "platforms;android-34" "build-tools;34.0.0" > /dev/null
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
-      - name: Build release APK
+      - name: Run unit tests and build release APK
         working-directory: phone-app
-        run: ./gradlew assembleRelease --no-daemon
+        run: ./gradlew testReleaseUnitTest assembleRelease --no-daemon
 
   tv-launcher:
     name: Android TV Launcher
@@ -68,6 +68,6 @@ jobs:
           yes | "$SM" --licenses > /dev/null || true
           "$SM" "platforms;android-34" "build-tools;34.0.0" > /dev/null
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
-      - name: Build release APK
+      - name: Run unit tests and build release APK
         working-directory: tv-launcher
-        run: ./gradlew assembleRelease --no-daemon
+        run: ./gradlew testReleaseUnitTest assembleRelease --no-daemon

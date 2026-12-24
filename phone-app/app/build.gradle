@@ -19,8 +19,8 @@ android {
         applicationId 'com.rox.controller'
         minSdk 26
         targetSdk 34
-        versionCode 9
-        versionName '0.9'
+        versionCode 10
+        versionName '0.10.5'
     }
 
     signingConfigs {
@@ -56,4 +56,7 @@ android {
 }
 
 dependencies {
+    implementation 'dev.mobile:dadb:1.2.10'
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.json:json:20240303'
 }

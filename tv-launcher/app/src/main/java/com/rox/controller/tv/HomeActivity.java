@@ -44,14 +44,15 @@ import java.util.concurrent.Executors;
  * Apple TV style home screen. All D-pad navigation is handled here (no Android focus search), so
  * movement is deterministic: zones TOP (pills) / DOCK / GRID, Up/Down move exactly one row.
  */
-public class HomeActivity extends Activity implements Wallpapers.Listener, PlayHistory.Listener {
+public class HomeActivity extends Activity implements Wallpapers.Listener, PlayHistory.Listener, RuntimeConfig.Listener {
 
     private enum Zone { TOP, RECENT, DOCK, GRID }
 
     private static final int PILLS = 3;
-    /** apps per grid row (config.xml: columns) */
+    private RuntimeConfig.Config activeCfg;
+    /** apps per grid row (runtime_config.json / config.xml: columns) */
     private int COLS;
-    /** dock slots the dock cards are sized for (config.xml: dock_columns); the tray hugs the apps */
+    /** dock slots the dock cards are sized for (runtime_config.json / config.xml: dock_columns); the tray hugs the apps */
     private int DOCK_COLS;
 
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -124,8 +125,10 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
     protected void onCreate(Bundle b) {
         super.onCreate(b);
         prefs = getSharedPreferences("home", MODE_PRIVATE);
-        COLS = Math.max(3, Math.min(6, getResources().getInteger(R.integer.columns)));
-        DOCK_COLS = Math.max(4, Math.min(8, getResources().getInteger(R.integer.dock_columns)));
+        RuntimeConfig.importFromStagingIfPresent(this);
+        activeCfg = RuntimeConfig.load(this);
+        COLS = activeCfg.columns;
+        DOCK_COLS = activeCfg.dockColumns;
         zone = Zone.values()[prefs.getInt("zone", Zone.DOCK.ordinal())];
         topIdx = prefs.getInt("top", 0);
         dockIdx = prefs.getInt("dock", 0);
@@ -158,12 +161,14 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
 
         Wallpapers.setListener(this);
         PlayHistory.setListener(this);
+        RuntimeConfig.addListener(this);
         startForegroundService(new Intent(this, PhoneService.class));
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        io.execute(() -> RuntimeConfig.importFromStagingIfPresent(getApplicationContext()));
         updateClock();
         updateWifi();
         if (inputs.isOpen()) inputs.close();
@@ -172,7 +177,7 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
         scheduleWallpaper();
         showRecents();   // refreshes the "2 h ago" labels
         // catch what was playing just before Home was pressed (the service only looks every few seconds)
-        if (getResources().getBoolean(R.bool.show_recently_watched)) {
+        if (activeCfg.showRecentlyWatched) {
             io.execute(() -> PlayHistory.poll(getApplicationContext()));
         }
         if (hasSocial && System.currentTimeMillis() - prefs.getLong("counts_at", 0) > SUBS_REFRESH_MS) {
@@ -219,12 +224,40 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
 
     @Override
     protected void onDestroy() {
+        RuntimeConfig.removeListener(this);
+        main.removeCallbacks(shelfSettle);
+        main.removeCallbacks(shelfIdle);
         unregisterReceiver(statusReceiver);
         unregisterReceiver(packageReceiver);
         Wallpapers.setListener(null);
         PlayHistory.setListener(null);
         io.shutdownNow();
         super.onDestroy();
+    }
+
+    @Override
+    public void onConfigChanged(RuntimeConfig.Config cfg) {
+        if (cfg == null || cfg.equals(activeCfg)) return;
+        RuntimeConfig.Config prev = activeCfg;
+        boolean needsRecreate = prev == null
+                || cfg.columns != prev.columns
+                || cfg.dockColumns != prev.dockColumns
+                || cfg.useWallpaper != prev.useWallpaper;
+        if (prev != null && cfg.wallpaperSeconds != prev.wallpaperSeconds) {
+            prefs.edit().remove("wallpaper_seconds").apply();
+        }
+        activeCfg = cfg;
+        if (needsRecreate) {
+            if (!isFinishing() && !isDestroyed()) recreate();
+            return;
+        }
+        updateClock();
+        loadApps();
+        showRecents();
+        if (cfg.showRecentlyWatched) {
+            io.execute(() -> PlayHistory.poll(getApplicationContext()));
+        }
+        scheduleWallpaper();
     }
 
     private final BroadcastReceiver statusReceiver = new BroadcastReceiver() {
@@ -305,7 +338,7 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
         root.setBackgroundColor(0xFF000000);
         root.setClipChildren(false);
 
-        boolean useWallpaper = getResources().getBoolean(R.bool.use_wallpaper);
+        boolean useWallpaper = activeCfg.useWallpaper;
         if (useWallpaper) {
             findWallpapers();
             for (int i = 0; i < 2; i++) {
@@ -579,7 +612,7 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
     private void showRecents() {
         if (recentRow == null) return;
         recents.clear();
-        if (getResources().getBoolean(R.bool.show_recently_watched) && dockAdapter.getItemCount() > 0) {
+        if (activeCfg.showRecentlyWatched && dockAdapter.getItemCount() > 0) {
             recents.addAll(PlayHistory.forApp(this, dockAdapter.apps.get(dockIdx).pkg));
         }
         for (int i = 0; i < PlayHistory.PER_APP; i++) {
@@ -629,7 +662,7 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
         Calendar now = Calendar.getInstance();
         int h = now.get(Calendar.HOUR_OF_DAY);
         String part = h >= 5 && h < 12 ? "Good morning" : h >= 12 && h < 17 ? "Good afternoon" : "Good evening";
-        String name = getString(R.string.greeting_name).trim();
+        String name = activeCfg.greetingName;
         greeting.setText(name.isEmpty() ? part : part + ", " + name);
         boolean h24 = DateFormat.is24HourFormat(this);
         clock.setText(DateFormat.format(h24 ? "H:mm" : "h:mm", now));

@@ -1,0 +1,473 @@
+package com.rox.controller;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+import org.junit.Test;
+
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
+
+/**
+ * Unit tests covering {@link TvPersonalizePlan}, {@link TvAiPlanner},
+ * {@link TvProfile}, and {@link TvBackupStore} safety and failsafe invariants.
+ */
+public class TvPersonalizePlanTest {
+
+    private static TvProfile sampleLowRamTv() {
+        List<TvProfile.AppItem> apps = Arrays.asList(
+                new TvProfile.AppItem("com.google.android.youtube.tv", "YouTube", false, true),
+                new TvProfile.AppItem("in.startv.hotstar", "JioHotstar", false, true),
+                new TvProfile.AppItem("com.amazon.amazonvideo.livingroom", "Prime Video", false, true),
+                new TvProfile.AppItem("com.netflix.ninja", "Netflix", false, true),
+                new TvProfile.AppItem("com.spotify.tv.android", "Spotify", false, true),
+                new TvProfile.AppItem("com.fastway.iptv", "Fastway", false, true),
+                new TvProfile.AppItem("com.rox.controller.tv", "Rox TV Home", false, true),
+                new TvProfile.AppItem("com.google.android.tvlauncher", "Android TV Home", true, true),
+                new TvProfile.AppItem("com.mitv.dream", "Mi Dream", true, true),
+                new TvProfile.AppItem("com.android.gallery3d", "Gallery", true, true),
+                new TvProfile.AppItem("com.xiaomi.mitv.advertise", "Mi Ads", true, true),
+                new TvProfile.AppItem("com.xiaomi.statistic", "Mi Telemetry", true, true),
+                new TvProfile.AppItem("com.android.printspooler", "Print Spooler", true, true),
+                new TvProfile.AppItem("com.android.systemui", "System UI", true, true),
+                new TvProfile.AppItem("com.android.tv.settings", "Settings", true, true),
+                new TvProfile.AppItem("com.google.android.gms", "Google Play services", true, true),
+                new TvProfile.AppItem("com.mitv.livetv", "Live TV", true, true),
+                new TvProfile.AppItem("com.disabled.app", "Disabled App", false, false)
+        );
+        return new TvProfile(
+                "192.168.1.50",
+                "MiTV-AXSO0",
+                "Xiaomi",
+                "armeabi-v7a",
+                30,
+                "11",
+                1014,
+                320,
+                1400,
+                "com.google.android.tvlauncher",
+                apps,
+                Arrays.asList("HDMI 1", "HDMI 2", "CCTV Viewer (NVR)"),
+                1.0f, 1.0f, 1.0f,
+                "opportunistic", ""
+        );
+    }
+
+    @Test
+    public void testShellInjectionRejectedInPkgGreetingDnsAndUnknownKeys() throws Exception {
+        TvProfile profile = sampleLowRamTv();
+        TvAiPlanner.UserPrefs prefs = new TvAiPlanner.UserPrefs(
+                "family", "Gabru", "en", 4, true, 30, true, true, true, "", "");
+
+        JSONObject raw = new JSONObject()
+                .put("summary", "Optimized TV\nwith clean layout")
+                .put("greeting_name", "Gabru; rm -rf / $(id) `whoami` | &&")
+                .put("shell", "reboot -p")
+                .put("raw_adb", "rm -rf /data")
+                .put("dock_packages", new JSONArray()
+                        .put("com.google.android.youtube.tv")
+                        .put("com.evil.pkg;reboot")
+                        .put("$(whoami).app"))
+                .put("hidden_packages", new JSONArray()
+                        .put("com.mitv.dream")
+                        .put("com.bad|pipe"))
+                .put("enable_ad_block_dns", true)
+                .put("private_dns_host", "evil.attacker.com; id")
+                .put("quick_hdmi_input", "HDMI 1; reboot")
+                .put("quick_hdmi_name", "NVR;!")
+                .put("disable_candidates", new JSONArray()
+                        .put(new JSONObject()
+                                .put("pkg", "com.xiaomi.statistic;id")
+                                .put("label", "Bad")
+                                .put("enabled", true)
+                                .put("risk", "low")));
+
+        TvPersonalizePlan plan = TvPersonalizePlan.validateAndSanitize(raw, profile, prefs);
+
+        // Greeting contains zero shell metacharacters or control characters
+        assertFalse(plan.greetingName.contains(";"));
+        assertFalse(plan.greetingName.contains("/"));
+        assertFalse(plan.greetingName.contains("$"));
+        assertFalse(plan.greetingName.contains("`"));
+        assertFalse(plan.greetingName.contains("|"));
+        assertFalse(plan.greetingName.contains("&"));
+        assertTrue(plan.greetingName.startsWith("Gabru"));
+
+        // Dock & hidden keep only valid installed apps
+        assertEquals(Collections.singletonList("com.google.android.youtube.tv"), plan.dockPackages);
+        assertEquals(Collections.singletonList("com.mitv.dream"), plan.hiddenPackages);
+
+        // Disallowed DNS rejected cleanly
+        assertFalse(plan.enableAdBlockDns);
+        assertEquals("", plan.privateDnsHost);
+
+        // Invalid HDMI rejected, name sanitized
+        assertEquals("", plan.quickHdmiInput);
+        assertEquals("NVR", plan.quickHdmiName);
+
+        // Injected disable candidate dropped
+        assertTrue(plan.disableCandidates.isEmpty());
+
+        // Unknown keys recorded transparently
+        assertTrue(plan.rejectedNotes.size() >= 4);
+    }
+
+    @Test
+    public void testProtectedPackagesNeverDisabled() throws Exception {
+        TvProfile profile = sampleLowRamTv();
+        TvAiPlanner.UserPrefs prefs = new TvAiPlanner.UserPrefs(
+                "speed", "Home", "en", 4, false, 30, false, true, false, "", "");
+
+        String[] forbidden = {
+                "android",
+                "android.ext.services",
+                "com.android.server.telecom",
+                "com.android.systemui",
+                "com.android.settings",
+                "com.android.tv.settings",
+                "com.android.shell",
+                "com.android.packageinstaller",
+                "com.google.android.packageinstaller",
+                "com.android.permissioncontroller",
+                "com.google.android.permissioncontroller",
+                "com.android.providers.settings",
+                "com.google.android.gms",
+                "com.google.android.gsf",
+                "com.android.vending",
+                "com.google.android.tv.remote.service",
+                "com.google.android.inputmethod.latin",
+                "com.android.inputmethod.latin",
+                "com.android.bluetooth",
+                "com.android.networkstack.inprocess",
+                "com.android.wifi.resources",
+                "com.android.keychain",
+                "com.android.certinstaller",
+                "com.android.webview",
+                "com.google.android.webview",
+                "com.android.externalstorage",
+                "com.android.tv.livetv",
+                "com.mitv.livetv",
+                "com.xiaomi.mitv.tvplayer",
+                "com.rox.controller.tv",
+                "com.rox.controller"
+        };
+        for (String pkg : forbidden) {
+            assertTrue("Expected protected: " + pkg, TvPersonalizePlan.isProtectedPackage(pkg, profile));
+        }
+
+        // Active non-stock homePkg must also be protected
+        TvProfile customHomeProfile = new TvProfile(
+                "192.168.1.50", "TV", "Acme", "arm64-v8a", 31, "12", 2048, 800, 3000,
+                "com.custom.home",
+                Arrays.asList(
+                        new TvProfile.AppItem("com.custom.home", "Custom Home", true, true),
+                        new TvProfile.AppItem("com.rox.controller.tv", "Rox TV Home", false, true)
+                ),
+                Collections.emptyList(), 1.0f, 1.0f, 1.0f, "opportunistic", ""
+        );
+        assertTrue(TvPersonalizePlan.isProtectedPackage("com.custom.home", customHomeProfile));
+
+        // Stock launcher protected when Rox TV Launcher is NOT installed
+        TvProfile noRoxProfile = new TvProfile(
+                "192.168.1.50", "TV", "Acme", "arm64-v8a", 31, "12", 2048, 800, 3000,
+                "com.google.android.tvlauncher",
+                Collections.singletonList(
+                        new TvProfile.AppItem("com.google.android.tvlauncher", "Android TV Home", true, true)
+                ),
+                Collections.emptyList(), 1.0f, 1.0f, 1.0f, "opportunistic", ""
+        );
+        assertTrue(TvPersonalizePlan.isProtectedPackage("com.google.android.tvlauncher", noRoxProfile));
+
+        // When Rox TV Launcher IS installed, stock launcher may appear ONLY as medium risk & enabled=false
+        JSONArray cands = new JSONArray()
+                .put(new JSONObject().put("pkg", "com.android.systemui").put("enabled", true))
+                .put(new JSONObject().put("pkg", "com.google.android.gms").put("enabled", true))
+                .put(new JSONObject().put("pkg", "com.rox.controller.tv").put("enabled", true))
+                .put(new JSONObject().put("pkg", "com.android.tv.settings").put("enabled", true))
+                .put(new JSONObject().put("pkg", "com.mitv.livetv").put("enabled", true))
+                .put(new JSONObject().put("pkg", "android").put("enabled", true))
+                .put(new JSONObject().put("pkg", "com.google.android.tvlauncher").put("enabled", true).put("risk", "low"))
+                .put(new JSONObject().put("pkg", "com.xiaomi.mitv.advertise").put("enabled", true).put("risk", "low"));
+
+        JSONObject raw = new JSONObject()
+                .put("dock_packages", new JSONArray().put("com.google.android.youtube.tv"))
+                .put("disable_candidates", cands);
+
+        TvPersonalizePlan plan = TvPersonalizePlan.validateAndSanitize(raw, profile, prefs);
+        assertEquals(2, plan.disableCandidates.size());
+
+        TvPersonalizePlan.DisableCandidate stock = plan.disableCandidates.get(0);
+        assertEquals("com.google.android.tvlauncher", stock.pkg);
+        assertEquals("medium", stock.risk);
+        assertFalse("Stock launcher must never be auto-disabled", stock.enabled);
+
+        TvPersonalizePlan.DisableCandidate ads = plan.disableCandidates.get(1);
+        assertEquals("com.xiaomi.mitv.advertise", ads.pkg);
+        assertTrue(ads.enabled);
+    }
+
+    @Test
+    public void testBoundsClampingAndUninstalledDockStripped() throws Exception {
+        TvProfile profile = sampleLowRamTv();
+        JSONObject raw = new JSONObject()
+                .put("greeting_name", "A very long family TV greeting name exceeding limit")
+                .put("columns", 99)
+                .put("dock_columns", 1)
+                .put("wallpaper_seconds", 2)
+                .put("anim_scale", 0.6)
+                .put("voice_lang", "klingon")
+                .put("dock_packages", new JSONArray()
+                        .put("com.google.android.youtube.tv")
+                        .put("com.google.android.youtube.tv") // duplicate
+                        .put("com.not.installed.app")
+                        .put("com.disabled.app")
+                        .put("com.rox.controller.tv")
+                        .put("in.startv.hotstar"))
+                .put("hidden_packages", new JSONArray()
+                        .put("com.google.android.youtube.tv") // in dock -> excluded
+                        .put("com.mitv.dream")
+                        .put("com.not.installed.app")
+                        .put("com.rox.controller.tv"));
+
+        TvPersonalizePlan plan = TvPersonalizePlan.validateAndSanitize(raw, profile, null);
+        assertEquals(TvPersonalizePlan.MAX_COLUMNS, plan.columns);
+        assertEquals(TvPersonalizePlan.MIN_DOCK_COLUMNS, plan.dockColumns);
+        assertEquals(TvPersonalizePlan.MIN_WALLPAPER_SECONDS, plan.wallpaperSeconds);
+        assertEquals(0.5f, plan.animScale, 0.001f);
+        assertEquals("en", plan.voiceLang);
+        assertTrue(plan.greetingName.length() <= TvPersonalizePlan.MAX_GREETING_LEN);
+        assertEquals(Arrays.asList("com.google.android.youtube.tv", "in.startv.hotstar"), plan.dockPackages);
+        assertEquals(Collections.singletonList("com.mitv.dream"), plan.hiddenPackages);
+
+        JSONObject cfg = plan.toLauncherConfigJson();
+        assertEquals(1, cfg.getInt("version"));
+        assertEquals(plan.columns, cfg.getInt("columns"));
+        assertEquals(plan.dockColumns, cfg.getInt("dock_columns"));
+        assertEquals(plan.wallpaperSeconds, cfg.getInt("wallpaper_seconds"));
+        assertEquals(2, cfg.getJSONArray("dock_packages").length());
+        assertEquals(1, cfg.getJSONArray("hidden_packages").length());
+    }
+
+    @Test
+    public void testMarkdownFencedAiJsonExtraction() throws Exception {
+        String fenced = "Sure! Here is your plan:\n```json\n"
+                + "{\"summary\":\"Cinema layout\",\"columns\":4,\"dock_columns\":5,"
+                + "\"dock_packages\":[\"com.netflix.ninja\",\"com.google.android.youtube.tv\"],"
+                + "\"enable_ad_block_dns\":true,\"private_dns_host\":\"dns.adguard-dns.com\","
+                + "\"anim_scale\":0.5,\"voice_lang\":\"hinglish\"}\n```";
+        String extracted = AiAssistant.extractJsonObject(fenced);
+        assertNotNull(extracted);
+        JSONObject obj = new JSONObject(extracted);
+        TvAiPlanner.UserPrefs prefs = new TvAiPlanner.UserPrefs(
+                "cinema", "Saini", "hinglish", 4, true, 60, true, false, true, "HDMI 1", "PS5");
+        TvPersonalizePlan plan = TvPersonalizePlan.validateAndSanitize(obj, sampleLowRamTv(), prefs, "ai:gemini-lite");
+        assertEquals("ai:gemini-lite", plan.source);
+        assertEquals("dns.adguard-dns.com", plan.privateDnsHost);
+        assertTrue(plan.enableAdBlockDns);
+        assertEquals("hinglish", plan.voiceLang);
+        assertEquals(0.5f, plan.animScale, 0.001f);
+        assertEquals("HDMI 1", plan.quickHdmiInput);
+        assertEquals("PS5", plan.quickHdmiName);
+    }
+
+    @Test
+    public void testOfflineHeuristicFallbackLowRamTv() {
+        TvProfile lowRam = sampleLowRamTv(); // 1014 MB RAM
+        TvAiPlanner.UserPrefs prefs = new TvAiPlanner.UserPrefs(
+                "family", "Saini Home", "pa", 4, true, 30, true, true, true, "CCTV Viewer (NVR)", "CCTV");
+
+        // Null AI config
+        TvPersonalizePlan p1 = TvAiPlanner.plan(null, lowRam, prefs);
+        assertEquals("heuristic", p1.source);
+        assertEquals(0.5f, p1.animScale, 0.001f);
+        assertTrue(p1.trimCaches);
+        assertTrue(p1.enableAdBlockDns);
+        assertEquals(TvPersonalizePlan.DNS_ADGUARD, p1.privateDnsHost);
+        assertEquals("pa", p1.voiceLang);
+        assertEquals("CCTV Viewer (NVR)", p1.quickHdmiInput);
+        assertEquals("CCTV", p1.quickHdmiName);
+        assertFalse(p1.dockPackages.isEmpty());
+        assertEquals("com.google.android.youtube.tv", p1.dockPackages.get(0));
+        assertTrue(p1.hiddenPackages.contains("com.mitv.dream"));
+        assertTrue(p1.hiddenPackages.contains("com.android.gallery3d"));
+        assertTrue(p1.hiddenPackages.contains("com.google.android.tvlauncher"));
+
+        // Verify bloat candidates only include safe non-protected apps, and stock launcher is disabled by default
+        boolean sawStock = false;
+        boolean sawAds = false;
+        for (TvPersonalizePlan.DisableCandidate c : p1.disableCandidates) {
+            assertFalse(TvPersonalizePlan.isProtectedPackage(c.pkg, lowRam));
+            if ("com.google.android.tvlauncher".equals(c.pkg)) {
+                sawStock = true;
+                assertEquals("medium", c.risk);
+                assertFalse(c.enabled);
+            }
+            if ("com.xiaomi.mitv.advertise".equals(c.pkg)) {
+                sawAds = true;
+                assertTrue(c.enabled);
+            }
+        }
+        assertTrue(sawStock);
+        assertTrue(sawAds);
+
+        // PROV_NONE & empty-key Gemini config both fall back cleanly
+        TvPersonalizePlan p2 = TvAiPlanner.plan(new AiAssistant.Config(AiAssistant.PROV_NONE, "", "", ""), lowRam, prefs);
+        assertEquals("heuristic", p2.source);
+        TvPersonalizePlan p3 = TvAiPlanner.plan(new AiAssistant.Config(AiAssistant.PROV_GEMINI, "", "", ""), lowRam, prefs);
+        assertEquals("heuristic", p3.source);
+
+        // Speed preset sets animScale = 0.0f and disables wallpaper
+        TvAiPlanner.UserPrefs speedPrefs = new TvAiPlanner.UserPrefs(
+                "speed", "Fast", "en", 5, true, 30, true, false, false, "", "");
+        TvPersonalizePlan pSpeed = TvAiPlanner.buildHeuristicPlan(lowRam, speedPrefs, "test");
+        assertEquals(0.0f, pSpeed.animScale, 0.001f);
+        assertFalse(pSpeed.useWallpaper);
+        assertTrue(pSpeed.trimCaches);
+        assertTrue(pSpeed.disableCandidates.isEmpty());
+    }
+
+    @Test
+    public void testProfileAndRollbackSnapshotJsonRoundTrip() throws Exception {
+        TvProfile profile = sampleLowRamTv();
+        TvProfile restoredProfile = TvProfile.fromJson(profile.toJson());
+        assertNotNull(restoredProfile);
+        assertEquals(profile.host, restoredProfile.host);
+        assertEquals(profile.model, restoredProfile.model);
+        assertEquals(profile.ramTotalMb, restoredProfile.ramTotalMb);
+        assertEquals(profile.apps.size(), restoredProfile.apps.size());
+        assertEquals(profile.hdmiInputs, restoredProfile.hdmiInputs);
+        assertEquals("JioHotstar", restoredProfile.appLabel("in.startv.hotstar"));
+        assertTrue(restoredProfile.hasInstalled("com.netflix.ninja"));
+        assertFalse(restoredProfile.hasEnabledApp("com.disabled.app"));
+
+        TvPersonalizePlan plan = TvAiPlanner.buildHeuristicPlan(
+                profile,
+                new TvAiPlanner.UserPrefs("family", "Home", "en", 4, true, 30, true, true, true, "HDMI 1", "PS5"),
+                "offline"
+        );
+        String exported = TvBackupStore.exportProfileJson(profile, plan);
+        TvPersonalizePlan imported = TvBackupStore.importPlanJson(exported, profile);
+        assertNotNull(imported);
+        assertEquals(plan.dockPackages, imported.dockPackages);
+        assertEquals(plan.privateDnsHost, imported.privateDnsHost);
+        assertNull(TvBackupStore.importPlanJson("{bad json", profile));
+
+        TvBackupStore.RollbackSnapshot snap = new TvBackupStore.RollbackSnapshot(
+                1700000000000L,
+                "192.168.1.50",
+                "MiTV-AXSO0",
+                plan.toLauncherConfigJson(),
+                true,
+                1.0f, 1.0f, 0.5f,
+                "hostname",
+                TvPersonalizePlan.DNS_ADGUARD,
+                Arrays.asList("com.xiaomi.mitv.advertise", "com.bad;rm -rf /"),
+                "HDMI 1",
+                "PS5"
+        );
+        TvBackupStore.RollbackSnapshot roundTripped = TvBackupStore.RollbackSnapshot.fromJson(snap.toJson());
+        assertNotNull(roundTripped);
+        assertEquals(1700000000000L, roundTripped.timestampMs);
+        assertEquals("192.168.1.50", roundTripped.tvHost);
+        assertTrue(roundTripped.hadPreviousLauncherOverride);
+        assertNotNull(roundTripped.previousLauncherConfig);
+        assertEquals(0.5f, roundTripped.prevAnimAnimator, 0.001f);
+        assertEquals("hostname", roundTripped.prevDnsMode);
+        assertEquals(TvPersonalizePlan.DNS_ADGUARD, roundTripped.prevDnsSpecifier);
+        assertEquals(Collections.singletonList("com.xiaomi.mitv.advertise"), roundTripped.disabledPackages);
+    }
+
+    @Test
+    public void testBuildApplyAndUndoCommandsStrictlySafe() {
+        TvProfile profile = sampleLowRamTv();
+        List<TvPersonalizePlan.DisableCandidate> cands = Arrays.asList(
+                new TvPersonalizePlan.DisableCandidate("com.xiaomi.mitv.advertise", "Ads", "Bloat", true, "low"),
+                new TvPersonalizePlan.DisableCandidate("com.android.systemui", "SysUI", "Bad", true, "low"),
+                new TvPersonalizePlan.DisableCandidate("com.rox.controller.tv", "Rox", "Bad", true, "low"),
+                new TvPersonalizePlan.DisableCandidate("com.evil.pkg;reboot", "Evil", "Bad", true, "low"),
+                new TvPersonalizePlan.DisableCandidate("com.google.android.tvlauncher", "Stock", "Manual", false, "medium")
+        );
+        TvPersonalizePlan plan = new TvPersonalizePlan(
+                "heuristic", "test", "Home", 4, 6,
+                Collections.singletonList("com.google.android.youtube.tv"),
+                Collections.emptyList(),
+                true, true, 30, 0.5f, true,
+                true, TvPersonalizePlan.DNS_ADGUARD,
+                "HDMI 1", "PS5", "en",
+                cands, Collections.emptyList()
+        );
+
+        List<String> applyCmds = TvBackupStore.buildApplyCommands(plan, profile);
+        assertTrue(applyCmds.contains("settings put global window_animation_scale 0.5"));
+        assertTrue(applyCmds.contains("settings put global transition_animation_scale 0.5"));
+        assertTrue(applyCmds.contains("settings put global animator_duration_scale 0.5"));
+        assertTrue(applyCmds.contains("pm trim-caches 999G"));
+        assertTrue(applyCmds.contains("settings put global private_dns_mode hostname"));
+        assertTrue(applyCmds.contains("settings put global private_dns_specifier dns.adguard-dns.com"));
+        assertTrue(applyCmds.contains("pm disable-user --user 0 com.xiaomi.mitv.advertise"));
+
+        for (String cmd : applyCmds) {
+            assertTrue("Unsafe command: " + cmd, TvBackupStore.isSafeShellCommand(cmd));
+            assertFalse(cmd.contains("systemui"));
+            assertFalse(cmd.contains("com.rox.controller.tv"));
+            assertFalse(cmd.contains("com.evil.pkg"));
+            assertFalse(cmd.contains("tvlauncher"));
+        }
+
+        // Undo commands restore previous scales, DNS, and re-enable packages safely
+        TvBackupStore.RollbackSnapshot snap = new TvBackupStore.RollbackSnapshot(
+                1L, "192.168.1.50", "MiTV", null, false,
+                1.0f, 1.0f, 1.0f,
+                "hostname", "evil.dns;reboot",
+                Arrays.asList("com.xiaomi.mitv.advertise", "com.bad|cmd"),
+                "", ""
+        );
+        List<String> undoCmds = TvBackupStore.buildUndoCommands(snap);
+        assertTrue(undoCmds.contains("settings put global window_animation_scale 1.0"));
+        assertTrue(undoCmds.contains("settings put global private_dns_mode opportunistic"));
+        assertTrue(undoCmds.contains("settings delete global private_dns_specifier"));
+        assertTrue(undoCmds.contains("pm enable --user 0 com.xiaomi.mitv.advertise"));
+        for (String cmd : undoCmds) {
+            assertTrue("Unsafe undo command: " + cmd, TvBackupStore.isSafeShellCommand(cmd));
+            assertFalse(cmd.contains("evil.dns"));
+            assertFalse(cmd.contains("com.bad"));
+        }
+    }
+
+    @Test
+    public void testUndoCommandsHandleEmptyAndOffPrivateDns() {
+        TvBackupStore.RollbackSnapshot emptyDnsSnap = new TvBackupStore.RollbackSnapshot(
+                2L, "192.168.1.50", "MiTV", null, false,
+                0.5f, 0.5f, 0.5f,
+                "", "",
+                Collections.emptyList(),
+                "", ""
+        );
+        List<String> emptyCmds = TvBackupStore.buildUndoCommands(emptyDnsSnap);
+        assertTrue(emptyCmds.contains("settings put global private_dns_mode opportunistic"));
+        assertTrue(emptyCmds.contains("settings delete global private_dns_specifier"));
+        for (String cmd : emptyCmds) {
+            assertTrue("Unsafe empty-DNS undo command: " + cmd, TvBackupStore.isSafeShellCommand(cmd));
+        }
+
+        TvBackupStore.RollbackSnapshot offDnsSnap = new TvBackupStore.RollbackSnapshot(
+                3L, "192.168.1.50", "MiTV", null, false,
+                1.0f, 1.0f, 1.0f,
+                "off", "",
+                Collections.emptyList(),
+                "", ""
+        );
+        List<String> offCmds = TvBackupStore.buildUndoCommands(offDnsSnap);
+        assertTrue(offCmds.contains("settings put global private_dns_mode off"));
+        assertTrue(offCmds.contains("settings delete global private_dns_specifier"));
+        for (String cmd : offCmds) {
+            assertTrue("Unsafe off-DNS undo command: " + cmd, TvBackupStore.isSafeShellCommand(cmd));
+        }
+    }
+}

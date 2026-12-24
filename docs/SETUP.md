@@ -64,6 +64,22 @@ adb install -r app/build/outputs/apk/release/app-release.apk
 
 ---
 
+## 3b. Zero-PC Phone → TV ADB Setup Wizard (`feat/adb-ai-setup`)
+
+On branch `feat/adb-ai-setup`, the phone app can provision and personalize your TV directly over Wi-Fi without a PC:
+
+- **ADB Transport & Keypair:** `TvSetupWizard` and `TvSetupController` connect through `AdbTransport` using `TcpAdbTransport` (`<TV_IP>:5555`) and a persistent per-phone RSA keypair managed by `AdbKeyStore` (`filesDir/adb/adbkey` + `adbkey.pub`). A pluggable `WirelessPairingAdapter` stub (`StubWirelessPairingAdapter`) documents the hook for future Android 11+ SPAKE2+/TLS pairing — until implemented, enable TCP ADB on port `5555` on the TV.
+- **Hybrid TV Artifact Delivery (`TvProvisioner`):** Downloads the latest signed GitHub Release over HTTPS with constant-time SHA-256 verification (`MessageDigest.isEqual`), and automatically falls back to offline `phone-app/app/src/main/assets/tv-bundle/` (verified against `manifest.json` SHA-256 digests) when offline or unreachable.
+- **Optional Offline Bundle:** `phone-app/app/src/main/assets/tv-bundle/` is git-ignored, so `phone-app` builds cleanly in CI and forks without it (falling back to GitHub Releases at runtime). To embed offline artifacts in a local APK build:
+  ```bash
+  ./scripts/bundle-tv-assets.sh          # uses existing release outputs
+  ./scripts/bundle-tv-assets.sh --build  # builds tv-launcher + both tvd ABIs first
+  ```
+- **TV Runtime Config Override & Safe-Mode Recovery (`RuntimeConfig`):** `tv-launcher` reads validated layout/dock/wallpaper/greeting overrides from `filesDir/runtime_config.json` (atomic `.tmp` + `fsync` + `.bak` fallback) and imports `/data/local/tmp/rox_runtime_config.json` staged over ADB. Authenticated endpoints `GET`/`POST /api/config` and `POST /api/config/reset` (proxied through `tvd`) apply or reset overrides and trigger live `HomeActivity` reload without rebuilding APKs.
+- **GUI-Only AI Personalization & Failsafes:** Uses `TvProfile`, `TvPersonalizePlan`, `TvAiPlanner`, and `TvBackupStore` with zero prompt typing and a strictly validated JSON schema (zero raw shell output). Enforces a hard protected package allowlist, an allowlisted Private DNS ad-block toggle (`dns.adguard-dns.com`, `family.adguard-dns.com`, `one.one.one.one`), automatic offline heuristic fallback when AI is unconfigured or unavailable, a mandatory **Review & Toggle** preview before applying, rollback snapshots, profile JSON export/import, and one-tap **Undo TV setup changes**.
+
+---
+
 ## 4. Pair Your Phone(s)
 
 1. Make sure your phone and TV are on the same Wi-Fi network.
@@ -117,6 +133,9 @@ Then set **Local URL** in the app to `http://<PC_LAN_IP>:11434/v1/chat/completio
 
 ## Troubleshooting
 
+- **Zero-PC wizard can't pair on Android 11+ Wireless Debugging:** `WirelessPairingAdapter` is currently a stub for future SPAKE2+/TLS pairing — enable TCP ADB on port `5555` on the TV to use `TcpAdbTransport`.
+- **Zero-PC wizard reports missing TV artifacts offline:** Either connect the phone to the internet (GitHub Releases with SHA-256 verification) or rebuild `phone-app` after running `./scripts/bundle-tv-assets.sh`.
+- **TV layout looks wrong after a runtime config change:** Send an authenticated `POST /api/config/reset` to reset `RuntimeConfig` back to built-in defaults (corrupt files automatically fall back to `.bak` or defaults), or tap **Undo TV setup changes** on the phone to restore the latest rollback snapshot.
 - **Phone says Offline / Can't reach TV:** Confirm both devices are on the same LAN/subnet, port `8080` is reachable, and the TV isn't in deep standby.
 - **`tvd` didn't start after deploy:** Check `adb -s <TV_IP>:5555 shell cat /data/local/tmp/tvd.log` and ensure `chmod 755 /data/local/tmp/tvd`. The launcher automatically falls back to pure Java on `:8080` if `tvd` cannot start.
 - **No sound on AI replies in Punjabi/Hindi:** Install the Google Speech Recognition & TTS voice packs for `pa-IN` / `hi-IN` on your phone (otherwise the app falls back to the phone default locale).

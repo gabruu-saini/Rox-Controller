@@ -122,16 +122,6 @@ public final class MainActivity extends Activity {
     private UiKit.IconView simpleQuickIconView;
     private TextView simpleQuickLabelView;
     private TextView quickToggleSummaryView;
-    private Dialog setupDialog;
-    private TextView wizAiProviderBtn;
-    private TextView wizAiStatus;
-    private EditText wizAiUrlEt;
-    private EditText wizAiKeyEt;
-    private TextView wizMicBtn;
-    private UiKit.IconView wizQuickIcon;
-    private TextView wizQuickLbl;
-    private TextView wizQuickSummary;
-    private boolean wizPairingBusy;
 
     private static final class KeyJob {
         String key;
@@ -309,6 +299,7 @@ public final class MainActivity extends Activity {
     private TextView healthRefreshBtn;
     private LinearLayout runningAppsBox;
     private Switch simpleSwitch;
+    private View undoCardView;
 
     private EditText ytInput;
     private TextView connIpText;
@@ -442,6 +433,7 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         activityResumed = true;
+        refreshUndoCardVisibility();
         if (!api.getToken().isEmpty()) {
             fastPool.execute(api::warmFast);
             loadState();
@@ -2235,7 +2227,7 @@ public final class MainActivity extends Activity {
         wizLbl.setTextSize(15);
         wizLbl.setTypeface(UiKit.sansMedium());
         TextView wizSub = new TextView(this);
-        wizSub.setText("Re-run TV pairing, AI, wake word & mode guide");
+        wizSub.setText("One-tap ADB TV install, AI personalization & Undo");
         wizSub.setTextColor(colors.onSurfaceVariant);
         wizSub.setTextSize(12);
         wizTxt.addView(wizLbl);
@@ -2250,6 +2242,38 @@ public final class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         wLp.topMargin = dp(2);
         box.addView(wizCard, wLp);
+
+        LinearLayout undoCard = new LinearLayout(this);
+        undoCard.setOrientation(LinearLayout.HORIZONTAL);
+        undoCard.setGravity(Gravity.CENTER_VERTICAL);
+        undoCard.setBackground(UiKit.rippleRadii(this, colors.surfaceContainer, 6, 22, 0x1AFFFFFF));
+        undoCard.setPadding(dp(16), dp(12), dp(16), dp(12));
+        LinearLayout undoTxt = new LinearLayout(this);
+        undoTxt.setOrientation(LinearLayout.VERTICAL);
+        TextView undoLbl = new TextView(this);
+        undoLbl.setText("Undo TV setup changes");
+        undoLbl.setTextColor(colors.onSurface);
+        undoLbl.setTextSize(15);
+        undoLbl.setTypeface(UiKit.sansMedium());
+        TextView undoSub = new TextView(this);
+        undoSub.setText("Restore launcher layout, animations, DNS & disabled apps");
+        undoSub.setTextColor(colors.onSurfaceVariant);
+        undoSub.setTextSize(12);
+        undoTxt.addView(undoLbl);
+        undoTxt.addView(undoSub);
+        undoCard.addView(undoTxt, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView undoRunBtn = pillButton("Undo", colors.errorContainer, colors.error, 13, 8);
+        undoRunBtn.setTextSize(12.5f);
+        Runnable runUndo = this::confirmUndoTvChanges;
+        undoRunBtn.setOnClickListener(v -> runUndo.run());
+        undoCard.addView(undoRunBtn);
+        undoCard.setOnClickListener(v -> runUndo.run());
+        undoCardView = undoCard;
+        refreshUndoCardVisibility();
+        LinearLayout.LayoutParams uLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        uLp.topMargin = dp(2);
+        box.addView(undoCard, uLp);
 
         // About & Open Source section
         TextView aboutTitle = sectionLabel("ABOUT & OPEN SOURCE");
@@ -2659,15 +2683,6 @@ public final class MainActivity extends Activity {
         }
         if (quickToggleSummaryView != null) {
             quickToggleSummaryView.setText(quickInputLabel + " · " + quickInputName);
-        }
-        if (wizQuickIcon != null) {
-            wizQuickIcon.setIconAndTint(quickInputIcon, colors.onTertiaryContainer);
-        }
-        if (wizQuickLbl != null) {
-            wizQuickLbl.setText(quickInputLabel);
-        }
-        if (wizQuickSummary != null) {
-            wizQuickSummary.setText(quickInputLabel + " · " + quickInputName);
         }
     }
 
@@ -4772,582 +4787,153 @@ public final class MainActivity extends Activity {
             } else {
                 updateWakeBadge(false);
             }
-            refreshWizardMicBtn();
         }
     }
 
-    private void refreshWizardMicBtn() {
-        if (wizMicBtn == null) return;
-        boolean ok = hasAudioPerm();
-        wizMicBtn.setText(ok ? "Allowed ✓" : "Grant Mic");
-        wizMicBtn.setBackground(UiKit.ripple(this, ok ? colors.secondaryContainer : colors.primary, 99, 0x26FFFFFF));
-        wizMicBtn.setTextColor(ok ? colors.onSecondaryContainer : colors.onPrimary);
+    private void refreshUndoCardVisibility() {
+        if (undoCardView != null) {
+            undoCardView.setVisibility(TvBackupStore.loadLatest(this) != null ? View.VISIBLE : View.GONE);
+        }
+    }
+
+    private void confirmUndoTvChanges() {
+        TvBackupStore.RollbackSnapshot snap = TvBackupStore.loadLatest(this);
+        if (snap == null) {
+            refreshUndoCardVisibility();
+            toast("No saved TV rollback snapshot yet.");
+            return;
+        }
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Undo TV Setup Changes?")
+                .setMessage("Restores your previous launcher layout, animation scales, Private DNS, Quick HDMI shortcut, and re-enables any apps disabled by setup.")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Undo", (d, w) -> {
+                    toast("Restoring TV settings…");
+                    TvSetupController ctrl = new TvSetupController(this, prefs, api, makeWizardCallbacks());
+                    ctrl.undoLastChanges(new TvSetupWizard.ApplySink() {
+                        @Override public void onStep(int i, int t, String l, String det, int p) {}
+                        @Override public void onLog(String line) {}
+                        @Override public void onDone(boolean ok, String summary, String hint) {
+                            refreshUndoCardVisibility();
+                            toast(summary);
+                            ctrl.dispose();
+                        }
+                    });
+                })
+                .show();
+    }
+
+    private TvSetupController.Callbacks makeWizardCallbacks() {
+        return new TvSetupController.Callbacks() {
+            @Override
+            public AiAssistant.Config loadAiConfig(String providerId) {
+                String pid = (providerId == null || providerId.isEmpty()) ? aiProvider : providerId;
+                String k = prefs.getString("ai_key_" + pid, "");
+                if (k.isEmpty() && AiAssistant.PROV_GEMINI.equals(pid)) {
+                    k = prefs.getString("gemini_key", "");
+                }
+                String model = prefs.getString("ai_model_" + pid, "");
+                return new AiAssistant.Config(pid, k, model, aiLocalUrl);
+            }
+
+            @Override
+            public void saveAiConfig(String providerId, String key, String model, String localUrl) {
+                if (providerId == null || providerId.isEmpty()) return;
+                aiProvider = providerId;
+                SharedPreferences.Editor ed = prefs.edit().putString("ai_provider", providerId);
+                if (key != null && !key.trim().isEmpty()) {
+                    ed.putString("ai_key_" + providerId, key.trim());
+                }
+                if (model != null) {
+                    ed.putString("ai_model_" + providerId, model.trim());
+                }
+                if (localUrl != null && !localUrl.trim().isEmpty()) {
+                    aiLocalUrl = localUrl.trim();
+                    ed.putString("ai_local_url", aiLocalUrl);
+                }
+                ed.apply();
+                refreshAiSettingsUi();
+            }
+
+            @Override
+            public void showOllamaMeme(Runnable onAccepted) {
+                String[] memes = {
+                    "Whoa there, Jeff Bezos.\n\nRunning an offline local LLM?! Did you refinance your house for 64 GB of DDR5 or sell a kidney for VRAM?\n\nMake sure your PC/Mac rig is awake on Wi-Fi.",
+                    "Respect to the 1%.\n\nOnly people who survived the RAM price apocalypse with 128 GB unified memory tap \"Offline Local AI\".\n\nEnter your Ollama / LM Studio URL below.",
+                    "Downloading more RAM from downloadmoreram.com…\n\nJust kidding, Chrome already ate 94% of it. Good luck hosting Llama just to personalize a TV!"
+                };
+                String joke = memes[ramMemeIdx++ % memes.length];
+                new AlertDialog.Builder(MainActivity.this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                        .setTitle("Big Money RAM Alert")
+                        .setMessage(joke)
+                        .setNegativeButton("I'm broke, use Cloud AI", null)
+                        .setPositiveButton("My RAM can handle it", (d, w) -> {
+                            if (onAccepted != null) onAccepted.run();
+                        })
+                        .show();
+            }
+
+            @Override
+            public void onQuickHdmiUpdated(String inputName, String shortLabel) {
+                quickInputName = inputName;
+                quickInputLabel = sanitizeQuickLabel(shortLabel);
+                prefs.edit()
+                        .putString("quick_input_name", quickInputName)
+                        .putString("quick_input_label", quickInputLabel)
+                        .apply();
+                applyQuickToggleUi();
+            }
+
+            @Override
+            public void requestMicPermission() {
+                if (Build.VERSION.SDK_INT >= 23 && !hasAudioPerm()) {
+                    audioPermAsked = true;
+                    requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_PERM_AUDIO);
+                }
+            }
+
+            @Override
+            public boolean hasMicPermission() {
+                return hasAudioPerm();
+            }
+
+            @Override
+            public void onFinished(String tvIp, String tok, boolean launchSimpleMode) {
+                simpleMode = launchSimpleMode;
+                prefs.edit()
+                        .putBoolean("setup_done", true)
+                        .putBoolean("simple_mode", simpleMode)
+                        .apply();
+                if (simpleSwitch != null && simpleSwitch.isChecked() != simpleMode) {
+                    suppressSimpleSwitch = true;
+                    simpleSwitch.setChecked(simpleMode);
+                    suppressSimpleSwitch = false;
+                }
+                if (api.getToken().isEmpty()) {
+                    showPairScreen();
+                } else {
+                    showAppShell();
+                    if (!simpleMode) selectTab(currentTab);
+                    loadState();
+                    syncWakeWord();
+                }
+            }
+
+            @Override
+            public void onToast(String message) {
+                toast(message);
+            }
+
+            @Override
+            public void onWizardClosed() {
+                refreshUndoCardVisibility();
+            }
+        };
     }
 
     private void openSetupWizard() {
-        if (setupDialog != null && setupDialog.isShowing()) return;
-        Dialog d = new Dialog(this, android.R.style.Theme_DeviceDefault_NoActionBar);
-        setupDialog = d;
-        Window w = d.getWindow();
-        if (w != null) {
-            w.setBackgroundDrawableResource(android.R.color.transparent);
-            w.setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT);
-            w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
-            if (Build.VERSION.SDK_INT >= 30) w.setDecorFitsSystemWindows(false);
-        }
-
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(colors.surface);
-        root.setPadding(dp(20), dp(42), dp(20), Math.max(dp(20), lastInsetBottom + dp(14)));
-        root.setOnApplyWindowInsetsListener((v, insets) -> {
-            if (Build.VERSION.SDK_INT >= 30) {
-                Insets sb = insets.getInsets(WindowInsets.Type.systemBars());
-                Insets ime = insets.getInsets(WindowInsets.Type.ime());
-                int bottom = Math.max(sb.bottom, ime.bottom);
-                v.setPadding(dp(20) + sb.left, sb.top + dp(14), dp(20) + sb.right, bottom + dp(14));
-            }
-            return insets;
-        });
-
-        // Top progress dots + Skip button
-        LinearLayout topBar = new LinearLayout(this);
-        topBar.setOrientation(LinearLayout.HORIZONTAL);
-        topBar.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout dotsRow = new LinearLayout(this);
-        dotsRow.setOrientation(LinearLayout.HORIZONTAL);
-        dotsRow.setGravity(Gravity.CENTER_VERTICAL);
-        View[] dots = new View[4];
-        for (int i = 0; i < 4; i++) {
-            View dot = new View(this);
-            LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dp(i == 0 ? 28 : 8), dp(8));
-            if (i > 0) dlp.leftMargin = dp(6);
-            dots[i] = dot;
-            dotsRow.addView(dot, dlp);
-        }
-        topBar.addView(dotsRow, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        TextView skipBtn = pillButton("Skip", colors.surfaceHigh, colors.onSurfaceVariant, 14, 7);
-        skipBtn.setTextSize(12.5f);
-        topBar.addView(skipBtn);
-        root.addView(topBar);
-
-        // Scrollable step container
-        ScrollView sv = new ScrollView(this);
-        sv.setFillViewport(true);
-        FrameLayout stage = new FrameLayout(this);
-        stage.setPadding(0, dp(16), 0, dp(12));
-
-        // ---- Step 0: Welcome ----
-        LinearLayout step0 = new LinearLayout(this);
-        step0.setOrientation(LinearLayout.VERTICAL);
-        step0.setGravity(Gravity.CENTER_HORIZONTAL);
-        UiKit.RoxLogoView logo = new UiKit.RoxLogoView(this);
-        LinearLayout.LayoutParams lgLp = new LinearLayout.LayoutParams(dp(104), dp(104));
-        lgLp.topMargin = dp(18);
-        lgLp.bottomMargin = dp(18);
-        step0.addView(logo, lgLp);
-
-        TextView wTitle = new TextView(this);
-        wTitle.setText("Rox Controller");
-        wTitle.setTextColor(colors.onSurface);
-        wTitle.setTextSize(28);
-        wTitle.setTypeface(UiKit.sansBold());
-        step0.addView(wTitle);
-
-        TextView wSub = new TextView(this);
-        wSub.setText("v0.9 · Fast, Private & Open Source");
-        wSub.setTextColor(colors.primary);
-        wSub.setTextSize(13.5f);
-        wSub.setTypeface(UiKit.sansMedium());
-        wSub.setPadding(0, dp(4), 0, dp(24));
-        step0.addView(wSub);
-
-        String[][] perks = {
-            {"Instant LAN Control", "Trackpad, D-Pad, Mouse & Power button (long-press to restart)"},
-            {"Multi-Provider Voice AI", "Gemini, OpenAI, Claude, Groq, OpenRouter, Ollama or offline"},
-            {"Simple Mode & Wake Word", "Big labeled buttons + hands-free \"Hey Rox\" / \"Oye Rox\""},
-        };
-        for (int i = 0; i < perks.length; i++) {
-            LinearLayout card = new LinearLayout(this);
-            card.setOrientation(LinearLayout.VERTICAL);
-            card.setBackground(UiKit.shapeRadii(this, colors.surfaceContainer,
-                    i == 0 ? 22 : 8, i == perks.length - 1 ? 22 : 8));
-            card.setPadding(dp(16), dp(14), dp(16), dp(14));
-            TextView pt = new TextView(this);
-            pt.setText(perks[i][0]);
-            pt.setTextColor(colors.onSurface);
-            pt.setTextSize(15);
-            pt.setTypeface(UiKit.sansBold());
-            TextView pd = new TextView(this);
-            pd.setText(perks[i][1]);
-            pd.setTextColor(colors.onSurfaceVariant);
-            pd.setTextSize(12.5f);
-            pd.setPadding(0, dp(3), 0, 0);
-            card.addView(pt);
-            card.addView(pd);
-            LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            if (i > 0) cLp.topMargin = dp(4);
-            step0.addView(card, cLp);
-        }
-
-        // ---- Step 1: Connect TV ----
-        LinearLayout step1 = new LinearLayout(this);
-        step1.setOrientation(LinearLayout.VERTICAL);
-        step1.setVisibility(View.GONE);
-        step1.addView(wizHeading("Connect your TV",
-                "Keep your phone and Android TV on the same Wi-Fi with network debugging and the TV launcher running."));
-
-        LinearLayout tvCard = new LinearLayout(this);
-        tvCard.setOrientation(LinearLayout.VERTICAL);
-        tvCard.setBackground(UiKit.shape(this, colors.surfaceContainer, 24));
-        tvCard.setPadding(dp(16), dp(16), dp(16), dp(16));
-
-        TextView ipLbl = sectionLabel("TV IP ADDRESS");
-        ipLbl.setPadding(dp(2), 0, 0, dp(6));
-        tvCard.addView(ipLbl);
-
-        LinearLayout ipRow = new LinearLayout(this);
-        ipRow.setOrientation(LinearLayout.HORIZONTAL);
-        EditText wizIpEt = new EditText(this);
-        wizIpEt.setText(api.getHost());
-        wizIpEt.setHint("192.168.1.6");
-        wizIpEt.setHintTextColor(colors.onSurfaceMuted);
-        wizIpEt.setTextColor(colors.onSurface);
-        wizIpEt.setTextSize(15);
-        wizIpEt.setSingleLine(true);
-        wizIpEt.setBackground(UiKit.outlined(this, colors.surfaceLow, 99, colors.outlineVariant, 1));
-        wizIpEt.setPadding(dp(15), dp(10), dp(15), dp(10));
-        ipRow.addView(wizIpEt, new LinearLayout.LayoutParams(0, dp(46), 1f));
-
-        TextView wizFindBtn = pillButton("Find TV", colors.secondaryContainer, colors.onSecondaryContainer, 14, 10);
-        wizFindBtn.setGravity(Gravity.CENTER);
-        wizFindBtn.setOnClickListener(v -> autoDiscover(wizIpEt, wizFindBtn));
-        LinearLayout.LayoutParams wfLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(46));
-        wfLp.leftMargin = dp(8);
-        ipRow.addView(wizFindBtn, wfLp);
-        tvCard.addView(ipRow);
-
-        TextView wizPairStatus = new TextView(this);
-        boolean alreadyPaired = !api.getToken().isEmpty();
-        wizPairStatus.setText(alreadyPaired
-                ? "Paired with TV ✓ (" + api.getHost() + ")"
-                : "Tap Pair TV, then press Right → OK on Allow on your TV.");
-        wizPairStatus.setTextColor(alreadyPaired ? colors.primary : colors.onSurfaceVariant);
-        wizPairStatus.setTextSize(13);
-        wizPairStatus.setPadding(dp(2), dp(12), dp(2), dp(12));
-        tvCard.addView(wizPairStatus);
-
-        TextView wizPairBtn = pillButton(alreadyPaired ? "Re-pair TV" : "Pair TV",
-                colors.primary, colors.onPrimary, 14, 12);
-        wizPairBtn.setGravity(Gravity.CENTER);
-        wizPairBtn.setOnClickListener(v -> startWizardPair(wizIpEt, wizPairStatus, wizPairBtn));
-        tvCard.addView(wizPairBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
-        step1.addView(tvCard);
-
-        TextView offlineTip = new TextView(this);
-        offlineTip.setText("TV offline right now? No problem — tap Next to finish setup and pair anytime from the main screen.");
-        offlineTip.setTextColor(colors.onSurfaceMuted);
-        offlineTip.setTextSize(12.5f);
-        offlineTip.setPadding(dp(4), dp(14), dp(4), 0);
-        step1.addView(offlineTip);
-
-        // ---- Step 2: Voice AI & Wake Word ----
-        LinearLayout step2 = new LinearLayout(this);
-        step2.setOrientation(LinearLayout.VERTICAL);
-        step2.setVisibility(View.GONE);
-        step2.addView(wizHeading("Voice AI & Wake Word",
-                "Optional. Instant offline commands always work; add any AI key (stored only on this phone) for full Punjabi, Hindi, Hinglish & English control."));
-
-        LinearLayout aiWizCard = new LinearLayout(this);
-        aiWizCard.setOrientation(LinearLayout.VERTICAL);
-        aiWizCard.setBackground(UiKit.shape(this, colors.surfaceContainer, 24));
-        aiWizCard.setPadding(dp(16), dp(16), dp(16), dp(16));
-
-        wizAiStatus = new TextView(this);
-        wizAiStatus.setTextColor(colors.onSurfaceVariant);
-        wizAiStatus.setTextSize(12.5f);
-        wizAiStatus.setLineSpacing(dp(2), 1.05f);
-        aiWizCard.addView(wizAiStatus);
-
-        wizAiProviderBtn = pillButton("", colors.surfaceHigh, colors.onSurface, 14, 10);
-        wizAiProviderBtn.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
-        wizAiProviderBtn.setOnClickListener(v -> showAiProviderDialog());
-        LinearLayout.LayoutParams wpvLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44));
-        wpvLp.topMargin = dp(10);
-        aiWizCard.addView(wizAiProviderBtn, wpvLp);
-
-        wizAiUrlEt = new EditText(this);
-        wizAiUrlEt.setHint("http://192.168.1.100:11434/v1/chat/completions");
-        wizAiUrlEt.setHintTextColor(colors.onSurfaceMuted);
-        wizAiUrlEt.setTextColor(colors.onSurface);
-        wizAiUrlEt.setTextSize(13f);
-        wizAiUrlEt.setSingleLine(true);
-        wizAiUrlEt.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        wizAiUrlEt.setBackground(UiKit.outlined(this, colors.surfaceLow, 99, colors.outlineVariant, 1));
-        wizAiUrlEt.setPadding(dp(14), dp(9), dp(14), dp(9));
-        LinearLayout.LayoutParams wluLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44));
-        wluLp.topMargin = dp(8);
-        aiWizCard.addView(wizAiUrlEt, wluLp);
-
-        LinearLayout wKeyRow = new LinearLayout(this);
-        wKeyRow.setOrientation(LinearLayout.HORIZONTAL);
-        wKeyRow.setPadding(0, dp(8), 0, 0);
-        wizAiKeyEt = new EditText(this);
-        wizAiKeyEt.setHintTextColor(colors.onSurfaceMuted);
-        wizAiKeyEt.setTextColor(colors.onSurface);
-        wizAiKeyEt.setTextSize(13.5f);
-        wizAiKeyEt.setSingleLine(true);
-        wizAiKeyEt.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        wizAiKeyEt.setBackground(UiKit.outlined(this, colors.surfaceLow, 99, colors.outlineVariant, 1));
-        wizAiKeyEt.setPadding(dp(14), dp(9), dp(14), dp(9));
-        wKeyRow.addView(wizAiKeyEt, new LinearLayout.LayoutParams(0, dp(44), 1f));
-
-        TextView wSaveBtn = pillButton("Save", colors.primary, colors.onPrimary, 14, 9);
-        wSaveBtn.setGravity(Gravity.CENTER);
-        wSaveBtn.setOnClickListener(v -> {
-            AiAssistant.ProviderMeta meta = AiAssistant.metaFor(aiProvider);
-            SharedPreferences.Editor ed = prefs.edit();
-            String k = wizAiKeyEt.getText().toString().trim();
-            if (!AiAssistant.PROV_NONE.equals(aiProvider) && !k.isEmpty()) {
-                ed.putString("ai_key_" + aiProvider, k);
-                if (AiAssistant.PROV_GEMINI.equals(aiProvider)) ed.putString("gemini_key", k);
-            }
-            if (meta.isLocal) {
-                String u = wizAiUrlEt.getText().toString().trim();
-                aiLocalUrl = u.isEmpty() ? "http://192.168.1.100:11434/v1/chat/completions" : u;
-                ed.putString("ai_local_url", aiLocalUrl);
-            }
-            ed.apply();
-            wizAiKeyEt.setText("");
-            refreshAiSettingsUi();
-            UiKit.haptic(this, hapticsEnabled, true);
-            toast(meta.label + " saved");
-        });
-        LinearLayout.LayoutParams wskLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44));
-        wskLp.leftMargin = dp(8);
-        wKeyRow.addView(wSaveBtn, wskLp);
-        aiWizCard.addView(wKeyRow);
-        step2.addView(aiWizCard);
-
-        LinearLayout micCard = new LinearLayout(this);
-        micCard.setOrientation(LinearLayout.HORIZONTAL);
-        micCard.setGravity(Gravity.CENTER_VERTICAL);
-        micCard.setBackground(UiKit.shape(this, colors.surfaceContainer, 22));
-        micCard.setPadding(dp(16), dp(14), dp(16), dp(14));
-        LinearLayout micTxt = new LinearLayout(this);
-        micTxt.setOrientation(LinearLayout.VERTICAL);
-        TextView micT = new TextView(this);
-        micT.setText("Microphone for \"Hey Rox\"");
-        micT.setTextColor(colors.onSurface);
-        micT.setTextSize(14.5f);
-        micT.setTypeface(UiKit.sansBold());
-        TextView micD = new TextView(this);
-        micD.setText("Active only while the app is open");
-        micD.setTextColor(colors.onSurfaceVariant);
-        micD.setTextSize(12f);
-        micTxt.addView(micT);
-        micTxt.addView(micD);
-        micCard.addView(micTxt, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        wizMicBtn = pillButton("Grant Mic", colors.primary, colors.onPrimary, 13, 8);
-        wizMicBtn.setTextSize(12.5f);
-        wizMicBtn.setOnClickListener(v -> {
-            if (!hasAudioPerm() && Build.VERSION.SDK_INT >= 23) {
-                audioPermAsked = true;
-                requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_PERM_AUDIO);
-            } else {
-                refreshWizardMicBtn();
-            }
-        });
-        micCard.addView(wizMicBtn);
-        LinearLayout.LayoutParams mcLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        mcLp.topMargin = dp(10);
-        step2.addView(micCard, mcLp);
-
-        // ---- Step 3: Mode & Quick Toggle ----
-        LinearLayout step3 = new LinearLayout(this);
-        step3.setOrientation(LinearLayout.VERTICAL);
-        step3.setVisibility(View.GONE);
-        step3.addView(wizHeading("Make it yours",
-                "Pick your starting layout and customize the top-right HDMI quick toggle (up to 5 letters)."));
-
-        LinearLayout modeRow = new LinearLayout(this);
-        modeRow.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout fullCard = new LinearLayout(this);
-        fullCard.setOrientation(LinearLayout.VERTICAL);
-        fullCard.setPadding(dp(16), dp(16), dp(16), dp(16));
-        TextView fTitle = new TextView(this);
-        fTitle.setText("Full Mode");
-        fTitle.setTextSize(16);
-        fTitle.setTypeface(UiKit.sansBold());
-        TextView fSub = new TextView(this);
-        fSub.setText("Trackpad, D-Pad, Mouse, Apps, Photos & TV Health");
-        fSub.setTextSize(12f);
-        fSub.setPadding(0, dp(4), 0, 0);
-        fullCard.addView(fTitle);
-        fullCard.addView(fSub);
-
-        LinearLayout simpCard = new LinearLayout(this);
-        simpCard.setOrientation(LinearLayout.VERTICAL);
-        simpCard.setPadding(dp(16), dp(16), dp(16), dp(16));
-        TextView sTitle = new TextView(this);
-        sTitle.setText("Simple Mode");
-        sTitle.setTextSize(16);
-        sTitle.setTypeface(UiKit.sansBold());
-        TextView sSub = new TextView(this);
-        sSub.setText("Big buttons, Channels & auto-ON \"Hey Rox\"");
-        sSub.setTextSize(12f);
-        sSub.setPadding(0, dp(4), 0, 0);
-        simpCard.addView(sTitle);
-        simpCard.addView(sSub);
-
-        final boolean[] chosenSimple = {simpleMode};
-        Runnable styleModes = () -> {
-            boolean s = chosenSimple[0];
-            fullCard.setBackground(UiKit.ripple(this, !s ? colors.primaryContainer : colors.surfaceContainer, 22, 0x26FFFFFF));
-            fTitle.setTextColor(!s ? colors.onPrimaryContainer : colors.onSurface);
-            fSub.setTextColor(!s ? colors.onPrimaryContainer : colors.onSurfaceVariant);
-            simpCard.setBackground(UiKit.ripple(this, s ? colors.primaryContainer : colors.surfaceContainer, 22, 0x26FFFFFF));
-            sTitle.setTextColor(s ? colors.onPrimaryContainer : colors.onSurface);
-            sSub.setTextColor(s ? colors.onPrimaryContainer : colors.onSurfaceVariant);
-        };
-        fullCard.setOnClickListener(v -> {
-            chosenSimple[0] = false;
-            styleModes.run();
-            UiKit.jellyPop(fullCard, 0.94f, 0.94f, 240);
-            UiKit.haptic(this, hapticsEnabled, false);
-        });
-        simpCard.setOnClickListener(v -> {
-            chosenSimple[0] = true;
-            styleModes.run();
-            UiKit.jellyPop(simpCard, 0.94f, 0.94f, 240);
-            UiKit.haptic(this, hapticsEnabled, false);
-        });
-        styleModes.run();
-        LinearLayout.LayoutParams m1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        m1.rightMargin = dp(8);
-        modeRow.addView(fullCard, m1);
-        modeRow.addView(simpCard, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        step3.addView(modeRow);
-
-        LinearLayout qCard = new LinearLayout(this);
-        qCard.setOrientation(LinearLayout.HORIZONTAL);
-        qCard.setGravity(Gravity.CENTER_VERTICAL);
-        qCard.setBackground(UiKit.shape(this, colors.surfaceContainer, 22));
-        qCard.setPadding(dp(16), dp(14), dp(16), dp(14));
-        LinearLayout qPill = new LinearLayout(this);
-        qPill.setOrientation(LinearLayout.HORIZONTAL);
-        qPill.setGravity(Gravity.CENTER_VERTICAL);
-        qPill.setBackground(UiKit.shape(this, colors.tertiaryContainer, 99));
-        qPill.setPadding(dp(10), dp(7), dp(11), dp(7));
-        wizQuickIcon = new UiKit.IconView(this, quickInputIcon, colors.onTertiaryContainer);
-        qPill.addView(wizQuickIcon, new LinearLayout.LayoutParams(dp(16), dp(16)));
-        wizQuickLbl = new TextView(this);
-        wizQuickLbl.setText(quickInputLabel);
-        wizQuickLbl.setTextColor(colors.onTertiaryContainer);
-        wizQuickLbl.setTextSize(12f);
-        wizQuickLbl.setTypeface(UiKit.sansBold());
-        wizQuickLbl.setPadding(dp(5), 0, 0, 0);
-        qPill.addView(wizQuickLbl);
-        qCard.addView(qPill);
-        LinearLayout qMeta = new LinearLayout(this);
-        qMeta.setOrientation(LinearLayout.VERTICAL);
-        qMeta.setPadding(dp(12), 0, dp(8), 0);
-        TextView qmt = new TextView(this);
-        qmt.setText("Quick HDMI toggle");
-        qmt.setTextColor(colors.onSurface);
-        qmt.setTextSize(14f);
-        qmt.setTypeface(UiKit.sansBold());
-        wizQuickSummary = new TextView(this);
-        wizQuickSummary.setText(quickInputLabel + " · " + quickInputName);
-        wizQuickSummary.setTextColor(colors.onSurfaceVariant);
-        wizQuickSummary.setTextSize(12f);
-        qMeta.addView(qmt);
-        qMeta.addView(wizQuickSummary);
-        qCard.addView(qMeta, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        TextView qEdit = pillButton("Edit", colors.secondaryContainer, colors.onSecondaryContainer, 13, 8);
-        qEdit.setTextSize(12.5f);
-        qEdit.setOnClickListener(v -> showQuickToggleDialog());
-        qCard.addView(qEdit);
-        LinearLayout.LayoutParams qcLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        qcLp.topMargin = dp(12);
-        step3.addView(qCard, qcLp);
-
-        View[] steps = {step0, step1, step2, step3};
-        for (View sView : steps) stage.addView(sView, matchParent());
-        sv.addView(stage);
-        root.addView(sv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-
-        // Bottom Back / Next / Finish bar
-        LinearLayout bot = new LinearLayout(this);
-        bot.setOrientation(LinearLayout.HORIZONTAL);
-        bot.setGravity(Gravity.CENTER_VERTICAL);
-        TextView backBtn = pillButton("Back", colors.surfaceHigh, colors.onSurface, 16, 13);
-        backBtn.setGravity(Gravity.CENTER);
-        backBtn.setVisibility(View.INVISIBLE);
-        TextView nextBtn = pillButton("Get Started", colors.primary, colors.onPrimary, 16, 13);
-        nextBtn.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams bkLp = new LinearLayout.LayoutParams(0, dp(50), 0.7f);
-        bkLp.rightMargin = dp(10);
-        bot.addView(backBtn, bkLp);
-        bot.addView(nextBtn, new LinearLayout.LayoutParams(0, dp(50), 1.3f));
-        root.addView(bot);
-
-        final int[] idx = {0};
-        Runnable updateChrome = () -> {
-            for (int i = 0; i < 4; i++) {
-                boolean active = i == idx[0];
-                boolean done = i < idx[0];
-                ViewGroup.LayoutParams lp = dots[i].getLayoutParams();
-                lp.width = dp(active ? 28 : 8);
-                dots[i].setLayoutParams(lp);
-                dots[i].setBackground(UiKit.shape(this,
-                        active ? colors.primary : (done ? colors.secondaryContainer : colors.surfaceHighest), 99));
-            }
-            backBtn.setVisibility(idx[0] == 0 ? View.INVISIBLE : View.VISIBLE);
-            nextBtn.setText(idx[0] == 0 ? "Get Started" : (idx[0] == 3 ? "Finish & Launch" : "Next"));
-            skipBtn.setVisibility(idx[0] == 3 ? View.GONE : View.VISIBLE);
-        };
-        Runnable finishWizard = () -> {
-            prefs.edit().putBoolean("setup_done", true).apply();
-            simpleMode = chosenSimple[0];
-            prefs.edit().putBoolean("simple_mode", simpleMode).apply();
-            if (simpleSwitch != null && simpleSwitch.isChecked() != simpleMode) {
-                suppressSimpleSwitch = true;
-                simpleSwitch.setChecked(simpleMode);
-                suppressSimpleSwitch = false;
-            }
-            d.dismiss();
-            if (api.getToken().isEmpty()) {
-                showPairScreen();
-            } else {
-                showAppShell();
-                if (!simpleMode) selectTab(currentTab);
-                loadState();
-                syncWakeWord();
-            }
-        };
-        java.util.function.IntConsumer switchStep = target -> {
-            if (target == idx[0] || target < 0 || target > 3) return;
-            View outV = steps[idx[0]];
-            View inV = steps[target];
-            float dir = target > idx[0] ? 1f : -1f;
-            idx[0] = target;
-            updateChrome.run();
-            UiKit.jellySwap(outV, inV, dir);
-            sv.scrollTo(0, 0);
-        };
-        skipBtn.setOnClickListener(v -> finishWizard.run());
-        backBtn.setOnClickListener(v -> switchStep.accept(idx[0] - 1));
-        nextBtn.setOnClickListener(v -> {
-            UiKit.haptic(this, hapticsEnabled, true);
-            if (idx[0] < 3) switchStep.accept(idx[0] + 1);
-            else finishWizard.run();
-        });
-        updateChrome.run();
-        refreshAiSettingsUi();
-        refreshWizardMicBtn();
-        applyQuickToggleUi();
-
-        d.setContentView(root);
-        d.setOnDismissListener(dlg -> {
-            setupDialog = null;
-            wizAiProviderBtn = null;
-            wizAiStatus = null;
-            wizAiUrlEt = null;
-            wizAiKeyEt = null;
-            wizMicBtn = null;
-            wizQuickIcon = null;
-            wizQuickLbl = null;
-            wizQuickSummary = null;
-        });
-        d.show();
-        UiKit.jellyPop(logo, 0.80f, 0.80f, 400);
-    }
-
-    private LinearLayout wizHeading(String heading, String subtitle) {
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        TextView t = new TextView(this);
-        t.setText(heading);
-        t.setTextColor(colors.onSurface);
-        t.setTextSize(25);
-        t.setTypeface(UiKit.sansBold());
-        TextView s = new TextView(this);
-        s.setText(subtitle);
-        s.setTextColor(colors.onSurfaceVariant);
-        s.setTextSize(13.5f);
-        s.setLineSpacing(dp(2), 1.08f);
-        s.setPadding(0, dp(6), 0, dp(18));
-        box.addView(t);
-        box.addView(s);
-        return box;
-    }
-
-    private void startWizardPair(EditText ipEt, TextView statusTv, TextView pairBtn) {
-        if (wizPairingBusy) return;
-        String ip = TvApi.cleanHost(ipEt.getText().toString());
-        api.setHost(ip);
-        prefs.edit().putString("tv_ip", ip).apply();
-        wizPairingBusy = true;
-        pairBtn.setEnabled(false);
-        pairBtn.setAlpha(0.6f);
-        statusTv.setTextColor(colors.warningFg);
-        statusTv.setText("On the TV, press Right → OK on Allow…");
-
-        netPool.execute(() -> {
-            TvApi.ApiResponse r = api.pair();
-            if (!r.isOk()) {
-                main.post(() -> {
-                    wizPairingBusy = false;
-                    pairBtn.setEnabled(true);
-                    pairBtn.setAlpha(1f);
-                    statusTv.setTextColor(colors.error);
-                    statusTv.setText(r.message());
-                });
-                return;
-            }
-            String reqId = r.json.optString("id", "");
-            for (int i = 0; i < 65; i++) {
-                try { Thread.sleep(1000); } catch (InterruptedException ignored) { break; }
-                TvApi.ApiResponse st = api.pairStatus(reqId);
-                if (st.isOk() && st.json.optBoolean("waiting", false)) continue;
-                if (st.isOk() && st.json.has("token")) {
-                    String tok = st.json.optString("token");
-                    main.post(() -> {
-                        wizPairingBusy = false;
-                        pairBtn.setEnabled(true);
-                        pairBtn.setAlpha(1f);
-                        api.setToken(tok);
-                        prefs.edit().putString("token", tok).apply();
-                        statusTv.setTextColor(colors.primary);
-                        statusTv.setText("Paired with TV ✓ (" + ip + ")");
-                        UiKit.haptic(this, hapticsEnabled, true);
-                        fastPool.execute(api::warmFast);
-                        loadState();
-                    });
-                    return;
-                }
-                main.post(() -> {
-                    wizPairingBusy = false;
-                    pairBtn.setEnabled(true);
-                    pairBtn.setAlpha(1f);
-                    statusTv.setTextColor(colors.error);
-                    statusTv.setText(st.message());
-                });
-                return;
-            }
-            main.post(() -> {
-                wizPairingBusy = false;
-                pairBtn.setEnabled(true);
-                pairBtn.setAlpha(1f);
-                statusTv.setTextColor(colors.error);
-                statusTv.setText("Nobody answered on the TV.");
-            });
-        });
+        TvSetupController ctrl = new TvSetupController(this, prefs, api, makeWizardCallbacks());
+        TvSetupWizard.show(this, colors, ctrl);
     }
 
     private AiAssistant.Config currentAiConfig() {
@@ -5379,18 +4965,6 @@ public final class MainActivity extends Activity {
             boolean showKey = !AiAssistant.PROV_NONE.equals(aiProvider);
             ((View) aiKeyInput.getParent()).setVisibility(showKey ? View.VISIBLE : View.GONE);
             aiKeyInput.setHint(cfg.apiKey.isEmpty() ? meta.keyHint : "Key saved (paste to replace)");
-        }
-        if (wizAiProviderBtn != null) {
-            wizAiProviderBtn.setText("Provider: " + meta.label + "  ▾");
-        }
-        if (wizAiUrlEt != null) {
-            wizAiUrlEt.setVisibility(meta.isLocal ? View.VISIBLE : View.GONE);
-            wizAiUrlEt.setText(aiLocalUrl);
-        }
-        if (wizAiKeyEt != null) {
-            boolean showKey = !AiAssistant.PROV_NONE.equals(aiProvider);
-            ((View) wizAiKeyEt.getParent()).setVisibility(showKey ? View.VISIBLE : View.GONE);
-            wizAiKeyEt.setHint(cfg.apiKey.isEmpty() ? meta.keyHint : "Key saved (paste to replace)");
         }
         updateAiStatusLabel();
     }
@@ -5586,7 +5160,6 @@ public final class MainActivity extends Activity {
             statusStr = "Instant offline mode active. Add your " + meta.label + " API key below (stays privately on this phone).";
         }
         if (aiStatusText != null) aiStatusText.setText(statusStr);
-        if (wizAiStatus != null) wizAiStatus.setText(statusStr);
     }
 
     private void speakReply(String text, String lang) {

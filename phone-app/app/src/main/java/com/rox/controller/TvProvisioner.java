@@ -1,0 +1,1499 @@
+package com.rox.controller;
+
+import android.content.Context;
+import android.content.res.AssetManager;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * End-to-end Android TV provisioner over ADB.
+ *
+ * <p>Uses hybrid artifact delivery: tries verified GitHub Releases assets first
+ * (requiring HTTPS and SHA-256 verification), and automatically falls back to
+ * {@code assets/tv-bundle/} with {@code manifest.json} SHA-256 verification when offline,
+ * rate-limited, unreachable, or on checksum mismatch.
+ */
+public final class TvProvisioner {
+    public static final String GITHUB_LATEST_RELEASE_URL =
+            "https://api.github.com/repos/gabruu-saini/Rox-Controller/releases/latest";
+    public static final String BUNDLE_ASSET_DIR = "tv-bundle";
+    public static final String BUNDLE_MANIFEST_ASSET = "tv-bundle/manifest.json";
+    public static final String TV_PKG = "com.rox.controller.tv";
+    public static final String TV_HOME_ACTIVITY = "com.rox.controller.tv/.HomeActivity";
+    public static final String REMOTE_TVD_PATH = "/data/local/tmp/tvd";
+    public static final String REMOTE_TVD_NEW_PATH = "/data/local/tmp/tvd.new";
+    public static final String REMOTE_RUNTIME_CONFIG_PATH = "/data/local/tmp/rox_runtime_config.json";
+    public static final int TV_HTTP_PORT = 8080;
+
+    private static final int TOTAL_STEPS = 6;
+    private static final long MAX_APK_BYTES = 64L * 1024L * 1024L;
+    private static final long MAX_TVD_BYTES = 16L * 1024L * 1024L;
+    private static final int MAX_TEXT_BYTES = 64 * 1024;
+    private static final int MAX_REDIRECTS = 4;
+    private static final String USER_AGENT = "RoxController/0.9 (Android)";
+
+    private static final Pattern HEX64 = Pattern.compile("(?i)\\b([0-9a-f]{64})\\b");
+    private static final Pattern SHA_LINE = Pattern.compile("(?i)^([0-9a-f]{64})\\s+\\*?([^\\s]+)$");
+    private static final Pattern HDMI_PORT_PAT = Pattern.compile("(?i)hdmi[_\\s-]*(\\d+)|port\\s*[=:]\\s*(\\d+)");
+    private static final Pattern VERSION_NAME_PAT = Pattern.compile("versionName=([^\\s]+)");
+
+    private static final Map<String, String> KNOWN_APP_LABELS = buildKnownLabels();
+
+    private final File tempDir;
+    private volatile boolean cancelled;
+
+    public TvProvisioner() {
+        this.tempDir = null;
+    }
+
+    public TvProvisioner(Context context) {
+        this.tempDir = context == null ? null : context.getApplicationContext().getCacheDir();
+    }
+
+    public void cancel() {
+        cancelled = true;
+    }
+
+    public void resetCancel() {
+        cancelled = false;
+    }
+
+    public boolean isCancelled() {
+        return cancelled;
+    }
+
+    public interface ProgressListener {
+        void onStep(int stepIdx, int totalSteps, String title, String detail, int percent);
+
+        void onLog(String line);
+    }
+
+    /** Compact representation of an installed TV app. */
+    public static final class AppEntry {
+        public final String pkg;
+        public final String label;
+        public final boolean isSystem;
+        public final boolean isEnabled;
+
+        public AppEntry(String pkg, String label, boolean isSystem, boolean isEnabled) {
+            this.pkg = pkg == null ? "" : pkg;
+            this.label = label == null ? "" : label;
+            this.isSystem = isSystem;
+            this.isEnabled = isEnabled;
+        }
+
+        public JSONObject toJson() {
+            JSONObject o = new JSONObject();
+            try {
+                o.put("pkg", pkg);
+                o.put("label", label);
+                o.put("isSystem", isSystem);
+                o.put("isEnabled", isEnabled);
+            } catch (Exception ignored) {
+            }
+            return o;
+        }
+    }
+
+    /** Raw hardware, settings, HDMI input, and app inventory captured from the TV over ADB. */
+    public static final class TvSnapshot {
+        public final String model;
+        public final String manufacturer;
+        public final String abi;
+        public final int sdkInt;
+        public final String androidRelease;
+        public final int ramTotalMb;
+        public final int ramAvailMb;
+        public final int storageFreeMb;
+        public final List<AppEntry> apps;
+        public final List<String> hdmiInputs;
+        public final String animWindow;
+        public final String animTransition;
+        public final String animAnimator;
+        public final String privateDnsMode;
+        public final String privateDnsSpecifier;
+        public final String homePkg;
+
+        public TvSnapshot(
+                String model,
+                String manufacturer,
+                String abi,
+                int sdkInt,
+                String androidRelease,
+                int ramTotalMb,
+                int ramAvailMb,
+                int storageFreeMb,
+                List<AppEntry> apps,
+                List<String> hdmiInputs,
+                String animWindow,
+                String animTransition,
+                String animAnimator,
+                String privateDnsMode,
+                String privateDnsSpecifier,
+                String homePkg) {
+            this.model = safe(model);
+            this.manufacturer = safe(manufacturer);
+            this.abi = safe(abi);
+            this.sdkInt = sdkInt;
+            this.androidRelease = safe(androidRelease);
+            this.ramTotalMb = ramTotalMb;
+            this.ramAvailMb = ramAvailMb;
+            this.storageFreeMb = storageFreeMb;
+            this.apps = apps == null
+                    ? Collections.emptyList()
+                    : Collections.unmodifiableList(new ArrayList<>(apps));
+            this.hdmiInputs = hdmiInputs == null
+                    ? Collections.emptyList()
+                    : Collections.unmodifiableList(new ArrayList<>(hdmiInputs));
+            this.animWindow = safe(animWindow);
+            this.animTransition = safe(animTransition);
+            this.animAnimator = safe(animAnimator);
+            this.privateDnsMode = safe(privateDnsMode);
+            this.privateDnsSpecifier = safe(privateDnsSpecifier);
+            this.homePkg = safe(homePkg);
+        }
+
+        public JSONObject toJson() {
+            JSONObject o = new JSONObject();
+            try {
+                o.put("model", model);
+                o.put("manufacturer", manufacturer);
+                o.put("abi", abi);
+                o.put("sdkInt", sdkInt);
+                o.put("androidRelease", androidRelease);
+                o.put("ramTotalMb", ramTotalMb);
+                o.put("ramAvailMb", ramAvailMb);
+                o.put("storageFreeMb", storageFreeMb);
+                o.put("homePkg", homePkg);
+                o.put("animWindow", animWindow);
+                o.put("animTransition", animTransition);
+                o.put("animAnimator", animAnimator);
+                o.put("privateDnsMode", privateDnsMode);
+                o.put("privateDnsSpecifier", privateDnsSpecifier);
+                JSONArray appArr = new JSONArray();
+                for (AppEntry a : apps) {
+                    appArr.put(a.toJson());
+                }
+                o.put("apps", appArr);
+                JSONArray hdmiArr = new JSONArray();
+                for (String h : hdmiInputs) {
+                    hdmiArr.put(h);
+                }
+                o.put("hdmiInputs", hdmiArr);
+            } catch (Exception ignored) {
+            }
+            return o;
+        }
+    }
+
+    /** Structured outcome of a full provisioning run. */
+    public static final class ProvisionResult {
+        public final boolean ok;
+        public final String error;
+        public final String hint;
+        public final String abi;
+        public final int sdkInt;
+        public final String tvModel;
+        public final int ramMb;
+        public final String artifactSource;
+        public final boolean tvdRunning;
+        public final String launcherVersion;
+        public final boolean healthOk;
+        public final TvSnapshot snapshot;
+
+        public ProvisionResult(
+                boolean ok,
+                String error,
+                String hint,
+                String abi,
+                int sdkInt,
+                String tvModel,
+                int ramMb,
+                String artifactSource,
+                boolean tvdRunning,
+                String launcherVersion,
+                boolean healthOk,
+                TvSnapshot snapshot) {
+            this.ok = ok;
+            this.error = safe(error);
+            this.hint = safe(hint);
+            this.abi = safe(abi);
+            this.sdkInt = sdkInt;
+            this.tvModel = safe(tvModel);
+            this.ramMb = ramMb;
+            this.artifactSource = safe(artifactSource);
+            this.tvdRunning = tvdRunning;
+            this.launcherVersion = safe(launcherVersion);
+            this.healthOk = healthOk;
+            this.snapshot = snapshot;
+        }
+
+        static ProvisionResult fail(String error, String hint, String abi, int sdkInt, String tvModel, int ramMb) {
+            return new ProvisionResult(false, error, hint, abi, sdkInt, tvModel, ramMb, "", false, "", false, null);
+        }
+    }
+
+    private static final class ArtifactBundle {
+        final File apkFile;
+        final File tvdFile;
+        final String source; // "github", "bundled", or "mixed"
+        final String version;
+
+        ArtifactBundle(File apkFile, File tvdFile, String source, String version) {
+            this.apkFile = apkFile;
+            this.tvdFile = tvdFile;
+            this.source = source;
+            this.version = safe(version);
+        }
+    }
+
+    private static final class ReleaseAsset {
+        final String name;
+        final String url;
+        final long size;
+
+        ReleaseAsset(String name, String url, long size) {
+            this.name = name;
+            this.url = url;
+            this.size = size;
+        }
+    }
+
+    /** Runs the full 6-step ADB provisioning pipeline against the target TV. */
+    public ProvisionResult provision(Context c, AdbTransport adb, ProgressListener listener) {
+        if (c == null || adb == null) {
+            return ProvisionResult.fail(
+                    "Setup could not start due to missing context or ADB transport.",
+                    "Restart the setup wizard and try again.",
+                    "", 0, "", 0);
+        }
+        Context appCtx = c.getApplicationContext();
+        String abi = "";
+        int sdkInt = 0;
+        String tvModel = "";
+        int ramMb = 0;
+
+        try {
+            // Step 1: Connecting ADB
+            checkCancelled();
+            emitStep(listener, 0, "Connecting ADB", "Opening " + adb.transportName() + "...", 8);
+            emitLog(listener, "Connecting to " + adb.transportName());
+            try {
+                adb.connect(5_000, 30_000);
+            } catch (AdbTransport.AdbAuthException e) {
+                emitLog(listener, "ADB authorization failed: " + e.getMessage());
+                return ProvisionResult.fail(e.getMessage(), e.hint, abi, sdkInt, tvModel, ramMb);
+            } catch (IOException e) {
+                emitLog(listener, "ADB connection failed: " + e.getMessage());
+                return ProvisionResult.fail(
+                        e.getMessage(),
+                        "Confirm the TV and phone are on the same Wi-Fi and ADB debugging is enabled on port "
+                                + adb.getPort() + ".",
+                        abi, sdkInt, tvModel, ramMb);
+            }
+            emitLog(listener, "ADB connected.");
+
+            // Step 2: Detecting TV Hardware
+            checkCancelled();
+            emitStep(listener, 1, "Detecting TV Hardware", "Reading CPU ABI, Android version, and memory...", 20);
+            TvSnapshot baseHw = readHardwareAndSettings(adb, listener);
+            abi = baseHw.abi;
+            sdkInt = baseHw.sdkInt;
+            tvModel = baseHw.model;
+            ramMb = baseHw.ramTotalMb;
+
+            String tvdAssetName = resolveTvdBinaryName(abi);
+            if (tvdAssetName == null) {
+                return ProvisionResult.fail(
+                        "Unsupported TV CPU architecture: " + (abi.isEmpty() ? "unknown" : abi),
+                        "Rox Controller TV currently supports arm64-v8a and armeabi-v7a Android TVs.",
+                        abi, sdkInt, tvModel, ramMb);
+            }
+            emitLog(listener, "Detected " + (tvModel.isEmpty() ? "Android TV" : tvModel)
+                    + " | Android " + (baseHw.androidRelease.isEmpty() ? "API " + sdkInt : baseHw.androidRelease)
+                    + " | ABI " + abi + " | RAM " + ramMb + " MB");
+
+            // Step 3: Fetching TV Artifacts (Hybrid GitHub -> bundled assets fallback)
+            checkCancelled();
+            emitStep(listener, 2, "Fetching TV Artifacts", "Checking latest verified release...", 36);
+            ArtifactBundle bundle = resolveArtifacts(appCtx, tvdAssetName, listener);
+            emitLog(listener, "Using " + bundle.source + " artifacts"
+                    + (bundle.version.isEmpty() ? "" : " (v" + bundle.version + ")") + ".");
+
+            // Step 4: Deploying tvd
+            checkCancelled();
+            emitStep(listener, 3, "Deploying tvd", "Pushing " + tvdAssetName + " and running selftest...", 58);
+            deployTvd(adb, bundle.tvdFile, listener);
+
+            // Step 5: Installing Launcher
+            checkCancelled();
+            emitStep(listener, 4, "Installing Launcher", "Installing Rox Controller TV (keeping existing data)...", 76);
+            String installedVersion = installLauncher(adb, bundle.apkFile, bundle.version, listener);
+
+            // Step 6: Starting & Verifying
+            checkCancelled();
+            emitStep(listener, 5, "Starting & Verifying", "Launching home screen and checking health...", 90);
+            amStartLauncher(adb, listener);
+
+            boolean tvdRunning = false;
+            boolean healthOk = false;
+            for (int i = 0; i < 10; i++) {
+                checkCancelled();
+                if (!tvdRunning) {
+                    tvdRunning = checkTvdRunning(adb);
+                }
+                if (!healthOk) {
+                    healthOk = checkLauncherHttp(adb.getHost(), TV_HTTP_PORT);
+                }
+                if (tvdRunning && healthOk) {
+                    break;
+                }
+                sleepQuietly(1_000);
+            }
+            emitLog(listener, "tvd running: " + tvdRunning + " | HTTP server reachable: " + healthOk);
+
+            TvSnapshot fullSnapshot = inspectTv(adb, listener);
+            if (!fullSnapshot.abi.isEmpty()) abi = fullSnapshot.abi;
+            if (fullSnapshot.sdkInt > 0) sdkInt = fullSnapshot.sdkInt;
+            if (!fullSnapshot.model.isEmpty()) tvModel = fullSnapshot.model;
+            if (fullSnapshot.ramTotalMb > 0) ramMb = fullSnapshot.ramTotalMb;
+
+            String hint = "";
+            if (!tvdRunning && !healthOk) {
+                hint = "Launcher installed, but neither tvd nor port 8080 responded yet. Give the TV a few seconds or restart the TV.";
+            } else if (!tvdRunning) {
+                hint = "Launcher is up, but tvd is still starting. Open Rox Controller TV on the TV to trigger startup.";
+            } else if (!healthOk) {
+                hint = "tvd is running, but port 8080 didn't answer yet. Check TV Wi-Fi or reopen Rox Controller TV.";
+            }
+
+            emitStep(listener, 5, "Starting & Verifying", "Setup complete.", 100);
+            return new ProvisionResult(
+                    true, "", hint, abi, sdkInt, tvModel, ramMb,
+                    bundle.source, tvdRunning, installedVersion, healthOk, fullSnapshot);
+        } catch (CancelledException e) {
+            emitLog(listener, "Provisioning cancelled.");
+            return ProvisionResult.fail(
+                    "Setup was cancelled.",
+                    "Tap Retry whenever you're ready to continue.",
+                    abi, sdkInt, tvModel, ramMb);
+        } catch (Exception e) {
+            String msg = safeMsg(e);
+            emitLog(listener, "Provisioning error: " + msg);
+            return ProvisionResult.fail(
+                    msg,
+                    "Check TV network stability, free storage, and ADB debugging, then retry.",
+                    abi, sdkInt, tvModel, ramMb);
+        }
+    }
+
+    /**
+     * Collects hardware info, animation/DNS settings, installed packages, and HDMI inputs over ADB.
+     * Safe to invoke independently before personalization; never throws.
+     */
+    public TvSnapshot inspectTv(AdbTransport adb, ProgressListener listener) {
+        if (adb == null) {
+            return emptySnapshot();
+        }
+        TvSnapshot base = readHardwareAndSettings(adb, listener);
+        List<AppEntry> apps = listInstalledApps(adb, listener);
+        List<String> hdmi = listHdmiInputs(adb, listener);
+        return new TvSnapshot(
+                base.model,
+                base.manufacturer,
+                base.abi,
+                base.sdkInt,
+                base.androidRelease,
+                base.ramTotalMb,
+                base.ramAvailMb,
+                base.storageFreeMb,
+                apps,
+                hdmi,
+                base.animWindow,
+                base.animTransition,
+                base.animAnimator,
+                base.privateDnsMode,
+                base.privateDnsSpecifier,
+                base.homePkg);
+    }
+
+    /**
+     * Writes {@code json} to a temporary file in {@code cacheDir} (or system tmpdir if no Context
+     * was provided), pushes it to {@value #REMOTE_RUNTIME_CONFIG_PATH}, and sets mode {@code 644}.
+     */
+    public void pushStagingRuntimeConfig(AdbTransport adb, String json) throws IOException {
+        if (adb == null) {
+            throw new IOException("ADB transport is required to push runtime config.");
+        }
+        if (json == null) {
+            throw new IOException("Runtime config JSON must not be null.");
+        }
+        File dir = (tempDir != null && (tempDir.isDirectory() || tempDir.mkdirs())) ? tempDir : null;
+        File tmp = File.createTempFile("rox_runtime_cfg_", ".json", dir);
+        try {
+            try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                fos.write(json.getBytes(StandardCharsets.UTF_8));
+                fos.flush();
+            }
+            adb.push(tmp, REMOTE_RUNTIME_CONFIG_PATH);
+            AdbTransport.ShellResult chmod = adb.shell("chmod 644 '" + REMOTE_RUNTIME_CONFIG_PATH + "'");
+            if (!chmod.isOk()) {
+                throw new IOException("Could not chmod runtime config: " + chmod.combined());
+            }
+        } finally {
+            safeDelete(tmp);
+        }
+    }
+
+    /** Verifies a file's SHA-256 digest matches {@code expectedHex} (64 hex chars, constant-time). */
+    public static boolean verifySha256(File file, String expectedHex) {
+        if (file == null || !file.isFile() || expectedHex == null) {
+            return false;
+        }
+        String cleanExpected = expectedHex.trim().toLowerCase(Locale.US);
+        if (cleanExpected.length() != 64 || !isHexString(cleanExpected)) {
+            return false;
+        }
+        try {
+            String actual = sha256Hex(file);
+            return MessageDigest.isEqual(
+                    actual.getBytes(StandardCharsets.US_ASCII),
+                    cleanExpected.getBytes(StandardCharsets.US_ASCII));
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public static String sha256Hex(File file) throws IOException {
+        if (file == null || !file.isFile()) {
+            throw new IOException("File does not exist for SHA-256 check.");
+        }
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] buf = new byte[16 * 1024];
+            try (InputStream in = new BufferedInputStream(new FileInputStream(file))) {
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    md.update(buf, 0, n);
+                }
+            }
+            byte[] digest = md.digest();
+            char[] hex = new char[digest.length * 2];
+            final char[] digits = "0123456789abcdef".toCharArray();
+            for (int i = 0; i < digest.length; i++) {
+                int v = digest[i] & 0xff;
+                hex[i * 2] = digits[v >>> 4];
+                hex[i * 2 + 1] = digits[v & 0x0f];
+            }
+            return new String(hex);
+        } catch (IOException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IOException("SHA-256 calculation failed: " + safeMsg(e), e);
+        }
+    }
+
+    // ------------------------------------------------------------ hybrid artifact resolution
+
+    private ArtifactBundle resolveArtifacts(Context ctx, String tvdAssetName, ProgressListener listener)
+            throws IOException, CancelledException {
+        File cacheDir = new File(ctx.getFilesDir(), "tv_cache");
+        if (!cacheDir.isDirectory() && !cacheDir.mkdirs()) {
+            throw new IOException("Unable to create local artifact cache directory.");
+        }
+
+        File apkFile = null;
+        File tvdFile = null;
+        String apkSource = "";
+        String tvdSource = "";
+        String version = "";
+
+        // 1) Try GitHub Releases latest with strict HTTPS + SHA-256 verification.
+        try {
+            ArtifactBundle gh = tryFetchFromGitHub(cacheDir, tvdAssetName, listener);
+            if (gh != null) {
+                if (gh.apkFile != null) {
+                    apkFile = gh.apkFile;
+                    apkSource = "github";
+                }
+                if (gh.tvdFile != null) {
+                    tvdFile = gh.tvdFile;
+                    tvdSource = "github";
+                }
+                if (!gh.version.isEmpty()) {
+                    version = gh.version;
+                }
+            }
+        } catch (CancelledException e) {
+            throw e;
+        } catch (Exception e) {
+            emitLog(listener, "GitHub release unavailable (" + safeMsg(e) + "); falling back to bundled assets.");
+        }
+
+        // 2) Fallback to offline assets/tv-bundle/ for any missing artifact.
+        if (apkFile == null || tvdFile == null) {
+            checkCancelled();
+            emitStep(listener, 2, "Fetching TV Artifacts", "Loading offline bundled TV files...", 44);
+            ArtifactBundle bundled = loadFromBundleAssets(ctx.getAssets(), cacheDir, tvdAssetName,
+                    apkFile == null, tvdFile == null, listener);
+            if (apkFile == null && bundled.apkFile != null) {
+                apkFile = bundled.apkFile;
+                apkSource = "bundled";
+            }
+            if (tvdFile == null && bundled.tvdFile != null) {
+                tvdFile = bundled.tvdFile;
+                tvdSource = "bundled";
+            }
+            if (version.isEmpty() && !bundled.version.isEmpty()) {
+                version = bundled.version;
+            }
+        }
+
+        if (apkFile == null || tvdFile == null) {
+            throw new IOException(
+                    "Could not obtain verified TV artifacts from GitHub Releases or bundled app assets. "
+                            + "Connect to the internet or rebuild with scripts/bundle-tv-assets.sh.");
+        }
+
+        String combinedSource = apkSource.equals(tvdSource) ? apkSource : "mixed";
+        return new ArtifactBundle(apkFile, tvdFile, combinedSource, version);
+    }
+
+    private ArtifactBundle tryFetchFromGitHub(File cacheDir, String tvdAssetName, ProgressListener listener)
+            throws IOException, CancelledException {
+        emitLog(listener, "Checking GitHub latest release...");
+        String jsonStr = httpGetText(GITHUB_LATEST_RELEASE_URL, MAX_TEXT_BYTES * 4, "application/vnd.github+json");
+        JSONObject release;
+        try {
+            release = new JSONObject(jsonStr);
+        } catch (Exception e) {
+            throw new IOException("Invalid JSON from GitHub Releases API.", e);
+        }
+
+        String tag = release.optString("tag_name", "").replaceFirst("^v", "");
+        String body = release.optString("body", "");
+        JSONArray assetsArr = release.optJSONArray("assets");
+        if (assetsArr == null || assetsArr.length() == 0) {
+            throw new IOException("Latest GitHub release has no downloadable assets.");
+        }
+
+        List<ReleaseAsset> assets = new ArrayList<>();
+        ReleaseAsset checksumAsset = null;
+        ReleaseAsset apkAsset = null;
+        ReleaseAsset tvdAsset = null;
+        for (int i = 0; i < assetsArr.length(); i++) {
+            JSONObject a = assetsArr.optJSONObject(i);
+            if (a == null) continue;
+            String name = a.optString("name", "");
+            String url = a.optString("browser_download_url", "");
+            long size = a.optLong("size", 0);
+            if (name.isEmpty() || url.isEmpty() || !isSafeAssetName(name)) continue;
+            ReleaseAsset ra = new ReleaseAsset(name, url, size);
+            assets.add(ra);
+            String lower = name.toLowerCase(Locale.US);
+            if (lower.equals("sha256sums") || lower.equals("sha256sums.txt")) {
+                checksumAsset = ra;
+            } else if (lower.startsWith("roxcontrollertv") && lower.endsWith(".apk")) {
+                apkAsset = ra;
+            } else if (name.equals(tvdAssetName)) {
+                tvdAsset = ra;
+            }
+        }
+
+        Map<String, String> checksums = new HashMap<>(parseChecksumsFromText(body));
+        if (checksumAsset != null && isAllowedGitHubUrl(checksumAsset.url)) {
+            try {
+                String sumText = httpGetText(checksumAsset.url, MAX_TEXT_BYTES, "text/plain");
+                checksums.putAll(parseChecksumsFromText(sumText));
+            } catch (Exception e) {
+                emitLog(listener, "Could not fetch SHA256SUMS asset: " + safeMsg(e));
+            }
+        }
+
+        File verifiedApk = null;
+        File verifiedTvd = null;
+
+        if (apkAsset != null) {
+            String expected = lookupChecksum(checksums, apkAsset.name);
+            if (expected != null && isAllowedGitHubUrl(apkAsset.url)) {
+                verifiedApk = downloadAndVerify(apkAsset, expected, new File(cacheDir, apkAsset.name),
+                        MAX_APK_BYTES, "APK", listener, 38, 44);
+            } else {
+                emitLog(listener, "Skipping GitHub APK (missing verified SHA-256 or untrusted URL).");
+            }
+        }
+
+        if (tvdAsset != null) {
+            String expected = lookupChecksum(checksums, tvdAsset.name);
+            if (expected != null && isAllowedGitHubUrl(tvdAsset.url)) {
+                verifiedTvd = downloadAndVerify(tvdAsset, expected, new File(cacheDir, tvdAsset.name),
+                        MAX_TVD_BYTES, "tvd", listener, 44, 48);
+            } else {
+                emitLog(listener, "Skipping GitHub tvd (missing verified SHA-256 or untrusted URL).");
+            }
+        }
+
+        if (verifiedApk == null && verifiedTvd == null) {
+            throw new IOException("No checksum-verified GitHub release artifacts available.");
+        }
+        return new ArtifactBundle(verifiedApk, verifiedTvd, "github", tag);
+    }
+
+    private ArtifactBundle loadFromBundleAssets(
+            AssetManager am,
+            File cacheDir,
+            String tvdAssetName,
+            boolean needApk,
+            boolean needTvd,
+            ProgressListener listener) throws IOException, CancelledException {
+        if (am == null) {
+            throw new IOException("App asset manager is unavailable.");
+        }
+        String manifestText;
+        try (InputStream in = am.open(BUNDLE_MANIFEST_ASSET)) {
+            manifestText = readUtf8Limited(in, MAX_TEXT_BYTES);
+        } catch (IOException e) {
+            throw new IOException("No offline TV bundle found in app assets (missing " + BUNDLE_MANIFEST_ASSET + ").", e);
+        }
+
+        JSONObject manifest;
+        try {
+            manifest = new JSONObject(manifestText);
+        } catch (Exception e) {
+            throw new IOException("Offline TV bundle manifest.json is corrupted.", e);
+        }
+
+        String version = manifest.optString("version", "");
+        JSONObject files = manifest.optJSONObject("files");
+        if (files == null) {
+            throw new IOException("Offline TV bundle manifest.json is missing 'files'.");
+        }
+
+        File apkFile = needApk ? extractBundledFile(am, files, "RoxControllerTV.apk", cacheDir, MAX_APK_BYTES, listener) : null;
+        File tvdFile = needTvd ? extractBundledFile(am, files, tvdAssetName, cacheDir, MAX_TVD_BYTES, listener) : null;
+        return new ArtifactBundle(apkFile, tvdFile, "bundled", version);
+    }
+
+    private File extractBundledFile(
+            AssetManager am,
+            JSONObject files,
+            String name,
+            File cacheDir,
+            long maxBytes,
+            ProgressListener listener) throws IOException, CancelledException {
+        if (!isSafeAssetName(name)) {
+            throw new IOException("Unsafe bundled asset name: " + name);
+        }
+        JSONObject meta = files.optJSONObject(name);
+        if (meta == null) {
+            throw new IOException("Offline bundle missing entry for " + name + ".");
+        }
+        String expectedSha = meta.optString("sha256", "").trim().toLowerCase(Locale.US);
+        long expectedSize = meta.optLong("size", -1);
+        if (expectedSha.length() != 64 || !isHexString(expectedSha)) {
+            throw new IOException("Offline bundle missing valid SHA-256 for " + name + ".");
+        }
+
+        File dest = new File(cacheDir, "bundled_" + name);
+        if (dest.isFile() && (expectedSize <= 0 || dest.length() == expectedSize) && verifySha256(dest, expectedSha)) {
+            emitLog(listener, "Reusing verified cached bundled " + name);
+            return dest;
+        }
+
+        File part = new File(cacheDir, "bundled_" + name + ".part");
+        safeDelete(part);
+        try (InputStream in = am.open(BUNDLE_ASSET_DIR + "/" + name);
+             FileOutputStream out = new FileOutputStream(part)) {
+            copyStreamWithLimit(in, out, maxBytes);
+        } catch (IOException e) {
+            safeDelete(part);
+            throw new IOException("Failed reading bundled asset " + name + ": " + safeMsg(e), e);
+        }
+
+        if ((expectedSize > 0 && part.length() != expectedSize) || !verifySha256(part, expectedSha)) {
+            safeDelete(part);
+            throw new IOException("Bundled asset checksum verification failed for " + name + ".");
+        }
+        if (dest.exists()) {
+            safeDelete(dest);
+        }
+        if (!part.renameTo(dest)) {
+            safeDelete(part);
+            throw new IOException("Could not finalize cached bundled asset " + name + ".");
+        }
+        emitLog(listener, "Verified bundled " + name + " (" + dest.length() + " bytes).");
+        return dest;
+    }
+
+    private File downloadAndVerify(
+            ReleaseAsset asset,
+            String expectedSha,
+            File dest,
+            long maxBytes,
+            String label,
+            ProgressListener listener,
+            int pctStart,
+            int pctEnd) throws IOException, CancelledException {
+        if (dest.isFile() && (asset.size <= 0 || dest.length() == asset.size) && verifySha256(dest, expectedSha)) {
+            emitLog(listener, "Reusing verified cached " + asset.name);
+            return dest;
+        }
+
+        emitStep(listener, 2, "Fetching TV Artifacts", "Downloading " + asset.name + "...", pctStart);
+        File part = new File(dest.getParentFile(), dest.getName() + ".part");
+        safeDelete(part);
+
+        HttpURLConnection conn = null;
+        try {
+            conn = openHttpsWithRedirects(asset.url, "*/*", 6_000, 15_000);
+            int code = conn.getResponseCode();
+            if (code != HttpURLConnection.HTTP_OK) {
+                throw new IOException("HTTP " + code + " downloading " + asset.name);
+            }
+            long total = conn.getContentLengthLong();
+            if (total <= 0) total = asset.size;
+            if (total > maxBytes) {
+                throw new IOException(asset.name + " exceeds maximum allowed size.");
+            }
+            try (InputStream in = conn.getInputStream();
+                 FileOutputStream out = new FileOutputStream(part)) {
+                byte[] buf = new byte[16 * 1024];
+                long written = 0;
+                int lastPct = pctStart;
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    checkCancelled();
+                    written += n;
+                    if (written > maxBytes) {
+                        throw new IOException(asset.name + " exceeded maximum allowed download size.");
+                    }
+                    out.write(buf, 0, n);
+                    if (total > 0) {
+                        int p = pctStart + (int) (((pctEnd - pctStart) * written) / total);
+                        if (p > lastPct) {
+                            lastPct = p;
+                            emitStep(listener, 2, "Fetching TV Artifacts",
+                                    "Downloading " + label + " (" + (written / 1024) + " KB)...", p);
+                        }
+                    }
+                }
+                out.flush();
+            }
+        } catch (CancelledException e) {
+            safeDelete(part);
+            throw e;
+        } catch (IOException e) {
+            safeDelete(part);
+            emitLog(listener, "Failed downloading " + asset.name + ": " + safeMsg(e));
+            return null;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+
+        if (!verifySha256(part, expectedSha)) {
+            safeDelete(part);
+            emitLog(listener, "SHA-256 mismatch on downloaded " + asset.name + "; discarding.");
+            return null;
+        }
+        if (dest.exists()) safeDelete(dest);
+        if (!part.renameTo(dest)) {
+            safeDelete(part);
+            emitLog(listener, "Could not move verified " + asset.name + " into cache.");
+            return null;
+        }
+        emitLog(listener, "Verified GitHub " + asset.name + " (" + dest.length() + " bytes).");
+        return dest;
+    }
+
+    // ------------------------------------------------------------ deployment steps
+
+    private void deployTvd(AdbTransport adb, File tvdFile, ProgressListener listener) throws IOException {
+        try {
+            // Stage to .new then atomic mv to avoid ETXTBSY if an older tvd is running.
+            adb.push(tvdFile, REMOTE_TVD_NEW_PATH);
+            AdbTransport.ShellResult mvRes = adb.shell(
+                    "chmod 755 '" + REMOTE_TVD_NEW_PATH + "' && mv -f '" + REMOTE_TVD_NEW_PATH + "' '" + REMOTE_TVD_PATH + "'");
+            if (!mvRes.isOk()) {
+                adb.shell("pkill -x tvd 2>/dev/null || true");
+                adb.push(tvdFile, REMOTE_TVD_PATH);
+                AdbTransport.ShellResult chmod = adb.shell("chmod 755 '" + REMOTE_TVD_PATH + "'");
+                if (!chmod.isOk()) {
+                    throw new IOException("Failed to mark tvd executable: " + chmod.combined());
+                }
+            }
+        } catch (IOException e) {
+            // Best-effort cleanup of temp file
+            try {
+                adb.shell("rm -f '" + REMOTE_TVD_NEW_PATH + "'");
+            } catch (Exception ignored) {
+            }
+            throw e;
+        }
+
+        AdbTransport.ShellResult test = adb.shell("'" + REMOTE_TVD_PATH + "' --selftest");
+        String out = test.combined();
+        if (!test.isOk() || !out.contains("tvd ok")) {
+            throw new IOException("tvd selftest failed: " + (out.isEmpty() ? "exit " + test.exitCode : out));
+        }
+        emitLog(listener, "tvd selftest: " + out.trim());
+
+        // Gracefully stop older tvd so the restarted launcher brings up the new binary cleanly.
+        try {
+            adb.shell("pkill -x tvd 2>/dev/null || true");
+        } catch (Exception ignored) {
+        }
+    }
+
+    private String installLauncher(AdbTransport adb, File apkFile, String fallbackVersion, ProgressListener listener)
+            throws IOException {
+        adb.installApk(apkFile);
+        emitLog(listener, "RoxControllerTV installed cleanly.");
+
+        // Non-fatal privileged setup helpers.
+        try {
+            AdbTransport.ShellResult op = adb.shell(
+                    "appops set " + TV_PKG + " SYSTEM_ALERT_WINDOW allow");
+            emitLog(listener, op.isOk()
+                    ? "Granted overlay permission."
+                    : "Overlay permission note: " + op.combined());
+        } catch (Exception e) {
+            emitLog(listener, "Overlay permission skipped: " + safeMsg(e));
+        }
+
+        try {
+            AdbTransport.ShellResult home = adb.shell(
+                    "cmd package set-home-activity " + TV_HOME_ACTIVITY);
+            emitLog(listener, home.isOk()
+                    ? "Default home activity updated."
+                    : "Default home note (restricted by TV OS): " + home.combined());
+        } catch (Exception e) {
+            emitLog(listener, "Default home skipped: " + safeMsg(e));
+        }
+
+        String ver = fallbackVersion;
+        try {
+            AdbTransport.ShellResult dump = adb.shell(
+                    "dumpsys package " + TV_PKG + " | grep -m1 versionName=");
+            Matcher m = VERSION_NAME_PAT.matcher(dump.output);
+            if (m.find()) {
+                ver = m.group(1).trim();
+            }
+        } catch (Exception ignored) {
+        }
+        return safe(ver);
+    }
+
+    private void amStartLauncher(AdbTransport adb, ProgressListener listener) {
+        try {
+            AdbTransport.ShellResult r = adb.shell(
+                    "am force-stop " + TV_PKG
+                            + " && am start -a android.intent.action.MAIN -c android.intent.category.HOME -n "
+                            + TV_HOME_ACTIVITY);
+            if (!r.isOk()) {
+                AdbTransport.ShellResult fb = adb.shell(
+                        "am start -a android.intent.action.MAIN -c android.intent.category.HOME -p " + TV_PKG);
+                emitLog(listener, fb.isOk() ? "Launcher started via package intent." : "Launcher start note: " + fb.combined());
+            } else {
+                emitLog(listener, "Launcher started.");
+            }
+        } catch (Exception e) {
+            emitLog(listener, "Launcher start warning: " + safeMsg(e));
+        }
+    }
+
+    private boolean checkTvdRunning(AdbTransport adb) {
+        try {
+            AdbTransport.ShellResult r = adb.shell("ps -A | grep '[t]vd' || ps | grep '[t]vd' || true");
+            String out = r.output;
+            if (out == null || out.trim().isEmpty()) return false;
+            for (String line : out.split("\\r?\\n")) {
+                String t = line.trim();
+                if (t.endsWith(" tvd") || t.endsWith("/tvd") || t.contains("/data/local/tmp/tvd")) {
+                    return true;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
+    private boolean checkLauncherHttp(String host, int port) {
+        if (probeHttp("http://" + host + ":" + port + "/api/pair/status?id=__probe__")) {
+            return true;
+        }
+        return probeHttp("http://" + host + ":" + port + "/api/health");
+    }
+
+    private boolean probeHttp(String urlStr) {
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL(urlStr);
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(1_500);
+            conn.setReadTimeout(2_000);
+            conn.setRequestProperty("User-Agent", USER_AGENT);
+            int code = conn.getResponseCode();
+            if (code == HttpURLConnection.HTTP_OK) {
+                try (InputStream in = conn.getInputStream()) {
+                    String body = readUtf8Limited(in, 4096);
+                    if (urlStr.contains("/api/pair/status")) {
+                        return body.contains("No pairing request") || body.trim().startsWith("{");
+                    }
+                    return true;
+                }
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+        return false;
+    }
+
+    // ------------------------------------------------------------ TV inspection helpers
+
+    private TvSnapshot readHardwareAndSettings(AdbTransport adb, ProgressListener listener) {
+        String abi = safeShell(adb, "getprop ro.product.cpu.abi");
+        if (abi.isEmpty()) {
+            String abilist = safeShell(adb, "getprop ro.product.cpu.abilist");
+            if (!abilist.isEmpty()) {
+                abi = abilist.split(",")[0].trim();
+            }
+        }
+        String model = safeShell(adb, "getprop ro.product.model");
+        String manufacturer = safeShell(adb, "getprop ro.product.manufacturer");
+        int sdkInt = parsePositiveInt(safeShell(adb, "getprop ro.build.version.sdk"));
+        String release = safeShell(adb, "getprop ro.build.version.release");
+
+        String meminfo = safeShell(adb, "cat /proc/meminfo");
+        int ramTotalMb = parseMeminfoMb(meminfo, "MemTotal:");
+        int ramAvailMb = parseMeminfoMb(meminfo, "MemAvailable:");
+        if (ramAvailMb <= 0) {
+            ramAvailMb = parseMeminfoMb(meminfo, "MemFree:") + parseMeminfoMb(meminfo, "Cached:");
+        }
+
+        String dfOut = safeShell(adb, "df -k /data 2>/dev/null || df /data 2>/dev/null");
+        int storageFreeMb = parseStorageFreeMb(dfOut);
+
+        String animW = cleanSetting(safeShell(adb, "settings get global window_animation_scale"));
+        String animT = cleanSetting(safeShell(adb, "settings get global transition_animation_scale"));
+        String animA = cleanSetting(safeShell(adb, "settings get global animator_duration_scale"));
+        String dnsMode = cleanSetting(safeShell(adb, "settings get global private_dns_mode"));
+        String dnsSpec = cleanSetting(safeShell(adb, "settings get global private_dns_specifier"));
+        String homePkg = parseHomePackage(safeShell(adb,
+                "cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null"
+                        + " || pm resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null"));
+
+        return new TvSnapshot(
+                model, manufacturer, abi, sdkInt, release,
+                ramTotalMb, ramAvailMb, storageFreeMb,
+                Collections.emptyList(), Collections.emptyList(),
+                animW, animT, animA, dnsMode, dnsSpec, homePkg);
+    }
+
+    private List<AppEntry> listInstalledApps(AdbTransport adb, ProgressListener listener) {
+        Set<String> enabledUser = parsePackageList(safeShell(adb, "pm list packages -e -3"));
+        Set<String> enabledSys = parsePackageList(safeShell(adb, "pm list packages -e -s"));
+        Set<String> disabledUser = parsePackageList(safeShell(adb, "pm list packages -d -3"));
+        Set<String> disabledSys = parsePackageList(safeShell(adb, "pm list packages -d -s"));
+
+        // Fallback if older ROM doesn't combine -d with -3/-s cleanly.
+        if (disabledUser.isEmpty() && disabledSys.isEmpty()) {
+            Set<String> allDisabled = parsePackageList(safeShell(adb, "pm list packages -d"));
+            for (String p : allDisabled) {
+                disabledSys.add(p);
+            }
+        }
+
+        Map<String, AppEntry> byPkg = new LinkedHashMap<>();
+        addEntries(byPkg, enabledUser, false, true);
+        addEntries(byPkg, disabledUser, false, false);
+        addEntries(byPkg, enabledSys, true, true);
+        addEntries(byPkg, disabledSys, true, false);
+
+        List<AppEntry> list = new ArrayList<>(byPkg.values());
+        list.sort(Comparator
+                .comparing((AppEntry a) -> a.isSystem)
+                .thenComparing(a -> !a.isEnabled)
+                .thenComparing(a -> a.label.toLowerCase(Locale.US)));
+        emitLog(listener, "Inspected " + list.size() + " TV packages ("
+                + (enabledUser.size() + disabledUser.size()) + " user apps).");
+        return list;
+    }
+
+    private void addEntries(Map<String, AppEntry> out, Set<String> pkgs, boolean isSystem, boolean isEnabled) {
+        for (String pkg : pkgs) {
+            if (!out.containsKey(pkg)) {
+                out.put(pkg, new AppEntry(pkg, resolveLabel(pkg), isSystem, isEnabled));
+            }
+        }
+    }
+
+    private List<String> listHdmiInputs(AdbTransport adb, ProgressListener listener) {
+        String out = safeShell(adb, "dumpsys tv_input 2>/dev/null");
+        List<String> inputs = parseHdmiInputs(out);
+        if (inputs.isEmpty()) {
+            String query = safeShell(adb,
+                    "content query --uri content://android.media.tv/channel --projection display_name 2>/dev/null | head -n 40");
+            inputs = parseHdmiInputs(query);
+        }
+        emitLog(listener, "Detected " + inputs.size() + " HDMI input(s).");
+        return inputs;
+    }
+
+    // ------------------------------------------------------------ pure parsing helpers (unit-testable)
+
+    static String resolveTvdBinaryName(String abi) {
+        if (abi == null) return null;
+        String clean = abi.trim().toLowerCase(Locale.US);
+        if ("arm64-v8a".equals(clean)) return "tvd-aarch64";
+        if ("armeabi-v7a".equals(clean) || "armeabi".equals(clean)) return "tvd-armv7";
+        return null;
+    }
+
+    static Map<String, String> parseChecksumsFromText(String text) {
+        Map<String, String> map = new HashMap<>();
+        if (text == null || text.isEmpty()) return map;
+        for (String rawLine : text.split("\\r?\\n")) {
+            String line = rawLine.trim();
+            if (line.isEmpty()) continue;
+
+            // 1) Standard SHA256SUMS line: "<hex>  filename" or "<hex> *filename"
+            Matcher sha = SHA_LINE.matcher(line);
+            if (sha.matches()) {
+                String hash = sha.group(1).toLowerCase(Locale.US);
+                String name = baseName(sha.group(2));
+                if (!name.isEmpty()) {
+                    map.put(name.toLowerCase(Locale.US), hash);
+                }
+                continue;
+            }
+
+            // 2) Markdown release note table or "filename: <hex>" line
+            Matcher hex = HEX64.matcher(line);
+            if (!hex.find()) continue;
+            String hash = hex.group(1).toLowerCase(Locale.US);
+            String remainder = line.replace(hex.group(1), " ").replace('|', ' ').replace('`', ' ');
+            for (String token : remainder.split("[\\s:,;()\\[\\]]+")) {
+                String clean = baseName(token.trim());
+                if (clean.isEmpty()) continue;
+                String lower = clean.toLowerCase(Locale.US);
+                if (lower.endsWith(".apk") || lower.startsWith("tvd-")) {
+                    map.put(lower, hash);
+                    break;
+                }
+            }
+        }
+        return map;
+    }
+
+    private static String lookupChecksum(Map<String, String> map, String fileName) {
+        if (map == null || fileName == null) return null;
+        return map.get(fileName.toLowerCase(Locale.US));
+    }
+
+    static Set<String> parsePackageList(String output) {
+        Set<String> pkgs = new LinkedHashSet<>();
+        if (output == null || output.isEmpty()) return pkgs;
+        for (String raw : output.split("\\r?\\n")) {
+            String line = raw.trim();
+            if (line.startsWith("package:")) {
+                String p = line.substring("package:".length()).trim();
+                if (!p.isEmpty()) pkgs.add(p);
+            }
+        }
+        return pkgs;
+    }
+
+    static int parseMeminfoMb(String meminfo, String key) {
+        if (meminfo == null || key == null) return 0;
+        for (String raw : meminfo.split("\\r?\\n")) {
+            String line = raw.trim();
+            if (line.startsWith(key)) {
+                String rest = line.substring(key.length()).trim();
+                String[] parts = rest.split("\\s+");
+                if (parts.length > 0) {
+                    long kb = parsePositiveLong(parts[0]);
+                    return (int) (kb / 1024L);
+                }
+            }
+        }
+        return 0;
+    }
+
+    static int parseStorageFreeMb(String dfOut) {
+        if (dfOut == null || dfOut.isEmpty()) return 0;
+        String[] lines = dfOut.trim().split("\\r?\\n");
+        for (int i = lines.length - 1; i >= 1; i--) {
+            String line = lines[i].trim();
+            if (line.isEmpty()) continue;
+            String[] cols = line.split("\\s+");
+            if (cols.length >= 4) {
+                long kb = parseSizeTokenToKb(cols[3]);
+                if (kb > 0) return (int) (kb / 1024L);
+            }
+        }
+        return 0;
+    }
+
+    private static long parseSizeTokenToKb(String tok) {
+        if (tok == null || tok.isEmpty()) return 0;
+        String t = tok.trim().toUpperCase(Locale.US);
+        try {
+            if (t.endsWith("G")) return (long) (Double.parseDouble(t.substring(0, t.length() - 1)) * 1024 * 1024);
+            if (t.endsWith("M")) return (long) (Double.parseDouble(t.substring(0, t.length() - 1)) * 1024);
+            if (t.endsWith("K")) return (long) Double.parseDouble(t.substring(0, t.length() - 1));
+            return Long.parseLong(t);
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    static String parseHomePackage(String output) {
+        if (output == null || output.isEmpty()) return "";
+        String[] lines = output.trim().split("\\r?\\n");
+        for (int i = lines.length - 1; i >= 0; i--) {
+            String line = lines[i].trim();
+            if (line.isEmpty() || line.startsWith("priority=") || line.startsWith("name=")) continue;
+            int slash = line.indexOf('/');
+            if (slash > 0) {
+                return line.substring(0, slash).trim();
+            }
+        }
+        return "";
+    }
+
+    static List<String> parseHdmiInputs(String output) {
+        TreeSet<String> found = new TreeSet<>();
+        if (output == null || output.isEmpty()) return Collections.emptyList();
+        for (String raw : output.split("\\r?\\n")) {
+            String line = raw.trim();
+            String upper = line.toUpperCase(Locale.US);
+            if (!upper.contains("HDMI")) continue;
+            Matcher m = HDMI_PORT_PAT.matcher(line);
+            if (m.find()) {
+                String num = m.group(1) != null ? m.group(1) : m.group(2);
+                if (num != null) {
+                    int n = parsePositiveInt(num);
+                    if (n >= 1 && n <= 8) {
+                        found.add("HDMI " + n);
+                    }
+                }
+            } else if (upper.contains("TYPE_HDMI")) {
+                found.add("HDMI");
+            }
+        }
+        return new ArrayList<>(found);
+    }
+
+    static String resolveLabel(String pkg) {
+        if (pkg == null || pkg.isEmpty()) return "";
+        String known = KNOWN_APP_LABELS.get(pkg);
+        if (known != null) return known;
+        String[] parts = pkg.split("\\.");
+        for (int i = parts.length - 1; i >= 0; i--) {
+            String p = parts[i].trim();
+            if (p.isEmpty()) continue;
+            String lower = p.toLowerCase(Locale.US);
+            if (i > 0 && (lower.equals("tv") || lower.equals("atv") || lower.equals("android") || lower.equals("app")
+                    || lower.equals("leanback") || lower.equals("prod") || lower.equals("release")
+                    || lower.equals("pro") || lower.equals("one") || lower.equals("lite")
+                    || lower.equals("live") || lower.equals("mobile"))) {
+                continue;
+            }
+            return humanizeToken(p);
+        }
+        return pkg;
+    }
+
+    private static String humanizeToken(String token) {
+        String spaced = token.replace('_', ' ').replace('-', ' ').trim();
+        StringBuilder sb = new StringBuilder();
+        for (String w : spaced.split("\\s+")) {
+            if (w.isEmpty()) continue;
+            if (sb.length() > 0) sb.append(' ');
+            sb.append(Character.toUpperCase(w.charAt(0)));
+            if (w.length() > 1) sb.append(w.substring(1));
+        }
+        return sb.toString();
+    }
+
+    private static Map<String, String> buildKnownLabels() {
+        Map<String, String> m = new HashMap<>();
+        m.put("com.rox.controller.tv", "Rox Controller TV");
+        m.put("com.google.android.youtube.tv", "YouTube");
+        m.put("com.teamsmart.videomanager.tv", "SmartTube");
+        m.put("com.liskovsoft.smarttubetv.beta", "SmartTube Beta");
+        m.put("com.liskovsoft.smarttubetv", "SmartTube");
+        m.put("com.netflix.ninja", "Netflix");
+        m.put("com.amazon.amazonvideo.livingroom", "Prime Video");
+        m.put("com.amazon.avod.thirdpartyclient", "Prime Video");
+        m.put("in.startv.hotstar", "JioHotstar");
+        m.put("com.disney.disneyplus", "Disney+");
+        m.put("com.jio.media.ondemand", "JioCinema");
+        m.put("com.sonyliv", "SonyLIV");
+        m.put("com.graymatrix.did", "ZEE5");
+        m.put("com.mxtech.videoplayer.ad", "MX Player");
+        m.put("com.mxtech.videoplayer.pro", "MX Player Pro");
+        m.put("com.apple.atve.androidtv.appletv", "Apple TV");
+        m.put("com.hbo.hbonow", "Max");
+        m.put("com.wbd.stream", "Max");
+        m.put("com.hulu.livingroomplus", "Hulu");
+        m.put("com.peacocktv.peacockandroid", "Peacock");
+        m.put("com.cbs.ott", "Paramount+");
+        m.put("com.tubitv", "Tubi");
+        m.put("tv.pluto.android", "Pluto TV");
+        m.put("tv.twitch.android.app", "Twitch");
+        m.put("com.spotify.tv.android", "Spotify");
+        m.put("com.vzy.one.atv", "VZY");
+        m.put("com.fastway.fastwaylivetv", "Fastway Live TV");
+        m.put("com.nk.live_tv", "Live TV");
+        m.put("ca.dstudio.atvlauncher.pro", "ATV Launcher Pro");
+        m.put("com.google.android.youtube.tvmusic", "YouTube Music");
+        m.put("org.xbmc.kodi", "Kodi");
+        m.put("com.plexapp.android", "Plex");
+        m.put("org.videolan.vlc", "VLC");
+        m.put("org.courville.nova", "Nova Video Player");
+        m.put("com.stremio.one", "Stremio");
+        m.put("com.esaba.downloader", "Downloader");
+        m.put("com.phlox.tvwebbrowser", "TV Bro");
+        m.put("com.lonelycatgames.Xplore", "X-plore");
+        m.put("com.cxinventor.file.explorer", "Cx File Explorer");
+        m.put("com.android.vending", "Play Store");
+        m.put("com.android.tv.settings", "TV Settings");
+        m.put("com.google.android.tvlauncher", "Android TV Home");
+        m.put("com.google.android.apps.tv.launcherx", "Google TV Home");
+        m.put("com.google.android.katniss", "Google Assistant");
+        m.put("com.google.android.apps.mediashell", "Chromecast built-in");
+        return Collections.unmodifiableMap(m);
+    }
+
+    // ------------------------------------------------------------ HTTP & I/O helpers
+
+    static boolean isAllowedGitHubUrl(String urlStr) {
+        try {
+            URL u = new URL(urlStr);
+            if (!"https".equalsIgnoreCase(u.getProtocol())) return false;
+            String host = u.getHost().toLowerCase(Locale.US);
+            return host.equals("github.com")
+                    || host.equals("api.github.com")
+                    || host.endsWith(".githubusercontent.com");
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static HttpURLConnection openHttpsWithRedirects(
+            String urlStr, String accept, int connectTimeoutMs, int readTimeoutMs) throws IOException {
+        String current = urlStr;
+        for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
+            if (!isAllowedGitHubUrl(current)) {
+                throw new IOException("Blocked non-GitHub or insecure download URL.");
+            }
+            HttpURLConnection conn = (HttpURLConnection) new URL(current).openConnection();
+            conn.setInstanceFollowRedirects(false);
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(connectTimeoutMs);
+            conn.setReadTimeout(readTimeoutMs);
+            conn.setRequestProperty("Accept", accept);
+            conn.setRequestProperty("User-Agent", USER_AGENT);
+            int code = conn.getResponseCode();
+            if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                String loc = conn.getHeaderField("Location");
+                conn.disconnect();
+                if (loc == null || loc.trim().isEmpty()) {
+                    throw new IOException("Redirect without Location header.");
+                }
+                current = new URL(new URL(current), loc).toString();
+                continue;
+            }
+            return conn;
+        }
+        throw new IOException("Too many HTTP redirects.");
+    }
+
+    private static String httpGetText(String urlStr, int maxBytes, String accept) throws IOException {
+        HttpURLConnection conn = null;
+        try {
+            conn = openHttpsWithRedirects(urlStr, accept, 5_000, 8_000);
+            int code = conn.getResponseCode();
+            if (code == 403 || code == 429) {
+                throw new IOException("GitHub rate limit or access error (HTTP " + code + ")");
+            }
+            if (code != HttpURLConnection.HTTP_OK) {
+                throw new IOException("GitHub HTTP " + code);
+            }
+            try (InputStream in = conn.getInputStream()) {
+                return readUtf8Limited(in, maxBytes);
+            }
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private static String readUtf8Limited(InputStream in, int maxBytes) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buf = new byte[4096];
+        int total = 0;
+        int n;
+        while ((n = in.read(buf)) != -1) {
+            total += n;
+            if (total > maxBytes) {
+                throw new IOException("Response exceeded size limit.");
+            }
+            out.write(buf, 0, n);
+        }
+        return new String(out.toByteArray(), StandardCharsets.UTF_8);
+    }
+
+    private void copyStreamWithLimit(InputStream in, FileOutputStream out, long maxBytes)
+            throws IOException, CancelledException {
+        byte[] buf = new byte[16 * 1024];
+        long total = 0;
+        int n;
+        while ((n = in.read(buf)) != -1) {
+            checkCancelled();
+            total += n;
+            if (total > maxBytes) {
+                throw new IOException("Asset exceeded maximum allowed size.");
+            }
+            out.write(buf, 0, n);
+        }
+        out.flush();
+    }
+
+    private static String safeShell(AdbTransport adb, String cmd) {
+        try {
+            AdbTransport.ShellResult r = adb.shell(cmd);
+            return r == null || r.output == null ? "" : r.output.trim();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private static boolean isSafeAssetName(String name) {
+        return name != null
+                && !name.isEmpty()
+                && !name.contains("..")
+                && !name.contains("/")
+                && !name.contains("\\");
+    }
+
+    private static String baseName(String path) {
+        if (path == null) return "";
+        String p = path.trim();
+        int idx = Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\'));
+        return idx >= 0 ? p.substring(idx + 1) : p;
+    }
+
+    private static boolean isHexString(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            boolean ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!ok) return false;
+        }
+        return true;
+    }
+
+    private static String cleanSetting(String val) {
+        if (val == null) return "";
+        String v = val.trim();
+        return "null".equalsIgnoreCase(v) ? "" : v;
+    }
+
+    private static int parsePositiveInt(String s) {
+        long v = parsePositiveLong(s);
+        return v > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) v;
+    }
+
+    private static long parsePositiveLong(String s) {
+        if (s == null) return 0;
+        try {
+            long v = Long.parseLong(s.trim());
+            return Math.max(0L, v);
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    private static TvSnapshot emptySnapshot() {
+        return new TvSnapshot("", "", "", 0, "", 0, 0, 0,
+                Collections.emptyList(), Collections.emptyList(), "", "", "", "", "", "");
+    }
+
+    private void checkCancelled() throws CancelledException {
+        if (cancelled) throw new CancelledException();
+    }
+
+    private static void emitStep(ProgressListener l, int idx, String title, String detail, int percent) {
+        if (l == null) return;
+        try {
+            l.onStep(idx, TOTAL_STEPS, title, detail, Math.max(0, Math.min(100, percent)));
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static void emitLog(ProgressListener l, String line) {
+        if (l == null || line == null) return;
+        try {
+            l.onLog(line);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static void sleepQuietly(long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static void safeDelete(File f) {
+        try {
+            if (f != null && f.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                f.delete();
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static String safe(String s) {
+        return s == null ? "" : s;
+    }
+
+    private static String safeMsg(Throwable t) {
+        if (t == null) return "unknown error";
+        String m = t.getMessage();
+        return (m == null || m.trim().isEmpty()) ? t.getClass().getSimpleName() : m.trim();
+    }
+
+    private static final class CancelledException extends Exception {}
+}

@@ -1,0 +1,176 @@
+package com.rox.controller.tv;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+import org.junit.Test;
+
+import java.util.Arrays;
+import java.util.Collections;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
+
+public class RuntimeConfigTest {
+
+    private static RuntimeConfig.Config sampleDefaults() {
+        return new RuntimeConfig.Config(
+                1,
+                "Alex",
+                5,
+                6,
+                Arrays.asList("com.amazon.amazonvideo.livingroom", "in.startv.hotstar"),
+                Arrays.asList("com.android.tv.settings", "com.mitv.dream"),
+                false,
+                true,
+                30
+        );
+    }
+
+    @Test
+    public void defaultsFallbackWhenEmptyOrNull() {
+        RuntimeConfig.Config def = sampleDefaults();
+        assertEquals(def, RuntimeConfig.fromJson(null, def));
+        assertEquals(def, RuntimeConfig.validateAndSanitize(new JSONObject(), def));
+    }
+
+    @Test
+    public void clampsOutOfRangeIntegers() throws Exception {
+        RuntimeConfig.Config def = sampleDefaults();
+        JSONObject low = new JSONObject()
+                .put("version", 0)
+                .put("columns", 1)
+                .put("dock_columns", 2)
+                .put("wallpaper_seconds", 1);
+        RuntimeConfig.Config cLow = RuntimeConfig.fromJson(low, def);
+        assertEquals(1, cLow.version);
+        assertEquals(3, cLow.columns);
+        assertEquals(4, cLow.dockColumns);
+        assertEquals(10, cLow.wallpaperSeconds);
+
+        JSONObject high = new JSONObject()
+                .put("version", 2)
+                .put("columns", 99)
+                .put("dock_columns", 42)
+                .put("wallpaper_seconds", 9999);
+        RuntimeConfig.Config cHigh = RuntimeConfig.fromJson(high, def);
+        assertEquals(2, cHigh.version);
+        assertEquals(6, cHigh.columns);
+        assertEquals(8, cHigh.dockColumns);
+        assertEquals(300, cHigh.wallpaperSeconds);
+    }
+
+    @Test
+    public void rejectsInvalidTypesAndPreservesDefaults() throws Exception {
+        RuntimeConfig.Config def = sampleDefaults();
+        JSONObject badTypes = new JSONObject()
+                .put("version", "two")
+                .put("greeting_name", 12345)
+                .put("columns", "4")
+                .put("dock_columns", true)
+                .put("dock_packages", "com.example.app")
+                .put("hidden_packages", new JSONObject())
+                .put("show_recently_watched", "true")
+                .put("use_wallpaper", 0)
+                .put("wallpaper_seconds", JSONObject.NULL);
+        assertEquals(def, RuntimeConfig.validateAndSanitize(badTypes, def));
+    }
+
+    @Test
+    public void rejectsMaliciousPackagesAndDedupsPreservingOrder() throws Exception {
+        RuntimeConfig.Config def = sampleDefaults();
+        JSONArray dock = new JSONArray()
+                .put("com.netflix.ninja")
+                .put("com.netflix.ninja; rm -rf /")
+                .put("../etc/passwd")
+                .put("singlelabel")
+                .put("1bad.pkg")
+                .put("com..double")
+                .put("com.google.android.youtube.tv")
+                .put("com.netflix.ninja")
+                .put("in.startv.hotstar")
+                .put(JSONObject.NULL)
+                .put(42);
+        JSONArray maxDock = new JSONArray();
+        for (int i = 0; i < 20; i++) maxDock.put("com.example.app" + i);
+        JSONArray maxHidden = new JSONArray();
+        for (int i = 0; i < 80; i++) maxHidden.put("org.hide.pkg" + i);
+
+        RuntimeConfig.Config c1 = RuntimeConfig.fromJson(new JSONObject().put("dock_packages", dock), def);
+        assertEquals(Arrays.asList(
+                "com.netflix.ninja",
+                "com.google.android.youtube.tv",
+                "in.startv.hotstar"
+        ), c1.dockPackages);
+
+        RuntimeConfig.Config c2 = RuntimeConfig.fromJson(
+                new JSONObject().put("dock_packages", maxDock).put("hidden_packages", maxHidden), def);
+        assertEquals(12, c2.dockPackages.size());
+        assertEquals("com.example.app0", c2.dockPackages.get(0));
+        assertEquals("com.example.app11", c2.dockPackages.get(11));
+        assertEquals(64, c2.hiddenPackages.size());
+        assertEquals("org.hide.pkg0", c2.hiddenPackages.get(0));
+        assertEquals("org.hide.pkg63", c2.hiddenPackages.get(63));
+    }
+
+    @Test
+    public void sanitizesGreetingControlsAndTruncates() throws Exception {
+        RuntimeConfig.Config def = sampleDefaults();
+        JSONObject obj = new JSONObject()
+                .put("greeting_name", "  \u0000Sam\r\n\tLee\u007F\u2028  ");
+        assertEquals("SamLee", RuntimeConfig.fromJson(obj, def).greetingName);
+
+        JSONObject empty = new JSONObject().put("greeting_name", " \n\r\t ");
+        assertEquals("", RuntimeConfig.fromJson(empty, def).greetingName);
+
+        JSONObject longName = new JSONObject()
+                .put("greeting_name", "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890");
+        RuntimeConfig.Config cLong = RuntimeConfig.fromJson(longName, def);
+        assertEquals(28, cLong.greetingName.length());
+        assertEquals("ABCDEFGHIJKLMNOPQRSTUVWXYZ12", cLong.greetingName);
+    }
+
+    @Test
+    public void roundTripsToJsonAndBack() throws Exception {
+        RuntimeConfig.Config custom = new RuntimeConfig.Config(
+                1,
+                "Taylor",
+                4,
+                7,
+                Arrays.asList("com.netflix.ninja", "com.spotify.tv.android"),
+                Collections.singletonList("com.mitv.dream"),
+                true,
+                false,
+                120
+        );
+        JSONObject json = RuntimeConfig.toJson(custom);
+        RuntimeConfig.Config parsed = RuntimeConfig.fromJson(json, sampleDefaults());
+        assertEquals(custom, parsed);
+        assertTrue(json.getBoolean("show_recently_watched"));
+        assertFalse(json.getBoolean("use_wallpaper"));
+        assertEquals(120, json.getInt("wallpaper_seconds"));
+    }
+
+    @Test
+    public void parseStrictObjectRejectsCorruptTruncatedAndOversized() throws Exception {
+        assertNull(RuntimeConfig.parseStrictObject(null));
+        assertNull(RuntimeConfig.parseStrictObject(""));
+        assertNull(RuntimeConfig.parseStrictObject("   "));
+        assertNull(RuntimeConfig.parseStrictObject("[1, 2, 3]"));
+        assertNull(RuntimeConfig.parseStrictObject("{\"columns\": 4"));
+        assertNull(RuntimeConfig.parseStrictObject("{\"columns\": 4} trailing"));
+        assertNull(RuntimeConfig.parseStrictObject("{\"columns\": 4}{\"x\":1}"));
+        assertNull(RuntimeConfig.parseStrictObject("not json"));
+
+        StringBuilder huge = new StringBuilder("{\"greeting_name\":\"");
+        for (int i = 0; i < RuntimeConfig.MAX_BYTES; i++) huge.append('a');
+        huge.append("\"}");
+        assertNull(RuntimeConfig.parseStrictObject(huge.toString()));
+
+        JSONObject valid = RuntimeConfig.parseStrictObject("  {\"columns\": 4, \"use_wallpaper\": false}\n");
+        assertNotNull(valid);
+        assertEquals(4, valid.getInt("columns"));
+    }
+}

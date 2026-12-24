@@ -1,0 +1,382 @@
+package com.rox.controller;
+
+import android.content.Context;
+
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+
+/**
+ * Rollback snapshot storage, profile export/import, and strictly validated ADB shell command
+ * builders for applying or undoing a {@link TvPersonalizePlan}.
+ *
+ * All writes use atomic temp-file write + fsync + rename inside
+ * {@code context.getFilesDir()/tv_backups/}.
+ */
+final class TvBackupStore {
+
+    static final String BACKUP_DIR_NAME = "tv_backups";
+    static final String LATEST_ROLLBACK_FILE = "latest_rollback.json";
+
+    private static final Set<String> ALLOWED_DNS_MODES = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
+            "off", "opportunistic", "hostname"
+    )));
+
+    static final class RollbackSnapshot {
+        final long timestampMs;
+        final String tvHost;
+        final String tvModel;
+        final JSONObject previousLauncherConfig; // nullable
+        final boolean hadPreviousLauncherOverride;
+        final float prevAnimWindow;
+        final float prevAnimTransition;
+        final float prevAnimAnimator;
+        final String prevDnsMode;
+        final String prevDnsSpecifier;
+        final List<String> disabledPackages;
+        final String prevQuickHdmiInput;
+        final String prevQuickHdmiName;
+
+        RollbackSnapshot(long timestampMs, String tvHost, String tvModel,
+                         JSONObject previousLauncherConfig, boolean hadPreviousLauncherOverride,
+                         float prevAnimWindow, float prevAnimTransition, float prevAnimAnimator,
+                         String prevDnsMode, String prevDnsSpecifier,
+                         List<String> disabledPackages,
+                         String prevQuickHdmiInput, String prevQuickHdmiName) {
+            this.timestampMs = timestampMs;
+            this.tvHost = tvHost == null ? "" : tvHost.trim();
+            this.tvModel = tvModel == null ? "" : tvModel.trim();
+            this.previousLauncherConfig = copyJson(previousLauncherConfig);
+            this.hadPreviousLauncherOverride = hadPreviousLauncherOverride;
+            this.prevAnimWindow = clampAnimScale(prevAnimWindow);
+            this.prevAnimTransition = clampAnimScale(prevAnimTransition);
+            this.prevAnimAnimator = clampAnimScale(prevAnimAnimator);
+            this.prevDnsMode = prevDnsMode == null ? "" : prevDnsMode.trim().toLowerCase(Locale.US);
+            this.prevDnsSpecifier = prevDnsSpecifier == null ? "" : prevDnsSpecifier.trim().toLowerCase(Locale.US);
+            List<String> pkgCopy = new ArrayList<>();
+            if (disabledPackages != null) {
+                for (String p : disabledPackages) {
+                    if (p == null) continue;
+                    String clean = p.trim();
+                    if (TvPersonalizePlan.isValidPackageName(clean) && !pkgCopy.contains(clean)) {
+                        pkgCopy.add(clean);
+                    }
+                }
+            }
+            this.disabledPackages = Collections.unmodifiableList(pkgCopy);
+            this.prevQuickHdmiInput = prevQuickHdmiInput == null ? "" : prevQuickHdmiInput.trim();
+            this.prevQuickHdmiName = prevQuickHdmiName == null ? "" : prevQuickHdmiName.trim();
+        }
+
+        JSONObject toJson() {
+            JSONObject obj = new JSONObject();
+            try {
+                obj.put("schema_version", 1);
+                obj.put("timestamp_ms", timestampMs);
+                obj.put("tv_host", tvHost);
+                obj.put("tv_model", tvModel);
+                if (previousLauncherConfig != null) {
+                    obj.put("previous_launcher_config", copyJson(previousLauncherConfig));
+                } else {
+                    obj.put("previous_launcher_config", JSONObject.NULL);
+                }
+                obj.put("had_previous_launcher_override", hadPreviousLauncherOverride);
+                obj.put("prev_anim_window", prevAnimWindow);
+                obj.put("prev_anim_transition", prevAnimTransition);
+                obj.put("prev_anim_animator", prevAnimAnimator);
+                obj.put("prev_dns_mode", prevDnsMode);
+                obj.put("prev_dns_specifier", prevDnsSpecifier);
+                JSONArray disArr = new JSONArray();
+                for (String p : disabledPackages) disArr.put(p);
+                obj.put("disabled_packages", disArr);
+                obj.put("prev_quick_hdmi_input", prevQuickHdmiInput);
+                obj.put("prev_quick_hdmi_name", prevQuickHdmiName);
+            } catch (JSONException ignored) {
+            }
+            return obj;
+        }
+
+        static RollbackSnapshot fromJson(JSONObject obj) {
+            if (obj == null) return null;
+            JSONObject prevCfg = obj.isNull("previous_launcher_config")
+                    ? null : obj.optJSONObject("previous_launcher_config");
+            List<String> disabled = new ArrayList<>();
+            JSONArray disArr = obj.optJSONArray("disabled_packages");
+            if (disArr != null) {
+                for (int i = 0; i < disArr.length(); i++) {
+                    String p = disArr.optString(i, "").trim();
+                    if (TvPersonalizePlan.isValidPackageName(p) && !disabled.contains(p)) {
+                        disabled.add(p);
+                    }
+                }
+            }
+            return new RollbackSnapshot(
+                    obj.optLong("timestamp_ms", 0L),
+                    obj.optString("tv_host", ""),
+                    obj.optString("tv_model", ""),
+                    prevCfg,
+                    obj.optBoolean("had_previous_launcher_override", false),
+                    safeDoubleToFloat(obj.optDouble("prev_anim_window", 1.0), 1.0f),
+                    safeDoubleToFloat(obj.optDouble("prev_anim_transition", 1.0), 1.0f),
+                    safeDoubleToFloat(obj.optDouble("prev_anim_animator", 1.0), 1.0f),
+                    obj.optString("prev_dns_mode", ""),
+                    obj.optString("prev_dns_specifier", ""),
+                    disabled,
+                    obj.optString("prev_quick_hdmi_input", ""),
+                    obj.optString("prev_quick_hdmi_name", "")
+            );
+        }
+    }
+
+    private TvBackupStore() {}
+
+    static void saveSnapshot(Context c, RollbackSnapshot snap) throws IOException {
+        if (c == null) throw new IOException("Context is null");
+        if (snap == null) throw new IOException("Snapshot is null");
+        File dir = ensureBackupDir(c);
+        File target = new File(dir, LATEST_ROLLBACK_FILE);
+        writeFileAtomic(target, snap.toJson().toString());
+    }
+
+    static RollbackSnapshot loadLatest(Context c) {
+        if (c == null) return null;
+        try {
+            File file = new File(new File(c.getFilesDir(), BACKUP_DIR_NAME), LATEST_ROLLBACK_FILE);
+            if (!file.isFile() || file.length() == 0) return null;
+            String raw = readUtf8(file);
+            if (raw.trim().isEmpty()) return null;
+            return RollbackSnapshot.fromJson(new JSONObject(raw));
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    static File saveProfileExport(Context c, TvProfile profile, TvPersonalizePlan plan) throws IOException {
+        if (c == null) throw new IOException("Context is null");
+        File dir = ensureBackupDir(c);
+        long ts = System.currentTimeMillis();
+        File target = new File(dir, "profile_" + ts + ".json");
+        writeFileAtomic(target, exportProfileJson(profile, plan));
+        return target;
+    }
+
+    static String exportProfileJson(TvProfile profile, TvPersonalizePlan plan) {
+        JSONObject root = new JSONObject();
+        try {
+            root.put("schema_version", 1);
+            root.put("exported_at_ms", System.currentTimeMillis());
+            root.put("profile", profile != null ? profile.toJson() : JSONObject.NULL);
+            root.put("plan", plan != null ? plan.toJson() : JSONObject.NULL);
+            return root.toString(2);
+        } catch (JSONException e) {
+            return root.toString();
+        }
+    }
+
+    static TvPersonalizePlan importPlanJson(String json, TvProfile profile) {
+        if (json == null || json.trim().isEmpty()) return null;
+        try {
+            JSONObject root = new JSONObject(json.trim());
+            JSONObject planObj = root.optJSONObject("plan");
+            if (planObj == null && root.has("plan")) {
+                return null;
+            }
+            if (planObj == null) {
+                planObj = root;
+            }
+            return TvPersonalizePlan.validateAndSanitize(planObj, profile, null);
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    /**
+     * Builds strictly validated ADB shell commands to apply a personalization plan.
+     * Launcher RuntimeConfig is pushed separately over HTTP/ADB file write by the caller.
+     */
+    static List<String> buildApplyCommands(TvPersonalizePlan plan) {
+        return buildApplyCommands(plan, null);
+    }
+
+    static List<String> buildApplyCommands(TvPersonalizePlan plan, TvProfile profile) {
+        List<String> cmds = new ArrayList<>();
+        if (plan == null) return cmds;
+
+        String scale = formatScale(TvPersonalizePlan.snapAnimScale(plan.animScale));
+        addIfSafe(cmds, "settings put global window_animation_scale " + scale);
+        addIfSafe(cmds, "settings put global transition_animation_scale " + scale);
+        addIfSafe(cmds, "settings put global animator_duration_scale " + scale);
+
+        if (plan.trimCaches) {
+            addIfSafe(cmds, "pm trim-caches 999G");
+        }
+
+        if (plan.enableAdBlockDns) {
+            String host = plan.privateDnsHost == null ? "" : plan.privateDnsHost.trim().toLowerCase(Locale.US);
+            if (!host.isEmpty() && TvPersonalizePlan.isAllowedDnsHost(host)) {
+                addIfSafe(cmds, "settings put global private_dns_mode hostname");
+                addIfSafe(cmds, "settings put global private_dns_specifier " + host);
+            }
+        } else {
+            addIfSafe(cmds, "settings put global private_dns_mode opportunistic");
+        }
+
+        for (TvPersonalizePlan.DisableCandidate cand : plan.disableCandidates) {
+            if (cand == null || !cand.enabled) continue;
+            String pkg = cand.pkg == null ? "" : cand.pkg.trim();
+            if (!TvPersonalizePlan.isValidPackageName(pkg)) continue;
+            if (profile != null ? TvPersonalizePlan.isProtectedPackage(pkg, profile)
+                    : TvPersonalizePlan.isProtectedPackage(pkg)) {
+                continue;
+            }
+            addIfSafe(cmds, "pm disable-user --user 0 " + pkg);
+        }
+
+        return cmds;
+    }
+
+    /**
+     * Builds strictly validated ADB shell commands to restore a {@link RollbackSnapshot}.
+     */
+    static List<String> buildUndoCommands(RollbackSnapshot snap) {
+        List<String> cmds = new ArrayList<>();
+        if (snap == null) return cmds;
+
+        addIfSafe(cmds, "settings put global window_animation_scale " + formatScale(snap.prevAnimWindow));
+        addIfSafe(cmds, "settings put global transition_animation_scale " + formatScale(snap.prevAnimTransition));
+        addIfSafe(cmds, "settings put global animator_duration_scale " + formatScale(snap.prevAnimAnimator));
+
+        String mode = snap.prevDnsMode == null ? "" : snap.prevDnsMode.trim().toLowerCase(Locale.US);
+        if (mode.isEmpty()) {
+            mode = "opportunistic";
+        }
+        if (ALLOWED_DNS_MODES.contains(mode)) {
+            if ("hostname".equals(mode)) {
+                String spec = snap.prevDnsSpecifier == null ? "" : snap.prevDnsSpecifier.trim().toLowerCase(Locale.US);
+                if (!spec.isEmpty() && TvPersonalizePlan.isAllowedDnsHost(spec)) {
+                    addIfSafe(cmds, "settings put global private_dns_mode hostname");
+                    addIfSafe(cmds, "settings put global private_dns_specifier " + spec);
+                } else {
+                    addIfSafe(cmds, "settings put global private_dns_mode opportunistic");
+                    addIfSafe(cmds, "settings delete global private_dns_specifier");
+                }
+            } else {
+                addIfSafe(cmds, "settings put global private_dns_mode " + mode);
+                addIfSafe(cmds, "settings delete global private_dns_specifier");
+            }
+        }
+
+        for (String rawPkg : snap.disabledPackages) {
+            if (rawPkg == null) continue;
+            String pkg = rawPkg.trim();
+            if (!TvPersonalizePlan.isValidPackageName(pkg)) continue;
+            addIfSafe(cmds, "pm enable --user 0 " + pkg);
+        }
+
+        return cmds;
+    }
+
+    static boolean isSafeShellCommand(String cmd) {
+        if (cmd == null || cmd.isEmpty()) return false;
+        for (int i = 0; i < cmd.length(); i++) {
+            char ch = cmd.charAt(i);
+            if (ch < 0x20 || ch == 0x7F) return false;
+            if (ch == ';' || ch == '|' || ch == '&' || ch == '`' || ch == '$'
+                    || ch == '(' || ch == ')' || ch == '<' || ch == '>'
+                    || ch == '\\' || ch == '"' || ch == '\'' || ch == '{' || ch == '}') {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static void addIfSafe(List<String> out, String cmd) {
+        if (isSafeShellCommand(cmd)) out.add(cmd);
+    }
+
+    private static String formatScale(float val) {
+        return String.format(Locale.US, "%.1f", clampAnimScale(val));
+    }
+
+    private static float clampAnimScale(float v) {
+        if (Float.isNaN(v) || Float.isInfinite(v)) return 1.0f;
+        return Math.max(0.0f, Math.min(10.0f, v));
+    }
+
+    private static float safeDoubleToFloat(double d, float def) {
+        if (Double.isNaN(d) || Double.isInfinite(d)) return def;
+        return clampAnimScale((float) d);
+    }
+
+    private static JSONObject copyJson(JSONObject src) {
+        if (src == null) return null;
+        try {
+            return new JSONObject(src.toString());
+        } catch (JSONException e) {
+            return null;
+        }
+    }
+
+    private static File ensureBackupDir(Context c) throws IOException {
+        File dir = new File(c.getFilesDir(), BACKUP_DIR_NAME);
+        if (!dir.exists() && !dir.mkdirs()) {
+            throw new IOException("Failed to create backup dir: " + dir.getAbsolutePath());
+        }
+        return dir;
+    }
+
+    private static void writeFileAtomic(File target, String content) throws IOException {
+        File parent = target.getParentFile();
+        if (parent != null && !parent.exists() && !parent.mkdirs()) {
+            throw new IOException("Failed to create dir: " + parent.getAbsolutePath());
+        }
+        File tmp = new File(parent, target.getName() + ".tmp");
+        byte[] bytes = content.getBytes(StandardCharsets.UTF_8);
+        try (FileOutputStream fos = new FileOutputStream(tmp)) {
+            fos.write(bytes);
+            fos.flush();
+            try {
+                fos.getFD().sync();
+            } catch (IOException ignored) {
+            }
+        }
+        if (!tmp.renameTo(target)) {
+            if (target.exists() && !target.delete()) {
+                // ignore and try direct overwrite below
+            }
+            if (!tmp.renameTo(target)) {
+                try (FileOutputStream fos = new FileOutputStream(target)) {
+                    fos.write(bytes);
+                    fos.flush();
+                } finally {
+                    //noinspection ResultOfMethodCallIgnored
+                    tmp.delete();
+                }
+            }
+        }
+    }
+
+    private static String readUtf8(File file) throws IOException {
+        try (FileInputStream fis = new FileInputStream(file);
+             ByteArrayOutputStream bo = new ByteArrayOutputStream()) {
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = fis.read(buf)) > 0) bo.write(buf, 0, n);
+            return new String(bo.toByteArray(), StandardCharsets.UTF_8);
+        }
+    }
+}
