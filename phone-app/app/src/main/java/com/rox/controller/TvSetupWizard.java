@@ -14,6 +14,9 @@ import android.graphics.Path;
 import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.InsetDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
@@ -216,6 +219,7 @@ final class TvSetupWizard {
         void requestMicPermission();
         boolean hasMicPermission();
         void onWizardFinished(String tvIp, boolean launchSimpleMode);
+        default void onWizardClosed() {}
     }
 
     static void show(Activity activity, UiKit.Colors colors, Host host) {
@@ -546,6 +550,10 @@ final class TvSetupWizard {
             if (provProgressBar != null) provProgressBar.cancel();
             if (applyProgressBar != null) applyProgressBar.cancel();
             if (stepDots != null) stepDots.cancel();
+            try {
+                host.onWizardClosed();
+            } catch (Exception ignored) {
+            }
         }
 
         private void handleBackNavigation() {
@@ -3086,9 +3094,55 @@ final class TvSetupWizard {
         }
 
         private void styleSwitch(Switch sw) {
-            int[][] states = {{android.R.attr.state_checked}, {-android.R.attr.state_checked}};
-            sw.setThumbTintList(new ColorStateList(states, new int[]{colors.onPrimary, colors.onSurfaceVariant}));
-            sw.setTrackTintList(new ColorStateList(states, new int[]{colors.primary, colors.surfaceHighest}));
+            // Solid pill track + crisp thumb without framework trackTint alpha wash so ON/OFF reads unmistakably.
+            int trackW = dp(50);
+            int trackH = dp(28);
+            int strokeW = Math.max(1, Math.round(dp(1.5f)));
+
+            GradientDrawable trackOn = new GradientDrawable();
+            trackOn.setShape(GradientDrawable.RECTANGLE);
+            trackOn.setCornerRadius(dp(99));
+            trackOn.setSize(trackW, trackH);
+            trackOn.setColor(colors.primary);
+            trackOn.setStroke(strokeW, colors.primary);
+
+            GradientDrawable trackOff = new GradientDrawable();
+            trackOff.setShape(GradientDrawable.RECTANGLE);
+            trackOff.setCornerRadius(dp(99));
+            trackOff.setSize(trackW, trackH);
+            trackOff.setColor(colors.surfaceLow);
+            trackOff.setStroke(strokeW, colors.outlineVariant);
+
+            StateListDrawable tracks = new StateListDrawable();
+            tracks.addState(new int[]{android.R.attr.state_checked}, trackOn);
+            tracks.addState(new int[]{}, trackOff);
+
+            GradientDrawable thumbOnCore = new GradientDrawable();
+            thumbOnCore.setShape(GradientDrawable.OVAL);
+            thumbOnCore.setSize(dp(22), dp(22));
+            thumbOnCore.setColor(colors.onPrimary);
+            InsetDrawable thumbOn = new InsetDrawable(thumbOnCore, dp(3));
+
+            GradientDrawable thumbOffCore = new GradientDrawable();
+            thumbOffCore.setShape(GradientDrawable.OVAL);
+            thumbOffCore.setSize(dp(18), dp(18));
+            thumbOffCore.setColor(colors.onSurfaceVariant);
+            InsetDrawable thumbOff = new InsetDrawable(thumbOffCore, dp(5));
+
+            StateListDrawable thumbs = new StateListDrawable();
+            thumbs.addState(new int[]{android.R.attr.state_checked}, thumbOn);
+            thumbs.addState(new int[]{}, thumbOff);
+
+            sw.setThumbTintList(null);
+            sw.setTrackTintList(null);
+            sw.setTrackDrawable(tracks);
+            sw.setThumbDrawable(thumbs);
+            sw.setSplitTrack(false);
+            sw.setShowText(false);
+            sw.setThumbTextPadding(0);
+            sw.setSwitchMinWidth(trackW);
+            sw.setMinimumWidth(trackW);
+            sw.setMinimumHeight(trackH);
         }
 
         private LinearLayout.LayoutParams matchWrap() {

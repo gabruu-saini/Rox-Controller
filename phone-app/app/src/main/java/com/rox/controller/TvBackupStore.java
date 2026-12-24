@@ -261,6 +261,9 @@ final class TvBackupStore {
         addIfSafe(cmds, "settings put global animator_duration_scale " + formatScale(snap.prevAnimAnimator));
 
         String mode = snap.prevDnsMode == null ? "" : snap.prevDnsMode.trim().toLowerCase(Locale.US);
+        if (mode.isEmpty()) {
+            mode = "opportunistic";
+        }
         if (ALLOWED_DNS_MODES.contains(mode)) {
             if ("hostname".equals(mode)) {
                 String spec = snap.prevDnsSpecifier == null ? "" : snap.prevDnsSpecifier.trim().toLowerCase(Locale.US);
@@ -269,9 +272,11 @@ final class TvBackupStore {
                     addIfSafe(cmds, "settings put global private_dns_specifier " + spec);
                 } else {
                     addIfSafe(cmds, "settings put global private_dns_mode opportunistic");
+                    addIfSafe(cmds, "settings delete global private_dns_specifier");
                 }
             } else {
                 addIfSafe(cmds, "settings put global private_dns_mode " + mode);
+                addIfSafe(cmds, "settings delete global private_dns_specifier");
             }
         }
 

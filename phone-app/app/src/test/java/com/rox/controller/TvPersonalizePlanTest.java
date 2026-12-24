@@ -431,11 +431,43 @@ public class TvPersonalizePlanTest {
         List<String> undoCmds = TvBackupStore.buildUndoCommands(snap);
         assertTrue(undoCmds.contains("settings put global window_animation_scale 1.0"));
         assertTrue(undoCmds.contains("settings put global private_dns_mode opportunistic"));
+        assertTrue(undoCmds.contains("settings delete global private_dns_specifier"));
         assertTrue(undoCmds.contains("pm enable --user 0 com.xiaomi.mitv.advertise"));
         for (String cmd : undoCmds) {
             assertTrue("Unsafe undo command: " + cmd, TvBackupStore.isSafeShellCommand(cmd));
             assertFalse(cmd.contains("evil.dns"));
             assertFalse(cmd.contains("com.bad"));
+        }
+    }
+
+    @Test
+    public void testUndoCommandsHandleEmptyAndOffPrivateDns() {
+        TvBackupStore.RollbackSnapshot emptyDnsSnap = new TvBackupStore.RollbackSnapshot(
+                2L, "192.168.1.50", "MiTV", null, false,
+                0.5f, 0.5f, 0.5f,
+                "", "",
+                Collections.emptyList(),
+                "", ""
+        );
+        List<String> emptyCmds = TvBackupStore.buildUndoCommands(emptyDnsSnap);
+        assertTrue(emptyCmds.contains("settings put global private_dns_mode opportunistic"));
+        assertTrue(emptyCmds.contains("settings delete global private_dns_specifier"));
+        for (String cmd : emptyCmds) {
+            assertTrue("Unsafe empty-DNS undo command: " + cmd, TvBackupStore.isSafeShellCommand(cmd));
+        }
+
+        TvBackupStore.RollbackSnapshot offDnsSnap = new TvBackupStore.RollbackSnapshot(
+                3L, "192.168.1.50", "MiTV", null, false,
+                1.0f, 1.0f, 1.0f,
+                "off", "",
+                Collections.emptyList(),
+                "", ""
+        );
+        List<String> offCmds = TvBackupStore.buildUndoCommands(offDnsSnap);
+        assertTrue(offCmds.contains("settings put global private_dns_mode off"));
+        assertTrue(offCmds.contains("settings delete global private_dns_specifier"));
+        for (String cmd : offCmds) {
+            assertTrue("Unsafe off-DNS undo command: " + cmd, TvBackupStore.isSafeShellCommand(cmd));
         }
     }
 }

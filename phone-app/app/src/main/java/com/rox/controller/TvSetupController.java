@@ -34,6 +34,7 @@ final class TvSetupController implements TvSetupWizard.Host {
         boolean hasMicPermission();
         void onFinished(String tvIp, String token, boolean launchSimpleMode);
         void onToast(String message);
+        default void onWizardClosed() {}
     }
 
     private final Activity activity;
@@ -298,6 +299,38 @@ final class TvSetupController implements TvSetupWizard.Host {
                     }
                 }
 
+                float prevAnimWindow = 1f;
+                float prevAnimTransition = 1f;
+                float prevAnimAnimator = 1f;
+                String prevDnsMode = "opportunistic";
+                String prevDnsSpec = "";
+                if (profile != null) {
+                    prevAnimWindow = profile.animWindow;
+                    prevAnimTransition = profile.animTransition;
+                    prevAnimAnimator = profile.animAnimator;
+                    if (profile.privateDnsMode != null && !profile.privateDnsMode.trim().isEmpty()) {
+                        prevDnsMode = profile.privateDnsMode;
+                    }
+                    prevDnsSpec = profile.privateDnsSpecifier == null ? "" : profile.privateDnsSpecifier;
+                } else if (adbReady) {
+                    try {
+                        prevAnimWindow = parseScale(readLiveGlobalSetting(adb, "window_animation_scale"));
+                        prevAnimTransition = parseScale(readLiveGlobalSetting(adb, "transition_animation_scale"));
+                        prevAnimAnimator = parseScale(readLiveGlobalSetting(adb, "animator_duration_scale"));
+                        String liveDnsMode = readLiveGlobalSetting(adb, "private_dns_mode");
+                        String liveDnsSpec = readLiveGlobalSetting(adb, "private_dns_specifier");
+                        if (!liveDnsMode.isEmpty()) prevDnsMode = liveDnsMode;
+                        prevDnsSpec = liveDnsSpec;
+                        emitLog(sink, "Captured live TV settings for rollback (anim="
+                                + prevAnimWindow + "/" + prevAnimTransition + "/" + prevAnimAnimator
+                                + ", dns=" + prevDnsMode + ").");
+                    } catch (Exception e) {
+                        adbReady = adb.isConnected();
+                        emitLog(sink, "Couldn't read live TV settings for rollback ("
+                                + safeMsg(e, "read failed") + "); using safe defaults.");
+                    }
+                }
+
                 // Build & atomically save rollback snapshot before modifying anything on TV
                 List<String> plannedDisable = new ArrayList<>();
                 for (TvPersonalizePlan.DisableCandidate dc : plan.disableCandidates) {
@@ -311,11 +344,11 @@ final class TvSetupController implements TvSetupWizard.Host {
                         profile != null ? profile.model : "",
                         prevLauncherCfg,
                         hadPrevOverride,
-                        profile != null ? profile.animWindow : 1f,
-                        profile != null ? profile.animTransition : 1f,
-                        profile != null ? profile.animAnimator : 1f,
-                        profile != null ? profile.privateDnsMode : "opportunistic",
-                        profile != null ? profile.privateDnsSpecifier : "",
+                        prevAnimWindow,
+                        prevAnimTransition,
+                        prevAnimAnimator,
+                        prevDnsMode,
+                        prevDnsSpec,
                         plannedDisable,
                         prefs.getString("quick_input_name", "CCTV Viewer (NVR)"),
                         prefs.getString("quick_input_label", "CCTV"));
@@ -503,6 +536,11 @@ final class TvSetupController implements TvSetupWizard.Host {
     }
 
     @Override
+    public void onWizardClosed() {
+        cb.onWizardClosed();
+    }
+
+    @Override
     public void onWizardFinished(String tvIp, boolean launchSimpleMode) {
         if (tvIp != null && !tvIp.trim().isEmpty()) {
             activeHost = tvIp.trim();
@@ -589,6 +627,13 @@ final class TvSetupController implements TvSetupWizard.Host {
                 s.ramTotalMb, s.ramAvailMb, s.storageFreeMb, s.homePkg, apps, s.hdmiInputs,
                 parseScale(s.animWindow), parseScale(s.animTransition), parseScale(s.animAnimator),
                 s.privateDnsMode, s.privateDnsSpecifier);
+    }
+
+    private static String readLiveGlobalSetting(AdbTransport adb, String key) throws Exception {
+        AdbTransport.ShellResult sr = adb.shell("settings get global " + key);
+        if (sr == null || !sr.isOk()) return "";
+        String val = sr.output == null ? "" : sr.output.trim();
+        return "null".equalsIgnoreCase(val) ? "" : val;
     }
 
     private static float parseScale(String raw) {
