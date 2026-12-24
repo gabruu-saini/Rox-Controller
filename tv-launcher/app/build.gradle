@@ -20,8 +20,8 @@ android {
         minSdk 28
         //noinspection ExpiredTargetSdkVersion  sideloaded TV launcher, matches the TV's API level
         targetSdk 28
-        versionCode 9
-        versionName '0.9'
+        versionCode 10
+        versionName '0.10.5'
 
         // Personal settings come from launcher/personal.properties (git-ignored), so they're never
         // published. Each one is optional: empty hides the greeting name / that counter.
