@@ -269,6 +269,8 @@ public final class MainActivity extends Activity {
 
     private final StringBuilder channelBuf = new StringBuilder();
     private boolean fastwayActive;
+    private long fastwayActiveSinceMs;
+    private int manualTuneSeq;
     private boolean fastwayForceDpad;
     private boolean simpleForceDpad;
     private List<TvChannel> fastwayChannels;
@@ -2602,6 +2604,7 @@ public final class MainActivity extends Activity {
         imeDismissed = false;
         imeFalseStreak = 0;
         fastwayActive = false;
+        fastwayActiveSinceMs = 0L;
         fastwayForceDpad = false;
         simpleForceDpad = false;
         while (aiHistory.length() > 0) aiHistory.remove(0);
@@ -3131,7 +3134,10 @@ public final class MainActivity extends Activity {
         boolean changedFastway = (isFastway != fastwayActive);
         boolean newlyFastway = isFastway && !fastwayActive;
         fastwayActive = isFastway;
-        if (!isFastway) {
+        if (newlyFastway) {
+            fastwayActiveSinceMs = SystemClock.elapsedRealtime();
+        } else if (!isFastway) {
+            fastwayActiveSinceMs = 0L;
             fastwayForceDpad = false;
             simpleForceDpad = false;
             channelBuf.setLength(0);
@@ -3249,11 +3255,62 @@ public final class MainActivity extends Activity {
         updateChannelPreviews();
         main.removeCallbacks(clearChannelBuf);
         main.postDelayed(clearChannelBuf, 2800);
+        final int seq = ++manualTuneSeq;
         for (int i = 0; i < digits.length(); i++) {
-            enqueueKey(String.valueOf(digits.charAt(i)), 1);
+            final String d = String.valueOf(digits.charAt(i));
+            main.postDelayed(() -> {
+                if (seq == manualTuneSeq) enqueueKey(d, 1);
+            }, i * 180L);
         }
-        enqueueKey("ok", 1);
+        main.postDelayed(() -> {
+            if (seq == manualTuneSeq) enqueueKey("ok", 1);
+        }, digits.length() * 180L + 250L);
         toast("Ch " + ch.num + " · " + ch.name);
+    }
+
+    /**
+     * Fastway's React Native listenToKeys crashes with "Cannot read property 'name' of undefined"
+     * if any digit/OK key arrives before its ~9-12s splash video hands off to the Player route.
+     */
+    private boolean waitForFastwayPlayerReady(long launchAtMs, boolean justOpened, StringBuilder stepsLog) {
+        long deadline = launchAtMs + (justOpened ? 16_000L : 14_500L);
+        appendStep(stepsLog, "Waiting for Fastway…");
+        setAiStepStatus(stepsLog.toString());
+        try {
+            if (justOpened) {
+                long firstCheck = launchAtMs + 6_000L;
+                long waitMs = firstCheck - SystemClock.elapsedRealtime();
+                if (waitMs > 0) Thread.sleep(waitMs);
+            }
+            boolean uiSupported = true;
+            while (SystemClock.elapsedRealtime() < deadline) {
+                if (uiSupported) {
+                    TvApi.ApiResponse ui = api.uiDump();
+                    if (!ui.isOk()) {
+                        uiSupported = false;
+                    } else if (ui.json != null) {
+                        String pkg = ui.json.optString("pkg", "").toLowerCase(Locale.US);
+                        JSONArray nodes = ui.json.optJSONArray("nodes");
+                        if (pkg.contains("fastway") && nodes != null && nodes.length() > 0) {
+                            // Give Player route a beat to finish attaching currentChannel ref.
+                            Thread.sleep(450);
+                            return true;
+                        }
+                    }
+                }
+                long rem = deadline - SystemClock.elapsedRealtime();
+                if (rem <= 0) break;
+                // Without /api/ui support on older TV servers, fall back to a 12.5s splash wait.
+                if (!uiSupported && SystemClock.elapsedRealtime() >= launchAtMs + 12_500L) {
+                    return true;
+                }
+                Thread.sleep(Math.min(900L, rem));
+            }
+            return true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
     }
 
     private static final class ChRowItem {
@@ -5981,6 +6038,7 @@ public final class MainActivity extends Activity {
         String overrideReply = null;
         String nextScreenObs = null;
         boolean needRebootConfirm = false;
+        long fastwayOpenedAtMs = 0L;
         fastPool.execute(api::warmFast);
         for (int i = 0; i < plan.actions.length(); i++) {
             JSONObject a = plan.actions.optJSONObject(i);
@@ -5991,6 +6049,9 @@ public final class MainActivity extends Activity {
                     case "open_app": {
                         String app = a.optString("app");
                         TvApi.ApiResponse r = api.openApp(app);
+                        if (r.isOk() && app.toLowerCase(Locale.US).contains("fastway")) {
+                            fastwayOpenedAtMs = SystemClock.elapsedRealtime();
+                        }
                         appendStep(stepsLog, r.isOk() ? ("Opened " + app + " ✓") : (app + " failed"));
                         setAiStepStatus(stepsLog.toString());
                         if (!r.isOk()) extra.append(" (").append(r.message()).append(")");
@@ -6007,17 +6068,36 @@ public final class MainActivity extends Activity {
                     case "tune_channel": {
                         int num = a.optInt("number", -1);
                         if (num <= 0) break;
-                        if (!fastwayActive) {
+                        boolean justOpened = false;
+                        long refLaunchMs = 0L;
+                        if (fastwayOpenedAtMs > 0L) {
+                            justOpened = true;
+                            refLaunchMs = fastwayOpenedAtMs;
+                        } else if (!fastwayActive) {
                             appendStep(stepsLog, "Opening Fastway…");
                             setAiStepStatus(stepsLog.toString());
-                            api.openApp("fastway");
-                            Thread.sleep(3200);
+                            TvApi.ApiResponse openRes = api.openApp("fastway");
+                            if (!openRes.isOk()) {
+                                appendStep(stepsLog, "Fastway failed");
+                                setAiStepStatus(stepsLog.toString());
+                                extra.append(" (").append(openRes.message()).append(")");
+                                break;
+                            }
+                            justOpened = true;
+                            fastwayOpenedAtMs = SystemClock.elapsedRealtime();
+                            refLaunchMs = fastwayOpenedAtMs;
+                        } else if (fastwayActiveSinceMs > 0L && SystemClock.elapsedRealtime() - fastwayActiveSinceMs < 14_500L) {
+                            refLaunchMs = fastwayActiveSinceMs;
+                        }
+                        if (refLaunchMs > 0L && !waitForFastwayPlayerReady(refLaunchMs, justOpened, stepsLog)) {
+                            break;
                         }
                         String digits = String.valueOf(num);
                         for (int j = 0; j < digits.length(); j++) {
                             api.key(String.valueOf(digits.charAt(j)), 1);
-                            Thread.sleep(70);
+                            Thread.sleep(180);
                         }
+                        Thread.sleep(250);
                         api.key("ok", 1);
                         appendStep(stepsLog, "Ch " + digits + " ✓");
                         setAiStepStatus(stepsLog.toString());
