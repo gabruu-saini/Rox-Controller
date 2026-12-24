@@ -199,9 +199,11 @@ public final class MainActivity extends Activity {
     private TextView aiStepsText;
     private TextView aiMicLabel;
     private VoiceOrbView aiOrb;
+    private RoxAuraView rootAura;
     private RoxAuraView aiAura;
     private Dialog aiDialog;
     private boolean wokeFromEngine;
+    private long wakeBurstUntilMs;
 
     private View pairScreen;
     private EditText pairIpInput;
@@ -378,6 +380,8 @@ public final class MainActivity extends Activity {
         wakeEngine = new WakeWordEngine(this, trailing -> main.post(() -> {
             UiKit.haptic(this, hapticsEnabled, true);
             wokeFromEngine = true;
+            wakeBurstUntilMs = SystemClock.elapsedRealtime() + 560L;
+            if (rootAura != null) rootAura.setState(RoxAuraView.WAKE_BURST);
             if (trailing != null && !trailing.isEmpty()) {
                 openAiVoice(false);
                 runAiCommand(trailing);
@@ -456,6 +460,7 @@ public final class MainActivity extends Activity {
         super.onPause();
         activityResumed = false;
         if (wakeEngine != null) wakeEngine.stop();
+        if (rootAura != null) rootAura.setState(RoxAuraView.HIDDEN);
         stopInlineMic();
         main.removeCallbacks(remotePoll);
         main.removeCallbacks(nowPoll);
@@ -469,6 +474,7 @@ public final class MainActivity extends Activity {
         super.onDestroy();
         activityResumed = false;
         if (wakeEngine != null) wakeEngine.stop();
+        if (rootAura != null) rootAura.setState(RoxAuraView.HIDDEN);
         stopInlineMic();
         main.removeCallbacksAndMessages(null);
         if (tts != null) {
@@ -499,6 +505,7 @@ public final class MainActivity extends Activity {
     // ------------------------------------------------------------ root & insets
 
     private View buildRoot() {
+        FrameLayout rootFrame = new FrameLayout(this);
         LinearLayout column = new LinearLayout(this);
         column.setOrientation(LinearLayout.VERTICAL);
         column.setBackgroundColor(colors.surface);
@@ -546,7 +553,10 @@ public final class MainActivity extends Activity {
             return insets;
         });
 
-        return column;
+        rootFrame.addView(column, matchParent());
+        rootAura = new RoxAuraView(this);
+        rootFrame.addView(rootAura, matchParent());
+        return rootFrame;
     }
 
     private View buildHeader() {
@@ -2613,6 +2623,7 @@ public final class MainActivity extends Activity {
         simpleForceDpad = false;
         while (aiHistory.length() > 0) aiHistory.remove(0);
         if (wakeEngine != null) wakeEngine.stop();
+        if (rootAura != null) rootAura.setState(RoxAuraView.HIDDEN);
         stopInlineMic();
         channelBuf.setLength(0);
         updateChannelPreviews();
@@ -4724,6 +4735,10 @@ public final class MainActivity extends Activity {
     }
 
     private void updateWakeBadge(boolean listening) {
+        if (rootAura != null && (aiDialog == null || !aiDialog.isShowing())
+                && SystemClock.elapsedRealtime() >= wakeBurstUntilMs) {
+            rootAura.setState(listening ? RoxAuraView.STANDBY : RoxAuraView.HIDDEN);
+        }
         if (simpleWakeBadge == null) return;
         boolean permOk = hasAudioPerm();
         if (!permOk) {
@@ -5837,11 +5852,14 @@ public final class MainActivity extends Activity {
         });
         d.show();
         UiKit.jellyEnter(sheet, 0, 32f);
-        if (aiAura != null) aiAura.setState(launchMicImmediately ? RoxAuraView.LISTENING : RoxAuraView.THINKING);
+        boolean fromWake = wokeFromEngine;
+        if (aiAura != null) {
+            aiAura.setState(fromWake ? RoxAuraView.WAKE_BURST
+                    : (launchMicImmediately ? RoxAuraView.LISTENING : RoxAuraView.THINKING));
+        }
 
         if (launchMicImmediately) {
             // After a hands-free "Hey Rox" wake, wait ~280ms so on-device SODA finishes releasing AudioRecord.
-            boolean fromWake = wokeFromEngine;
             wokeFromEngine = false;
             if (fromWake) {
                 if (aiDialogUser != null) aiDialogUser.setText("I'm listening…");
@@ -5849,7 +5867,7 @@ public final class MainActivity extends Activity {
                 if (aiMicLabel != null) aiMicLabel.setText("Listening…");
                 main.postDelayed(() -> {
                     if (aiDialog == d && d.isShowing()) startAiMic();
-                }, 280L);
+                }, 320L);
             } else {
                 startAiMic();
             }
@@ -5983,7 +6001,20 @@ public final class MainActivity extends Activity {
         if (aiDialogUser != null) aiDialogUser.setText("You: \"" + text + "\"");
         if (aiDialogReply != null) aiDialogReply.setText("Thinking…");
         if (aiOrb != null) aiOrb.setState(VoiceOrbView.THINKING);
-        if (aiAura != null) aiAura.setState(RoxAuraView.THINKING);
+        if (aiAura != null) {
+            long remBurst = wakeBurstUntilMs - SystemClock.elapsedRealtime();
+            if (remBurst > 0L) {
+                aiAura.setState(RoxAuraView.WAKE_BURST);
+                final RoxAuraView auraRef = aiAura;
+                main.postDelayed(() -> {
+                    if (aiAura == auraRef && auraRef.getState() == RoxAuraView.WAKE_BURST) {
+                        auraRef.setState(RoxAuraView.THINKING);
+                    }
+                }, remBurst);
+            } else {
+                aiAura.setState(RoxAuraView.THINKING);
+            }
+        }
         setAiStepStatus("");
 
         ensureChannelsLoaded();
@@ -6032,7 +6063,17 @@ public final class MainActivity extends Activity {
             final String langToSpeak = finalLang;
             main.post(() -> {
                 if (aiOrb != null) aiOrb.setState(VoiceOrbView.DONE);
-                if (aiAura != null) aiAura.setState(RoxAuraView.DONE);
+                long remBurst = wakeBurstUntilMs - SystemClock.elapsedRealtime();
+                if (aiAura != null) {
+                    if (remBurst > 0L) {
+                        final RoxAuraView auraRef = aiAura;
+                        main.postDelayed(() -> {
+                            if (aiAura == auraRef) auraRef.setState(RoxAuraView.DONE);
+                        }, remBurst);
+                    } else {
+                        aiAura.setState(RoxAuraView.DONE);
+                    }
+                }
                 if (aiDialogReply != null) {
                     aiDialogReply.setText(replyToShow);
                     UiKit.jellyPop(aiDialogReply, 0.96f, 0.96f, 240);

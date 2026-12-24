@@ -19,16 +19,25 @@ import android.view.animation.PathInterpolator;
  * Full-screen edge-aura wake animation for Rox Controller (inspired by Android's edge glow,
  * styled in Rox's own warm coral / amber / ivory / electric-sky palette).
  *
+ * States:
+ * - HIDDEN: invisible, zero animations
+ * - STANDBY: whisper-subtle breathing bottom edge hairline while hands-free "Hey Rox" is armed
+ * - WAKE_BURST: energetic bottom-to-top edge sweep on wake-word trigger so you know instantly Rox woke up
+ * - LISTENING: rotating perimeter glow + 3 translucent voice-reactive silk waves
+ * - THINKING: faster perimeter comet sweep + calmer bottom ribbon
+ * - DONE: warm settle pulse fading smoothly out to HIDDEN
+ *
  * Pure GPU-accelerated strokes & translucent wave fills (no BlurMaskFilter software fallback).
  * Respects reduced-motion settings automatically.
  */
 final class RoxAuraView extends View {
     static final int HIDDEN = 0;
-    static final int LISTENING = 1;
-    static final int THINKING = 2;
-    static final int DONE = 3;
+    static final int STANDBY = 1;
+    static final int WAKE_BURST = 2;
+    static final int LISTENING = 3;
+    static final int THINKING = 4;
+    static final int DONE = 5;
 
-    // Distinct Rox brand spectrum (coral LED + warm amber + soft ivory + crisp sky)
     private static final int[] AURA_COLORS = {
         0xFFFF4B3A, // Rox Coral
         0xFFFF9E3D, // Warm Amber
@@ -49,9 +58,11 @@ final class RoxAuraView extends View {
     private final Paint outerGlowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint midGlowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint coreRimPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint standbyPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint[] wavePaints = new Paint[3];
 
     private SweepGradient sweepShader;
+    private LinearGradient standbyShader;
     private LinearGradient waveShaderBack;
     private LinearGradient waveShaderMid;
     private LinearGradient waveShaderFront;
@@ -60,8 +71,10 @@ final class RoxAuraView extends View {
 
     private int state = HIDDEN;
     private float intensity;
+    private float burstProgress; // 0..1 bottom-to-top rise on WAKE_BURST
     private float angleDeg;
     private float wavePhase;
+    private float standbyPhase;
     private float rmsTarget;
     private float rmsSmooth;
     private boolean reduced;
@@ -81,6 +94,7 @@ final class RoxAuraView extends View {
         outerGlowPaint.setStyle(Paint.Style.STROKE);
         midGlowPaint.setStyle(Paint.Style.STROKE);
         coreRimPaint.setStyle(Paint.Style.STROKE);
+        standbyPaint.setStyle(Paint.Style.FILL);
 
         for (int i = 0; i < 3; i++) {
             wavePaints[i] = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -88,9 +102,13 @@ final class RoxAuraView extends View {
         }
     }
 
+    int getState() {
+        return state;
+    }
+
     void setState(int newState) {
         reduced = UiKit.motionReduced(getContext());
-        if (state == newState && newState != HIDDEN) return;
+        if (state == newState && newState != HIDDEN && newState != WAKE_BURST) return;
         state = newState;
 
         if (fadeAnim != null) {
@@ -101,18 +119,57 @@ final class RoxAuraView extends View {
         if (newState == HIDDEN) {
             stopSpin();
             intensity = 0f;
+            burstProgress = 0f;
+            setScaleX(1f);
+            setScaleY(1f);
             setVisibility(GONE);
             return;
         }
 
         setVisibility(VISIBLE);
-        if (newState == LISTENING || newState == THINKING) {
+        if (newState == STANDBY) {
+            burstProgress = 0f;
+            setScaleX(1f);
+            setScaleY(1f);
+            intensity = 1f;
+            if (!reduced) startSpin();
+            else stopSpin();
+            invalidate();
+            return;
+        }
+
+        if (newState == WAKE_BURST) {
             startSpin();
-            float startVal = Math.max(intensity, 0.02f);
+            burstProgress = 0f;
+            float startVal = Math.max(intensity, 0.2f);
+            setScaleX(reduced ? 1f : 0.985f);
+            setScaleY(reduced ? 1f : 0.985f);
+            fadeAnim = ValueAnimator.ofFloat(0f, 1f);
+            fadeAnim.setDuration(reduced ? 200L : 420L);
+            fadeAnim.setInterpolator(EASE_OUT);
+            fadeAnim.addUpdateListener(a -> {
+                float t = (float) a.getAnimatedValue();
+                burstProgress = t;
+                intensity = Math.min(1f, startVal + (1f - startVal) * Math.min(1f, t * 1.4f));
+                if (!reduced) {
+                    float s = 0.985f + 0.015f * t;
+                    setScaleX(s);
+                    setScaleY(s);
+                }
+                invalidate();
+            });
+            fadeAnim.start();
+            return;
+        }
+
+        if (newState == LISTENING || newState == THINKING) {
+            burstProgress = 1f;
+            startSpin();
+            float startVal = Math.max(intensity, 0.05f);
             setScaleX(reduced ? 1f : 0.985f + 0.015f * startVal);
             setScaleY(reduced ? 1f : 0.985f + 0.015f * startVal);
             fadeAnim = ValueAnimator.ofFloat(startVal, 1f);
-            fadeAnim.setDuration(reduced ? 180L : 320L);
+            fadeAnim.setDuration(reduced ? 180L : 300L);
             fadeAnim.setInterpolator(EASE_OUT);
             fadeAnim.addUpdateListener(a -> {
                 intensity = (float) a.getAnimatedValue();
@@ -125,10 +182,9 @@ final class RoxAuraView extends View {
             });
             fadeAnim.start();
         } else if (newState == DONE) {
-            // Warm settle pulse then ease cleanly out to GONE (zero lingering GPU draw).
-            final float startVal = Math.max(intensity, 0.65f);
+            final float startVal = Math.max(intensity, 0.72f);
             fadeAnim = ValueAnimator.ofFloat(1f, 0f);
-            fadeAnim.setDuration(reduced ? 200L : 460L);
+            fadeAnim.setDuration(reduced ? 200L : 520L);
             fadeAnim.setInterpolator(EASE_OUT);
             fadeAnim.addUpdateListener(a -> {
                 float rem = (float) a.getAnimatedValue();
@@ -142,6 +198,7 @@ final class RoxAuraView extends View {
                 if (rem <= 0.001f) {
                     stopSpin();
                     state = HIDDEN;
+                    burstProgress = 0f;
                     setScaleX(1f);
                     setScaleY(1f);
                     setVisibility(GONE);
@@ -172,11 +229,12 @@ final class RoxAuraView extends View {
                 float df = frac - lastFrac;
                 if (df < 0f) df += 1f;
                 lastFrac = frac;
-                float speed = (state == THINKING) ? 2.15f : 1.0f;
+                float speed = (state == THINKING || state == WAKE_BURST) ? 2.25f : (state == STANDBY ? 0.5f : 1.0f);
                 angleDeg = (angleDeg + df * 360f * speed) % 360f;
-                wavePhase = (float) ((wavePhase + df * Math.PI * 2.0 * (state == THINKING ? 2.6 : 1.5)) % (Math.PI * 2.0));
-                float target = (state == LISTENING) ? rmsTarget : 0.12f;
-                rmsSmooth += (target - rmsSmooth) * 0.22f;
+                standbyPhase = (float) ((standbyPhase + df * Math.PI * 2.0) % (Math.PI * 2.0));
+                wavePhase = (float) ((wavePhase + df * Math.PI * 2.0 * (state == THINKING ? 2.6 : 1.6)) % (Math.PI * 2.0));
+                float target = (state == LISTENING) ? rmsTarget : (state == WAKE_BURST ? 0.65f : 0.14f);
+                rmsSmooth += (target - rmsSmooth) * 0.24f;
                 invalidate();
             }
         });
@@ -201,6 +259,11 @@ final class RoxAuraView extends View {
         midGlowPaint.setShader(sweepShader);
         coreRimPaint.setShader(sweepShader);
 
+        standbyShader = new LinearGradient(0f, h, w, h,
+                new int[]{0x00FF4B3A, 0x80FF4B3A, 0x99FF9E3D, 0x704F9EFF, 0x004F9EFF},
+                new float[]{0f, 0.25f, 0.5f, 0.75f, 1f}, Shader.TileMode.CLAMP);
+        standbyPaint.setShader(standbyShader);
+
         waveShaderBack = new LinearGradient(0f, h, w, h,
                 new int[]{0x52FF4B3A, 0x45FF9E3D, 0x4A4F9EFF}, new float[]{0f, 0.5f, 1f}, Shader.TileMode.CLAMP);
         waveShaderMid = new LinearGradient(0f, h, w, h,
@@ -219,10 +282,19 @@ final class RoxAuraView extends View {
         if (w <= 0 || h <= 0 || intensity <= 0.005f) return;
 
         ensureShaders(w, h);
-        float corner = 40f * dp;
 
+        if (state == STANDBY) {
+            float breath = reduced ? 0.55f : (float) (0.35 + 0.65 * (0.5 + 0.5 * Math.sin(standbyPhase * 1.4)));
+            float barH = (2.6f + breath * 1.4f) * dp;
+            standbyPaint.setAlpha(Math.round(70f + breath * 95f));
+            frameRect.set(w * 0.16f, h - barH - 2f * dp, w * 0.84f, h - 1.5f * dp);
+            cv.drawRoundRect(frameRect, barH, barH, standbyPaint);
+            return;
+        }
+
+        float corner = 40f * dp;
         if (reduced) {
-            int alpha = Math.round(intensity * 130f);
+            int alpha = Math.round(intensity * 145f);
             outerGlowPaint.setShader(null);
             outerGlowPaint.setColor(Color.argb(alpha / 3, 255, 75, 58));
             outerGlowPaint.setStrokeWidth(16f * dp);
@@ -236,34 +308,44 @@ final class RoxAuraView extends View {
             return;
         }
 
-        // Rotate perimeter gradient smoothly around screen center
         gradMatrix.setRotate(angleDeg, w / 2f, h / 2f);
         sweepShader.setLocalMatrix(gradMatrix);
         outerGlowPaint.setShader(sweepShader);
         midGlowPaint.setShader(sweepShader);
         coreRimPaint.setShader(sweepShader);
 
-        float amp = (state == LISTENING) ? Math.max(rmsSmooth, 0.14f) : 0.16f;
-        float glowBoost = 1f + amp * 0.42f;
+        float amp = (state == LISTENING) ? Math.max(rmsSmooth, 0.14f)
+                : (state == WAKE_BURST ? (0.45f + 0.55f * (float) Math.sin(burstProgress * Math.PI)) : 0.16f);
+        float glowBoost = 1f + amp * 0.48f;
 
-        // 3 layered edge strokes (outer bloom -> mid halo -> crisp glass rim)
-        outerGlowPaint.setAlpha(Math.round(intensity * 62f));
+        // During WAKE_BURST, sweep the edge glow rapidly upward from bottom glass edge to top corners
+        boolean clipping = (state == WAKE_BURST && burstProgress < 0.99f);
+        if (clipping) {
+            cv.save();
+            float topY = h * (1f - burstProgress);
+            cv.clipRect(0f, topY, w, h);
+        }
+
+        outerGlowPaint.setAlpha(Math.round(intensity * (state == WAKE_BURST ? 95f : 66f)));
         outerGlowPaint.setStrokeWidth(26f * dp * glowBoost);
         frameRect.set(3f * dp, 3f * dp, w - 3f * dp, h - 3f * dp);
         cv.drawRoundRect(frameRect, corner, corner, outerGlowPaint);
 
-        midGlowPaint.setAlpha(Math.round(intensity * 112f));
+        midGlowPaint.setAlpha(Math.round(intensity * (state == WAKE_BURST ? 150f : 118f)));
         midGlowPaint.setStrokeWidth(10f * dp * glowBoost);
         frameRect.set(2f * dp, 2f * dp, w - 2f * dp, h - 2f * dp);
         cv.drawRoundRect(frameRect, corner, corner, midGlowPaint);
 
-        coreRimPaint.setAlpha(Math.round(intensity * 215f));
-        coreRimPaint.setStrokeWidth(2.8f * dp);
+        coreRimPaint.setAlpha(Math.round(intensity * 230f));
+        coreRimPaint.setStrokeWidth((state == WAKE_BURST ? 3.8f : 2.8f) * dp);
         frameRect.set(1.5f * dp, 1.5f * dp, w - 1.5f * dp, h - 1.5f * dp);
         cv.drawRoundRect(frameRect, corner, corner, coreRimPaint);
 
-        // Bottom harmonic voice silk ribbon (3 phase-offset waves reacting to mic RMS, kept translucent above buttons)
-        float baseHeight = (state == THINKING ? 20f : (24f + amp * 34f)) * dp * intensity;
+        if (clipping) {
+            cv.restore();
+        }
+
+        float baseHeight = (state == THINKING ? 20f : (24f + amp * 36f)) * dp * intensity;
         drawWave(cv, w, h, baseHeight * 1.15f, 12f * dp * (0.45f + amp), 1.4f, wavePhase, wavePaints[0], Math.round(intensity * 95f));
         drawWave(cv, w, h, baseHeight * 0.85f, 9f * dp * (0.5f + amp), 2.1f, wavePhase + 1.8f, wavePaints[1], Math.round(intensity * 115f));
         drawWave(cv, w, h, baseHeight * 0.55f, 6f * dp * (0.55f + amp), 2.8f, -wavePhase * 1.25f + 0.7f, wavePaints[2], Math.round(intensity * 135f));
@@ -277,7 +359,6 @@ final class RoxAuraView extends View {
         for (int i = 0; i <= steps; i++) {
             float t = i / (float) steps;
             float x = t * w;
-            // Arch highest in the center, tapering smoothly into the rounded bottom corners
             float env = (float) Math.sin(t * Math.PI);
             float osc = (float) Math.sin(t * Math.PI * 2.0 * freq + phase);
             float y = h - (height * (0.35f + 0.65f * env) + ripple * env * osc);

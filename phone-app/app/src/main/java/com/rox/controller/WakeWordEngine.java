@@ -28,7 +28,7 @@ final class WakeWordEngine {
 
     private static final String TAG = "RoxWake";
     private static final Pattern WAKE_PATTERN = Pattern.compile(
-            "\\b(?:hey|oye|oy|hi|ok|okay|aye|oi|hei|oh|eh|hello)\\s+(?:rox|rocks|roks|roxy|roxie|roxx|rax|rux|brox|roksie|rock|rocs|rochs|roxz|roxas|racks|roxs)\\b[,\\s]*(.*)$",
+            "\\b(?:(?:hey|oye|oy|hi|ok|okay|aye|oi|hei|oh|eh|hello|hay|ae|he)\\s+(?:rox|rocks|roks|roxy|roxie|roxx|rax|rux|brox|roksie|rock|rocs|rochs|roxz|roxas|racks|roxs|roxen|roxin)|heyrox|oyerox|hirox|oyrox|herox|arox)\\b[,\\s]*(.*)$",
             Pattern.CASE_INSENSITIVE
     );
 
