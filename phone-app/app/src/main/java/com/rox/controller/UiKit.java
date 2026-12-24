@@ -365,9 +365,11 @@ final class UiKit {
         static final String HOME = "home";
         static final String MENU = "menu";
         static final String REW = "rew";
+        static final String PREV = "prev";
         static final String PLAY = "play";
         static final String PAUSE = "pause";
         static final String PLAYPAUSE = "playpause";
+        static final String NEXT = "next";
         static final String FWD = "fwd";
         static final String VOLDOWN = "voldown";
         static final String MUTE = "mute";
@@ -452,6 +454,22 @@ final class UiKit {
                     cv.drawLine(4.5f * u, 7 * u, 19.5f * u, 7 * u, stroke);
                     cv.drawLine(4.5f * u, 12 * u, 19.5f * u, 12 * u, stroke);
                     cv.drawLine(4.5f * u, 17 * u, 19.5f * u, 17 * u, stroke);
+                    break;
+                case PREV:
+                    cv.drawRoundRect(new RectF(5.2f * u, 6 * u, 7.6f * u, 18 * u), 0.9f * u, 0.9f * u, fill);
+                    p.moveTo(18.5f * u, 6 * u);
+                    p.lineTo(9.2f * u, 12 * u);
+                    p.lineTo(18.5f * u, 18 * u);
+                    p.close();
+                    cv.drawPath(p, fill);
+                    break;
+                case NEXT:
+                    p.moveTo(5.5f * u, 6 * u);
+                    p.lineTo(14.8f * u, 12 * u);
+                    p.lineTo(5.5f * u, 18 * u);
+                    p.close();
+                    cv.drawPath(p, fill);
+                    cv.drawRoundRect(new RectF(16.4f * u, 6 * u, 18.8f * u, 18 * u), 0.9f * u, 0.9f * u, fill);
                     break;
                 case PLAY:
                     p.moveTo(7 * u, 5.2f * u);

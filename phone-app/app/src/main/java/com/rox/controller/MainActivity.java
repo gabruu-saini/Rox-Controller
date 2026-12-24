@@ -222,11 +222,9 @@ public final class MainActivity extends Activity {
     private ScrollView moreTab;
 
     private TextView remoteMsg;
-    private LinearLayout nowBar;
-    private TextView nowTitle;
-    private TextView nowSub;
-    private FrameLayout nowPlayBtn;
-    private UiKit.IconView nowPlayIcon;
+    private NowPlayingCard fullNowCard;
+    private NowPlayingCard simpleNowCard;
+    private String lastNowTitle = "";
 
     private TrackpadView trackpadView;
     private DpadView dpadView;
@@ -427,7 +425,7 @@ public final class MainActivity extends Activity {
             selectTab(currentTab);
             fastPool.execute(api::warmFast);
             loadState();
-            if (!simpleMode && TAB_REMOTE.equals(currentTab)) loadNowPlaying();
+            if (simpleMode || TAB_REMOTE.equals(currentTab)) loadNowPlaying();
             if (!simpleMode && TAB_MORE.equals(currentTab)) loadHealth();
             loadImeState();
         }
@@ -447,10 +445,14 @@ public final class MainActivity extends Activity {
         if (!api.getToken().isEmpty()) {
             fastPool.execute(api::warmFast);
             loadState();
-            if (!simpleMode && TAB_REMOTE.equals(currentTab)) {
+            if (simpleMode) {
+                loadNowPlaying();
+                if (simpleNowCard != null) simpleNowCard.resumeAnimationsIfNeeded();
+            } else if (TAB_REMOTE.equals(currentTab)) {
                 checkRemote();
                 loadNowPlaying();
-            } else if (!simpleMode && TAB_MORE.equals(currentTab)) {
+                if (fullNowCard != null) fullNowCard.resumeAnimationsIfNeeded();
+            } else if (TAB_MORE.equals(currentTab)) {
                 loadHealth();
             }
             loadImeState();
@@ -464,6 +466,8 @@ public final class MainActivity extends Activity {
         activityResumed = false;
         if (wakeEngine != null) wakeEngine.stop();
         if (rootAura != null) rootAura.setState(RoxAuraView.HIDDEN);
+        if (fullNowCard != null) fullNowCard.pauseAnimations();
+        if (simpleNowCard != null) simpleNowCard.pauseAnimations();
         stopInlineMic();
         main.removeCallbacks(remotePoll);
         main.removeCallbacks(nowPoll);
@@ -478,6 +482,8 @@ public final class MainActivity extends Activity {
         activityResumed = false;
         if (wakeEngine != null) wakeEngine.stop();
         if (rootAura != null) rootAura.setState(RoxAuraView.HIDDEN);
+        if (fullNowCard != null) fullNowCard.pauseAnimations();
+        if (simpleNowCard != null) simpleNowCard.pauseAnimations();
         stopInlineMic();
         main.removeCallbacksAndMessages(null);
         if (tts != null) {
@@ -821,26 +827,12 @@ public final class MainActivity extends Activity {
         root.setPadding(dp(16), dp(4), dp(16), dp(16));
         root.setVisibility(View.GONE);
 
-        // Giant friendly Voice AI button right at the top of Simple Mode
-        LinearLayout askTvBtn = new LinearLayout(this);
-        askTvBtn.setOrientation(LinearLayout.HORIZONTAL);
-        askTvBtn.setGravity(Gravity.CENTER);
-        askTvBtn.setBackground(UiKit.ripple(this, colors.primary, 24, 0x26FFFFFF));
-        askTvBtn.addView(new UiKit.IconView(this, UiKit.IconView.MIC, colors.onPrimary),
-                new LinearLayout.LayoutParams(dp(22), dp(22)));
-        TextView askLbl = new TextView(this);
-        askLbl.setText("Speak to TV");
-        askLbl.setTextColor(colors.onPrimary);
-        askLbl.setTextSize(17.5f);
-        askLbl.setTypeface(UiKit.sansBold());
-        askLbl.setPadding(dp(10), 0, 0, 0);
-        askTvBtn.addView(askLbl);
-        askTvBtn.setOnClickListener(v -> openAiVoice(true));
-        UiKit.attachExpressivePress(askTvBtn);
-        LinearLayout.LayoutParams askLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(54));
-        askLp.bottomMargin = dp(10);
-        root.addView(askTvBtn, askLp);
+        // Upgraded Now Playing bar replaces "Speak to TV" (tapping card when idle or inline Mic icon opens Rox)
+        simpleNowCard = createNowPlayingCard(true, true);
+        LinearLayout.LayoutParams sncLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sncLp.bottomMargin = dp(10);
+        root.addView(simpleNowCard, sncLp);
 
         // 2×3 giant, unmistakable labeled app/input buttons for effortless use
         GridLayout quick = new GridLayout(this);
@@ -982,63 +974,12 @@ public final class MainActivity extends Activity {
         msgLp.bottomMargin = dp(8);
         root.addView(remoteMsg, msgLp);
 
-        // Now Playing bar (auto-shown when TV reports active media session)
-        nowBar = new LinearLayout(this);
-        nowBar.setOrientation(LinearLayout.HORIZONTAL);
-        nowBar.setGravity(Gravity.CENTER_VERTICAL);
-        nowBar.setBackground(UiKit.shape(this, colors.surfaceContainer, 20));
-        nowBar.setPadding(dp(12), dp(8), dp(8), dp(8));
-        nowBar.setVisibility(View.GONE);
-
-        FrameLayout npBadge = new FrameLayout(this);
-        npBadge.setBackground(UiKit.shape(this, colors.primaryContainer, 12));
-        npBadge.addView(new UiKit.IconView(this, UiKit.IconView.PLAY, colors.onPrimaryContainer),
-                new FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER));
-        LinearLayout.LayoutParams nbLp = new LinearLayout.LayoutParams(dp(34), dp(34));
-        nbLp.rightMargin = dp(10);
-        nowBar.addView(npBadge, nbLp);
-
-        LinearLayout npText = new LinearLayout(this);
-        npText.setOrientation(LinearLayout.VERTICAL);
-        nowTitle = new TextView(this);
-        nowTitle.setTextColor(colors.onSurface);
-        nowTitle.setTextSize(13.5f);
-        nowTitle.setTypeface(UiKit.sansMedium());
-        nowTitle.setSingleLine(true);
-        nowTitle.setEllipsize(TextUtils.TruncateAt.MARQUEE);
-        nowTitle.setMarqueeRepeatLimit(-1);
-        nowTitle.setSelected(true);
-        nowSub = new TextView(this);
-        nowSub.setTextColor(colors.onSurfaceVariant);
-        nowSub.setTextSize(11.5f);
-        nowSub.setSingleLine(true);
-        nowSub.setEllipsize(TextUtils.TruncateAt.END);
-        npText.addView(nowTitle);
-        npText.addView(nowSub);
-        nowBar.addView(npText, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        nowPlayBtn = new FrameLayout(this);
-        nowPlayBtn.setBackground(UiKit.ripple(this, colors.secondaryContainer, 18, 0x26FFFFFF));
-        nowPlayIcon = new UiKit.IconView(this, UiKit.IconView.PAUSE, colors.onSecondaryContainer);
-        nowPlayBtn.addView(nowPlayIcon, new FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER));
-        nowPlayBtn.setOnClickListener(v -> {
-            pressKey("playpause", true);
-            nowIsPlaying = !nowIsPlaying;
-            nowPlayIcon.setIconAndTint(nowIsPlaying ? UiKit.IconView.PAUSE : UiKit.IconView.PLAY,
-                    nowIsPlaying ? colors.onPrimaryContainer : colors.onSecondaryContainer);
-            nowPlayBtn.setBackground(UiKit.ripple(this,
-                    nowIsPlaying ? colors.primaryContainer : colors.surfaceHigh, 18, 0x26FFFFFF));
-            UiKit.jellyPop(nowPlayBtn, 0.85f, 0.85f, 320);
-        });
-        UiKit.attachExpressivePress(nowPlayBtn);
-        LinearLayout.LayoutParams npbLp = new LinearLayout.LayoutParams(dp(36), dp(36));
-        npbLp.leftMargin = dp(8);
-        nowBar.addView(nowPlayBtn, npbLp);
-
+        // Upgraded Now Playing bar (auto-shown when TV reports active media session)
+        fullNowCard = createNowPlayingCard(false, false);
         LinearLayout.LayoutParams nowLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         nowLp.bottomMargin = dp(8);
-        root.addView(nowBar, nowLp);
+        root.addView(fullNowCard, nowLp);
 
         // M3 Expressive sliding pill segmented control (Trackpad | D-Pad | Mouse)
         remoteSeg = new SlidingSegView(
@@ -2472,7 +2413,7 @@ public final class MainActivity extends Activity {
             showAppShell();
             if (on) {
                 main.removeCallbacks(remotePoll);
-                main.removeCallbacks(nowPoll);
+                loadNowPlaying();
                 UiKit.jellyEnter(simpleScreen, 0, 14f);
             } else {
                 selectTab(currentTab);
@@ -2661,6 +2602,8 @@ public final class MainActivity extends Activity {
         while (aiHistory.length() > 0) aiHistory.remove(0);
         if (wakeEngine != null) wakeEngine.stop();
         if (rootAura != null) rootAura.setState(RoxAuraView.HIDDEN);
+        if (fullNowCard != null) fullNowCard.pauseAnimations();
+        if (simpleNowCard != null) simpleNowCard.pauseAnimations();
         stopInlineMic();
         channelBuf.setLength(0);
         updateChannelPreviews();
@@ -4017,9 +3960,40 @@ public final class MainActivity extends Activity {
                 .show();
     }
 
+    private NowPlayingCard createNowPlayingCard(boolean alwaysShowIdle, boolean showInlineMic) {
+        return new NowPlayingCard(this, colors, alwaysShowIdle, showInlineMic, new NowPlayingCard.Listener() {
+            @Override public void onPlayPause() {
+                pressKey("playpause", true);
+                nowIsPlaying = !nowIsPlaying;
+                main.removeCallbacks(nowPoll);
+                main.postDelayed(nowPoll, 900);
+            }
+            @Override public void onPrev() {
+                pressKey("prev", true);
+                main.removeCallbacks(nowPoll);
+                main.postDelayed(nowPoll, 700);
+            }
+            @Override public void onNext() {
+                pressKey("next", true);
+                main.removeCallbacks(nowPoll);
+                main.postDelayed(nowPoll, 700);
+            }
+            @Override public void onCardTap(boolean active, String pkg, String appLabel) {
+                if (active && pkg != null && !pkg.isEmpty()) {
+                    openQuickApp(pkg, appLabel.isEmpty() ? pkg : appLabel);
+                } else {
+                    openAiVoice(true);
+                }
+            }
+            @Override public void onMicTap() {
+                openAiVoice(true);
+            }
+        });
+    }
+
     private void loadNowPlaying() {
         main.removeCallbacks(nowPoll);
-        if (api.getToken().isEmpty() || simpleMode || !TAB_REMOTE.equals(currentTab)) return;
+        if (api.getToken().isEmpty() || (!simpleMode && !TAB_REMOTE.equals(currentTab))) return;
         netPool.execute(() -> {
             TvApi.ApiResponse r = api.nowPlaying();
             main.post(() -> {
@@ -4030,25 +4004,17 @@ public final class MainActivity extends Activity {
                 if (r.isOk() && r.json != null) {
                     applyVolumeState(r.json);
                     boolean active = r.json.optBoolean("active", false);
-                    if (active) {
-                        nowIsPlaying = r.json.optBoolean("playing", false);
-                        String title = r.json.optString("title", "");
-                        String app = r.json.optString("app", "");
-                        String artist = r.json.optString("artist", "");
-                        nowTitle.setText(title);
-                        String sub = artist.isEmpty() ? app : (app.isEmpty() ? artist : app + " · " + artist);
-                        nowSub.setText(sub);
-                        nowSub.setVisibility(sub.isEmpty() ? View.GONE : View.VISIBLE);
-                        nowPlayIcon.setIconAndTint(nowIsPlaying ? UiKit.IconView.PAUSE : UiKit.IconView.PLAY,
-                                nowIsPlaying ? colors.onPrimaryContainer : colors.onSecondaryContainer);
-                        nowPlayBtn.setBackground(UiKit.ripple(this,
-                                nowIsPlaying ? colors.primaryContainer : colors.surfaceHigh, 18, 0x26FFFFFF));
-                        nowBar.setVisibility(View.VISIBLE);
-                    } else {
-                        nowBar.setVisibility(View.GONE);
-                    }
+                    boolean playing = r.json.optBoolean("playing", false);
+                    String pkg = r.json.optString("pkg", "");
+                    String app = r.json.optString("app", "");
+                    String title = r.json.optString("title", "");
+                    String artist = r.json.optString("artist", "");
+                    nowIsPlaying = active && playing;
+                    lastNowTitle = active ? title : "";
+                    if (fullNowCard != null) fullNowCard.updateState(active, playing, pkg, app, title, artist);
+                    if (simpleNowCard != null) simpleNowCard.updateState(active, playing, pkg, app, title, artist);
                 }
-                if (!simpleMode && TAB_REMOTE.equals(currentTab) && !api.getToken().isEmpty()) {
+                if ((simpleMode || TAB_REMOTE.equals(currentTab)) && !api.getToken().isEmpty()) {
                     main.postDelayed(nowPoll, 3000);
                 }
             });
@@ -6062,7 +6028,7 @@ public final class MainActivity extends Activity {
         final boolean fwSnapshot = fastwayActive;
         final String fgSnapshot = currentFgPkg == null ? "" : currentFgPkg;
         final boolean spSnapshot = fgSnapshot.toLowerCase(Locale.US).contains("spotify");
-        final String nowTxt = nowTitle != null && nowTitle.getText() != null ? nowTitle.getText().toString() : "";
+        final String nowTxt = lastNowTitle == null ? "" : lastNowTitle;
         final String stateSummary = "vol=" + (lastVol >= 0 ? lastVol : "?") + "/" + volMax
                 + ", muted=" + lastMuted + ", fastway=" + fwSnapshot + ", spotify=" + spSnapshot
                 + (fgSnapshot.isEmpty() ? "" : ", fg=" + fgSnapshot)
