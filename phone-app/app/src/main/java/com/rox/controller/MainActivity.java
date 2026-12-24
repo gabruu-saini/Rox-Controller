@@ -381,8 +381,9 @@ public final class MainActivity extends Activity {
         netPool.execute(this::ensureChannelsLoaded);
         wakeEngine = new WakeWordEngine(this, trailing -> main.post(() -> {
             UiKit.haptic(this, hapticsEnabled, true);
+            main.postDelayed(() -> UiKit.haptic(this, hapticsEnabled, false), 95L);
             wokeFromEngine = true;
-            wakeBurstUntilMs = SystemClock.elapsedRealtime() + 560L;
+            wakeBurstUntilMs = SystemClock.elapsedRealtime() + 700L;
             if (rootAura != null) rootAura.setState(RoxAuraView.WAKE_BURST);
             if (trailing != null && !trailing.isEmpty()) {
                 openAiVoice(false);
