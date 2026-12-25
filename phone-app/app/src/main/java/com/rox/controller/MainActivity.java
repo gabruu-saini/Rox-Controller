@@ -215,6 +215,10 @@ public final class MainActivity extends Activity {
     private NowPlayingCard fullNowCard;
     private NowPlayingCard simpleNowCard;
     private String lastNowTitle = "";
+    private String lastNowArtist = "";
+    private String lastNowApp = "";
+    private boolean nowBuffering;
+    private long sleepTimerEndMs;
 
     private TrackpadView trackpadView;
     private DpadView dpadView;
@@ -4020,12 +4024,16 @@ public final class MainActivity extends Activity {
                     applyVolumeState(r.json);
                     boolean active = r.json.optBoolean("active", false);
                     boolean playing = r.json.optBoolean("playing", false);
+                    boolean buffering = r.json.optBoolean("buffering", false);
                     String pkg = r.json.optString("pkg", "");
                     String app = r.json.optString("app", "");
                     String title = r.json.optString("title", "");
                     String artist = r.json.optString("artist", "");
                     nowIsPlaying = active && playing;
+                    nowBuffering = active && buffering;
                     lastNowTitle = active ? title : "";
+                    lastNowArtist = active ? artist : "";
+                    lastNowApp = active ? app : "";
                     if (fullNowCard != null) fullNowCard.updateState(active, playing, pkg, app, title, artist);
                     if (simpleNowCard != null) simpleNowCard.updateState(active, playing, pkg, app, title, artist);
                 }
@@ -5518,7 +5526,8 @@ public final class MainActivity extends Activity {
                 });
                 Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
                 intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
-                intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag());
+                String voiceLocale = AiAssistant.speechLocaleForVoiceLang(prefs.getString("voice_lang", "en"));
+                intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, voiceLocale);
                 intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
                 intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
                 inlineSr.startListening(intent);
@@ -5530,7 +5539,7 @@ public final class MainActivity extends Activity {
         try {
             Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
             i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
-            i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault());
+            i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, AiAssistant.speechLocaleForVoiceLang(prefs.getString("voice_lang", "en")));
             i.putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak a TV command (English / हिंदी / ਪੰਜਾਬੀ)");
             startActivityForResult(i, REQ_VOICE_AI);
         } catch (Exception e) {
@@ -5550,13 +5559,87 @@ public final class MainActivity extends Activity {
         });
     }
 
-    private void appendAiHistory(String userText, String replyText) {
+    private void appendAiHistory(String userText, String replyText, String actionTrace) {
+        AiAssistant.appendHistoryEntry(aiHistory, userText, replyText, actionTrace);
+    }
+
+    private AiAssistant.TvContext buildTvContext(String stateSummary, boolean hasFastway, boolean fwOpen, boolean spOpen) {
+        List<AiAssistant.AppRef> apps = new ArrayList<>();
+        if (cachedApps != null) {
+            for (int i = 0; i < cachedApps.length() && apps.size() < 30; i++) {
+                JSONObject o = cachedApps.optJSONObject(i);
+                if (o == null) continue;
+                String pkg = o.optString("pkg", "").trim();
+                String label = o.optString("label", "").trim();
+                if (!pkg.isEmpty() || !label.isEmpty()) {
+                    apps.add(new AiAssistant.AppRef(label, pkg));
+                }
+            }
+        }
+        List<String> inputs = new ArrayList<>();
+        if (cachedInputs != null) {
+            for (int i = 0; i < cachedInputs.length() && inputs.size() < 12; i++) {
+                JSONObject o = cachedInputs.optJSONObject(i);
+                if (o == null) continue;
+                String label = o.optString("label", "").trim();
+                if (!label.isEmpty()) inputs.add(label);
+            }
+        }
+        return new AiAssistant.TvContext(apps, inputs, hasFastway, fwOpen, spOpen, stateSummary);
+    }
+
+    private boolean hasFastwayInstalled() {
+        if (cachedApps == null) return false;
+        for (int i = 0; i < cachedApps.length(); i++) {
+            JSONObject o = cachedApps.optJSONObject(i);
+            if (o == null) continue;
+            String pkg = o.optString("pkg", "").toLowerCase(Locale.US);
+            String label = o.optString("label", "").toLowerCase(Locale.US);
+            if (pkg.contains("fastway") || label.contains("fastway")) return true;
+        }
+        return false;
+    }
+
+    private String formatLiveStateSummary(boolean fwSnapshot, boolean spSnapshot, String fgSnapshot) {
+        String playback = nowIsPlaying ? "playing"
+                : (nowBuffering ? "buffering" : (!lastNowTitle.isEmpty() ? "paused" : "idle"));
+        StringBuilder sb = new StringBuilder();
+        sb.append("vol=").append(lastVol >= 0 ? lastVol : "?").append('/').append(volMax)
+          .append(", muted=").append(lastMuted)
+          .append(", playback=").append(playback)
+          .append(", fastway=").append(fwSnapshot)
+          .append(", spotify=").append(spSnapshot);
+        if (!fgSnapshot.isEmpty()) sb.append(", fg=").append(fgSnapshot);
+        if (!lastNowApp.isEmpty()) sb.append(", media_app=").append(lastNowApp);
+        if (!lastNowTitle.isEmpty()) sb.append(", title=").append(lastNowTitle);
+        if (!lastNowArtist.isEmpty()) sb.append(", artist=").append(lastNowArtist);
+        long sleepRemMs = sleepTimerEndMs - System.currentTimeMillis();
+        if (sleepRemMs > 0L) {
+            long remMin = Math.max(1L, Math.round(sleepRemMs / 60_000.0));
+            sb.append(", sleep_timer_min=").append(remMin);
+        }
+        return sb.toString();
+    }
+
+    private void refreshLiveStateForAi() {
+        if (api == null || api.getToken().isEmpty()) return;
         try {
-            aiHistory.put(new JSONObject().put("role", "user")
-                    .put("parts", new JSONArray().put(new JSONObject().put("text", userText))));
-            aiHistory.put(new JSONObject().put("role", "model")
-                    .put("parts", new JSONArray().put(new JSONObject().put("text", replyText))));
-            while (aiHistory.length() > 6) aiHistory.remove(0);
+            TvApi.ApiResponse nr = api.nowPlaying();
+            if (nr.isOk() && nr.json != null) {
+                int max = nr.json.optInt("max", volMax);
+                int cur = nr.json.optInt("volume", -1);
+                if (max > 0) volMax = max;
+                if (cur >= 0) lastVol = cur;
+                lastMuted = nr.json.optBoolean("muted", lastMuted);
+                boolean active = nr.json.optBoolean("active", false);
+                nowIsPlaying = active && nr.json.optBoolean("playing", false);
+                nowBuffering = active && nr.json.optBoolean("buffering", false);
+                lastNowTitle = active ? nr.json.optString("title", "") : "";
+                lastNowArtist = active ? nr.json.optString("artist", "") : "";
+                lastNowApp = active ? nr.json.optString("app", "") : "";
+                String npkg = nr.json.optString("pkg", "");
+                if (!npkg.isEmpty()) currentFgPkg = npkg;
+            }
         } catch (Exception ignored) {
         }
     }
@@ -5595,28 +5678,32 @@ public final class MainActivity extends Activity {
         setAiStepStatus("");
 
         ensureChannelsLoaded();
-        List<AiAssistant.ChannelRef> refs = new ArrayList<>(fastwayChannels.size());
-        for (TvChannel c : fastwayChannels) refs.add(new AiAssistant.ChannelRef(c.num, c.name, c.genre));
+        final boolean hasFwInstalled = hasFastwayInstalled() || fastwayActive;
+        List<AiAssistant.ChannelRef> refs = new ArrayList<>();
+        if (hasFwInstalled && fastwayChannels != null) {
+            for (TvChannel c : fastwayChannels) refs.add(new AiAssistant.ChannelRef(c.num, c.name, c.genre));
+        }
         final AiAssistant.Config aiCfg = currentAiConfig();
-        final boolean fwSnapshot = fastwayActive;
-        final String fgSnapshot = currentFgPkg == null ? "" : currentFgPkg;
-        final boolean spSnapshot = fgSnapshot.toLowerCase(Locale.US).contains("spotify");
-        final String nowTxt = lastNowTitle == null ? "" : lastNowTitle;
-        final String stateSummary = "vol=" + (lastVol >= 0 ? lastVol : "?") + "/" + volMax
-                + ", muted=" + lastMuted + ", fastway=" + fwSnapshot + ", spotify=" + spSnapshot
-                + (fgSnapshot.isEmpty() ? "" : ", fg=" + fgSnapshot)
-                + (nowTxt.isEmpty() ? "" : ", playing=" + nowTxt);
         final JSONArray histSnapshot = snapshotAiHistory();
 
         netPool.execute(() -> {
             String screenObs = null;
+            String actionFeedback = null;
             AiAssistant.Plan lastPlan = null;
             String finalReply = "Done!";
             String finalLang = AiAssistant.detectLangCode(text);
             StringBuilder stepsLog = new StringBuilder();
+            StringBuilder fullTrace = new StringBuilder();
 
             for (int loop = 0; loop < 3; loop++) {
-                AiAssistant.Plan plan = AiAssistant.plan(text, aiCfg, refs, fwSnapshot, spSnapshot, stateSummary, histSnapshot, screenObs);
+                if (loop > 0) refreshLiveStateForAi();
+                boolean fwSnapshot = fastwayActive;
+                String fgSnapshot = currentFgPkg == null ? "" : currentFgPkg;
+                boolean spSnapshot = fgSnapshot.toLowerCase(Locale.US).contains("spotify");
+                String stateSummary = formatLiveStateSummary(fwSnapshot, spSnapshot, fgSnapshot);
+                AiAssistant.TvContext tvCtx = buildTvContext(stateSummary, hasFwInstalled, fwSnapshot, spSnapshot);
+
+                AiAssistant.Plan plan = AiAssistant.plan(text, aiCfg, refs, tvCtx, histSnapshot, screenObs, actionFeedback);
                 lastPlan = plan;
                 finalLang = plan.lang;
                 if (plan.fromAi) {
@@ -5624,17 +5711,31 @@ public final class MainActivity extends Activity {
                     setAiStepStatus(stepsLog.toString());
                 }
                 ExecOutcome out = executeAiActions(plan, stepsLog, aiCfg.isReady() ? "1" : "");
+                if (!out.actionTrace.isEmpty()) {
+                    if (fullTrace.length() > 0) fullTrace.append(", ");
+                    fullTrace.append(out.actionTrace);
+                }
                 finalReply = out.reply;
-                if (out.nextScreenObs != null && loop < 2 && aiCfg.isReady()) {
-                    screenObs = out.nextScreenObs;
-                    appendStep(stepsLog, "Reading TV screen…");
-                    setAiStepStatus(stepsLog.toString());
-                    continue;
+                if (loop < 2 && aiCfg.isReady()) {
+                    if (out.nextScreenObs != null) {
+                        screenObs = out.nextScreenObs;
+                        actionFeedback = out.actionTrace.isEmpty() ? null : out.actionTrace;
+                        appendStep(stepsLog, "Reading TV screen…");
+                        setAiStepStatus(stepsLog.toString());
+                        continue;
+                    }
+                    if (out.hadFailure && !out.actionTrace.isEmpty()) {
+                        screenObs = null;
+                        actionFeedback = out.actionTrace;
+                        appendStep(stepsLog, "Retrying…");
+                        setAiStepStatus(stepsLog.toString());
+                        continue;
+                    }
                 }
                 break;
             }
             if (lastPlan != null && lastPlan.error == null) {
-                appendAiHistory(text, finalReply);
+                appendAiHistory(text, finalReply, fullTrace.toString());
             }
             final String replyToShow = finalReply;
             final String langToSpeak = finalLang;
@@ -5671,10 +5772,31 @@ public final class MainActivity extends Activity {
     private static final class ExecOutcome {
         final String reply;
         final String nextScreenObs;
+        final String actionTrace;
+        final boolean hadFailure;
+
         ExecOutcome(String reply, String nextScreenObs) {
+            this(reply, nextScreenObs, "", false);
+        }
+
+        ExecOutcome(String reply, String nextScreenObs, String actionTrace, boolean hadFailure) {
             this.reply = reply;
             this.nextScreenObs = nextScreenObs;
+            this.actionTrace = actionTrace == null ? "" : actionTrace;
+            this.hadFailure = hadFailure;
         }
+    }
+
+    private static void appendActionTrace(StringBuilder trace, String actionTag, boolean ok, String detail) {
+        if (trace == null) return;
+        if (trace.length() > 0) trace.append(", ");
+        trace.append('[').append(actionTag).append(" -> ").append(ok ? "ok" : "err");
+        if (!ok && detail != null && !detail.trim().isEmpty()) {
+            String clean = detail.replace('\n', ' ').trim();
+            if (clean.length() > 48) clean = clean.substring(0, 48).trim();
+            trace.append(':').append(clean);
+        }
+        trace.append(']');
     }
 
     private static String compactUiObs(JSONObject json) {
@@ -5776,39 +5898,52 @@ public final class MainActivity extends Activity {
 
     private ExecOutcome executeAiActions(AiAssistant.Plan plan, StringBuilder stepsLog, String keySnapshot) {
         StringBuilder extra = new StringBuilder();
+        StringBuilder trace = new StringBuilder();
+        boolean hadFailure = false;
         String overrideReply = null;
         String nextScreenObs = null;
         boolean needRebootConfirm = false;
         long fastwayOpenedAtMs = 0L;
         fastPool.execute(api::warmFast);
-        for (int i = 0; i < plan.actions.length(); i++) {
-            JSONObject a = plan.actions.optJSONObject(i);
+        JSONArray safeActions = AiAssistant.validateActions(plan.actions);
+        for (int i = 0; i < safeActions.length(); i++) {
+            JSONObject a = safeActions.optJSONObject(i);
             if (a == null) continue;
             String type = a.optString("type", "");
+            String traceTag = type;
             try {
                 switch (type) {
                     case "open_app": {
                         String app = a.optString("app");
+                        traceTag = "open_app:" + app;
                         TvApi.ApiResponse r = api.openApp(app);
                         if (r.isOk() && app.toLowerCase(Locale.US).contains("fastway")) {
                             fastwayOpenedAtMs = SystemClock.elapsedRealtime();
                         }
                         appendStep(stepsLog, r.isOk() ? ("Opened " + app + " ✓") : (app + " failed"));
                         setAiStepStatus(stepsLog.toString());
-                        if (!r.isOk()) extra.append(" (").append(r.message()).append(")");
+                        appendActionTrace(trace, traceTag, r.isOk(), r.isOk() ? null : r.message());
+                        if (!r.isOk()) {
+                            hadFailure = true;
+                            extra.append(" (").append(r.message()).append(")");
+                        }
                         break;
                     }
                     case "open_input": {
                         String name = a.optString("name", cctvRawInputName);
+                        traceTag = "open_input:" + name;
                         TvApi.ApiResponse r = api.openInput(name);
                         if (!r.isOk() && UiKit.isHdmi3(name)) r = api.openInput("HDMI 3");
                         appendStep(stepsLog, r.isOk() ? (name + " ✓") : "Input failed");
                         setAiStepStatus(stepsLog.toString());
+                        appendActionTrace(trace, traceTag, r.isOk(), r.isOk() ? null : r.message());
+                        if (!r.isOk()) hadFailure = true;
                         break;
                     }
                     case "tune_channel": {
                         int num = a.optInt("number", -1);
                         if (num <= 0) break;
+                        traceTag = "tune_channel:" + num;
                         boolean justOpened = false;
                         long refLaunchMs = 0L;
                         if (fastwayOpenedAtMs > 0L) {
@@ -5821,6 +5956,8 @@ public final class MainActivity extends Activity {
                             if (!openRes.isOk()) {
                                 appendStep(stepsLog, "Fastway failed");
                                 setAiStepStatus(stepsLog.toString());
+                                appendActionTrace(trace, traceTag, false, openRes.message());
+                                hadFailure = true;
                                 extra.append(" (").append(openRes.message()).append(")");
                                 break;
                             }
@@ -5831,6 +5968,8 @@ public final class MainActivity extends Activity {
                             refLaunchMs = fastwayActiveSinceMs;
                         }
                         if (refLaunchMs > 0L && !waitForFastwayPlayerReady(refLaunchMs, justOpened, stepsLog)) {
+                            appendActionTrace(trace, traceTag, false, "fastway_not_ready");
+                            hadFailure = true;
                             break;
                         }
                         String digits = String.valueOf(num);
@@ -5839,9 +5978,11 @@ public final class MainActivity extends Activity {
                             Thread.sleep(180);
                         }
                         Thread.sleep(250);
-                        api.key("ok", 1);
+                        TvApi.ApiResponse okRes = api.key("ok", 1);
                         appendStep(stepsLog, "Ch " + digits + " ✓");
                         setAiStepStatus(stepsLog.toString());
+                        appendActionTrace(trace, traceTag, okRes.isOk(), okRes.isOk() ? null : okRes.message());
+                        if (!okRes.isOk()) hadFailure = true;
                         final String ds = digits;
                         main.post(() -> {
                             channelBuf.setLength(0);
@@ -5852,20 +5993,27 @@ public final class MainActivity extends Activity {
                         });
                         break;
                     }
-                    case "youtube_url":
-                        api.youtube(a.optString("url"));
-                        appendStep(stepsLog, "YouTube ✓");
+                    case "youtube_url": {
+                        String u = a.optString("url");
+                        traceTag = "youtube_url";
+                        TvApi.ApiResponse yr = api.youtube(u);
+                        appendStep(stepsLog, yr.isOk() ? "YouTube ✓" : "YouTube failed");
                         setAiStepStatus(stepsLog.toString());
+                        appendActionTrace(trace, traceTag, yr.isOk(), yr.isOk() ? null : yr.message());
+                        if (!yr.isOk()) hadFailure = true;
                         break;
+                    }
                     case "play_youtube":
                     case "youtube_search": {
                         String yq = a.optString("query").trim();
+                        traceTag = "play_youtube:" + yq;
                         TvApi.YtResult yr = TvApi.resolveYoutubeVideo(yq);
                         if (yr != null) {
                             TvApi.ApiResponse r = api.youtube("https://www.youtube.com/watch?v=" + yr.videoId);
                             if (r.isOk()) {
                                 appendStep(stepsLog, "YouTube ✓");
                                 setAiStepStatus(stepsLog.toString());
+                                appendActionTrace(trace, traceTag, true, null);
                                 overrideReply = "Playing " + yr.title + " on YouTube.";
                                 break;
                             }
@@ -5873,7 +6021,11 @@ public final class MainActivity extends Activity {
                         TvApi.ApiResponse pr = api.playMedia("youtube", yq, null, true);
                         if (!pr.isOk()) {
                             api.openApp("youtube");
+                            appendActionTrace(trace, traceTag, false, pr.message());
+                            hadFailure = true;
                             extra.append(" Opened YouTube — search for ").append(yq).append(".");
+                        } else {
+                            appendActionTrace(trace, traceTag, true, null);
                         }
                         appendStep(stepsLog, "YouTube search ✓");
                         setAiStepStatus(stepsLog.toString());
@@ -5881,6 +6033,7 @@ public final class MainActivity extends Activity {
                     }
                     case "play_spotify": {
                         String sq = a.optString("query").trim();
+                        traceTag = "play_spotify:" + sq;
                         String spUri = a.optString("uri", "").trim();
                         String spKind = a.optString("kind", "song").toLowerCase(Locale.US).trim();
                         boolean autoPlay = a.optBoolean("autoPlay", true);
@@ -5902,6 +6055,7 @@ public final class MainActivity extends Activity {
                             appendStep(stepsLog, !spUri.isEmpty() ? "Opened Spotify ✓" : "Spotify search ✓");
                             setAiStepStatus(stepsLog.toString());
                             if (!autoPlay) {
+                                appendActionTrace(trace, traceTag, true, null);
                                 overrideReply = "Opened Spotify search for " + sq + ".";
                                 break;
                             }
@@ -5914,10 +6068,12 @@ public final class MainActivity extends Activity {
                                 if (started != null) {
                                     appendStep(stepsLog, "Playing ✓");
                                     setAiStepStatus(stepsLog.toString());
+                                    appendActionTrace(trace, traceTag, true, null);
                                     overrideReply = formatSpotifyReply(started, sq);
                                 } else {
                                     appendStep(stepsLog, "Opened " + sq);
                                     setAiStepStatus(stepsLog.toString());
+                                    appendActionTrace(trace, traceTag, false, "playback_unconfirmed");
                                     overrideReply = "Opened " + sq + " on Spotify — press OK once tracks finish loading.";
                                 }
                                 break;
@@ -5939,16 +6095,13 @@ public final class MainActivity extends Activity {
                                     }
                                     appendStep(stepsLog, "Playing ✓");
                                     setAiStepStatus(stepsLog.toString());
+                                    appendActionTrace(trace, traceTag, started != null, started != null ? null : "unconfirmed");
                                     overrideReply = started != null
                                             ? formatSpotifyReply(started, sq)
                                             : ("Playing " + hit.optString("t", sq) + " on Spotify.");
                                     break;
                                 }
                             }
-                            // Spotify TV returns null root node to uiautomator; search focus starts on search bar.
-                            // Down -> Filter chips, Down -> Top result #1, OK #1 -> plays Song immediately, OR opens
-                            // Playlist / Artist / Album (focus on green Play) / Podcast (focus on latest episode).
-                            // Only send OK #2 if OK #1 didn't start/change playback (OK on Now Playing would pause!).
                             boolean isPodcast = "podcast".equals(spKind) || "show".equals(spKind);
                             boolean isCollection = "playlist".equals(spKind) || "album".equals(spKind)
                                     || "artist".equals(spKind) || isPodcast;
@@ -5968,7 +6121,6 @@ public final class MainActivity extends Activity {
                                 started = waitForSpotifyTrackStart(prevTitle, prevPlaying, sq,
                                         new long[]{2000L, 1200L}, !isCollection);
                                 if (started != null) break;
-                                // Opened a Playlist, Artist, Album, or Podcast page -> wait for Play/Episode focus, press OK #2.
                                 Thread.sleep(isPodcast ? 2600L : 600L);
                                 api.key("ok", 1);
                                 started = waitForSpotifyTrackStart(prevTitle, prevPlaying, sq,
@@ -5978,10 +6130,12 @@ public final class MainActivity extends Activity {
                             if (started != null) {
                                 appendStep(stepsLog, "Playing ✓");
                                 setAiStepStatus(stepsLog.toString());
+                                appendActionTrace(trace, traceTag, true, null);
                                 overrideReply = formatSpotifyReply(started, sq);
                             } else {
                                 appendStep(stepsLog, "Top result opened");
                                 setAiStepStatus(stepsLog.toString());
+                                appendActionTrace(trace, traceTag, false, "unconfirmed");
                                 overrideReply = "Opened the top result for " + sq + " on Spotify.";
                             }
                             break;
@@ -5993,25 +6147,32 @@ public final class MainActivity extends Activity {
                                 if (yrRes.isOk()) {
                                     appendStep(stepsLog, "YouTube fallback ✓");
                                     setAiStepStatus(stepsLog.toString());
+                                    appendActionTrace(trace, traceTag, true, null);
                                     overrideReply = "Playing " + yr.title + " on YouTube (update TV launcher for direct Spotify tap).";
                                     break;
                                 }
                             }
                             api.openApp("spotify");
+                            appendActionTrace(trace, traceTag, false, "http_404");
                             overrideReply = "Opened Spotify (direct search activates once TV launcher is updated).";
                             break;
                         }
                         api.openApp("spotify");
+                        appendActionTrace(trace, traceTag, false, pr.message());
+                        hadFailure = true;
                         extra.append(" Opened Spotify.");
                         break;
                     }
                     case "play_media": {
                         String app = a.optString("app");
                         String mq = a.optString("query").trim();
+                        traceTag = "play_media:" + app;
                         TvApi.ApiResponse pr = api.playMedia(app, mq, null, true);
-                        appendStep(stepsLog, app + " ✓");
+                        appendStep(stepsLog, pr.isOk() ? (app + " ✓") : (app + " failed"));
                         setAiStepStatus(stepsLog.toString());
+                        appendActionTrace(trace, traceTag, pr.isOk(), pr.isOk() ? null : pr.message());
                         if (!pr.isOk()) {
+                            hadFailure = true;
                             api.openApp(app);
                             extra.append(" Opened ").append(app).append(" — search for ").append(mq).append(".");
                         }
@@ -6021,39 +6182,58 @@ public final class MainActivity extends Activity {
                         TvApi.ApiResponse ui = api.uiDump();
                         if (ui.isOk() && ui.json != null) {
                             if (ui.json.optBoolean("secure", false)) {
+                                appendActionTrace(trace, "get_screen", false, "secure_screen");
                                 extra.append(" (This TV screen is protected and cannot be read.)");
                             } else {
+                                appendActionTrace(trace, "get_screen", true, null);
                                 nextScreenObs = compactUiObs(ui.json);
                             }
                         } else {
+                            appendActionTrace(trace, "get_screen", false, ui.message());
                             extra.append(" (Screen reading needs the updated TV launcher.)");
                         }
                         break;
                     }
                     case "tap": {
                         int tx = a.optInt("x", -1), ty = a.optInt("y", -1);
+                        traceTag = "tap:" + tx + "," + ty;
                         if (tx >= 0 && ty >= 0) {
                             TvApi.ApiResponse tr = api.tapScreen(tx, ty);
                             appendStep(stepsLog, tr.isOk() ? "Tapped TV ✓" : "Tap failed");
                             setAiStepStatus(stepsLog.toString());
+                            appendActionTrace(trace, traceTag, tr.isOk(), tr.isOk() ? null : tr.message());
+                            if (!tr.isOk()) hadFailure = true;
                         }
                         break;
                     }
                     case "setting": {
                         String sk = a.optString("key");
                         String sv = a.optString("value", "1");
+                        traceTag = "setting:" + sk + "=" + sv;
                         TvApi.ApiResponse sr = api.tvSetting(sk, sv);
+                        if (sr.isOk() && "sleep_timer".equals(sk)) {
+                            int mins = 0;
+                            try { mins = Integer.parseInt(sv); } catch (NumberFormatException ignored) {}
+                            sleepTimerEndMs = mins > 0 ? (System.currentTimeMillis() + mins * 60_000L) : 0L;
+                        }
                         appendStep(stepsLog, sr.isOk() ? (sk.replace('_', ' ') + " ✓") : "Setting needs TV update");
                         setAiStepStatus(stepsLog.toString());
-                        if (!sr.isOk()) extra.append(" (Update TV launcher for ").append(sk.replace('_', ' ')).append(".)");
+                        appendActionTrace(trace, traceTag, sr.isOk(), sr.isOk() ? null : sr.message());
+                        if (!sr.isOk()) {
+                            hadFailure = true;
+                            extra.append(" (Update TV launcher for ").append(sk.replace('_', ' ')).append(".)");
+                        }
                         break;
                     }
                     case "volume": {
                         int v = Math.max(0, Math.min(volMax, a.optInt("value", 10)));
+                        traceTag = "volume:" + v;
                         TvApi.ApiResponse r = api.volumeSet(v);
                         if (r.isOk() && r.json != null) main.post(() -> applyVolumeState(r.json));
-                        appendStep(stepsLog, "Vol " + v + " ✓");
+                        appendStep(stepsLog, r.isOk() ? ("Vol " + v + " ✓") : "Volume failed");
                         setAiStepStatus(stepsLog.toString());
+                        appendActionTrace(trace, traceTag, r.isOk(), r.isOk() ? null : r.message());
+                        if (!r.isOk()) hadFailure = true;
                         break;
                     }
                     case "volume_delta": {
@@ -6061,75 +6241,110 @@ public final class MainActivity extends Activity {
                         TvApi.ApiResponse cur = api.getJson("/api/volume");
                         int v = cur.isOk() && cur.json != null ? cur.json.optInt("volume", 10) : (lastVol >= 0 ? lastVol : 10);
                         int next = Math.max(0, Math.min(volMax, v + d));
+                        traceTag = "volume_delta:" + d;
                         TvApi.ApiResponse r = api.volumeSet(next);
                         if (r.isOk() && r.json != null) main.post(() -> applyVolumeState(r.json));
-                        appendStep(stepsLog, "Vol " + next + " ✓");
+                        appendStep(stepsLog, r.isOk() ? ("Vol " + next + " ✓") : "Volume failed");
                         setAiStepStatus(stepsLog.toString());
+                        appendActionTrace(trace, traceTag, r.isOk(), r.isOk() ? null : r.message());
+                        if (!r.isOk()) hadFailure = true;
                         break;
                     }
                     case "mute": {
                         boolean m = a.optBoolean("mute", true);
+                        traceTag = "mute:" + m;
                         TvApi.ApiResponse r = api.postJson("/api/volume?mute=" + (m ? "1" : "0"), null);
                         if (r.isOk() && r.json != null) main.post(() -> applyVolumeState(r.json));
-                        appendStep(stepsLog, m ? "Muted ✓" : "Unmuted ✓");
+                        appendStep(stepsLog, r.isOk() ? (m ? "Muted ✓" : "Unmuted ✓") : "Mute failed");
                         setAiStepStatus(stepsLog.toString());
+                        appendActionTrace(trace, traceTag, r.isOk(), r.isOk() ? null : r.message());
+                        if (!r.isOk()) hadFailure = true;
                         break;
                     }
                     case "key": {
                         String k = a.optString("k");
-                        api.key(k, Math.max(1, Math.min(10, a.optInt("n", 1))));
-                        appendStep(stepsLog, k + " ✓");
+                        int n = Math.max(1, Math.min(10, a.optInt("n", 1)));
+                        traceTag = "key:" + k + (n > 1 ? ("x" + n) : "");
+                        TvApi.ApiResponse r = api.key(k, n);
+                        appendStep(stepsLog, r.isOk() ? (k + " ✓") : (k + " failed"));
                         setAiStepStatus(stepsLog.toString());
+                        appendActionTrace(trace, traceTag, r.isOk(), r.isOk() ? null : r.message());
+                        if (!r.isOk()) hadFailure = true;
                         break;
                     }
-                    case "type":
-                        api.text(a.optString("text"));
-                        appendStep(stepsLog, "Typed ✓");
+                    case "type": {
+                        traceTag = "type";
+                        TvApi.ApiResponse r = api.text(a.optString("text"));
+                        appendStep(stepsLog, r.isOk() ? "Typed ✓" : "Type failed");
                         setAiStepStatus(stepsLog.toString());
+                        appendActionTrace(trace, traceTag, r.isOk(), r.isOk() ? null : r.message());
+                        if (!r.isOk()) hadFailure = true;
                         break;
-                    case "home":
-                        api.home();
-                        appendStep(stepsLog, "Home ✓");
+                    }
+                    case "home": {
+                        traceTag = "home";
+                        TvApi.ApiResponse r = api.home();
+                        appendStep(stepsLog, r.isOk() ? "Home ✓" : "Home failed");
                         setAiStepStatus(stepsLog.toString());
+                        appendActionTrace(trace, traceTag, r.isOk(), r.isOk() ? null : r.message());
+                        if (!r.isOk()) hadFailure = true;
                         break;
+                    }
                     case "fix": {
                         String act = a.optString("action");
                         if ("caches".equals(act) || "kill".equals(act) || "restart_launcher".equals(act)) {
-                            api.fix(act, null);
-                            appendStep(stepsLog, act.replace('_', ' ') + " ✓");
+                            traceTag = "fix:" + act;
+                            TvApi.ApiResponse r = api.fix(act, null);
+                            appendStep(stepsLog, r.isOk() ? (act.replace('_', ' ') + " ✓") : "Fix failed");
                             setAiStepStatus(stepsLog.toString());
+                            appendActionTrace(trace, traceTag, r.isOk(), r.isOk() ? null : r.message());
+                            if (!r.isOk()) hadFailure = true;
                         }
                         break;
                     }
                     case "confirm_reboot":
                         needRebootConfirm = true;
+                        appendActionTrace(trace, "confirm_reboot", true, null);
                         break;
                     case "health": {
                         TvApi.ApiResponse r = api.health();
+                        appendActionTrace(trace, "health", r.isOk(), r.isOk() ? null : r.message());
                         if (r.isOk() && r.json != null) {
                             long freeRam = r.json.optLong("memAvailMb", 0);
                             long totalRam = r.json.optLong("memTotalMb", 0);
                             long freeSt = r.json.optLong("storageAvailMb", 0);
                             return new ExecOutcome(freeRam + " MB RAM free out of " + totalRam + " MB, and "
-                                    + formatMb(freeSt) + " storage free.", null);
+                                    + formatMb(freeSt) + " storage free.", null, trace.toString(), false);
                         }
-                        return new ExecOutcome("Can't reach the TV right now.", null);
+                        return new ExecOutcome("Can't reach the TV right now.", null, trace.toString(), true);
                     }
                     case "now_playing": {
                         TvApi.ApiResponse r = api.nowPlaying();
+                        appendActionTrace(trace, "now_playing", r.isOk(), r.isOk() ? null : r.message());
                         if (r.isOk() && r.json != null) {
                             if (r.json.optBoolean("active", false)) {
-                                return new ExecOutcome("Playing " + r.json.optString("title") + " on " + r.json.optString("app") + ".", null);
+                                String t = r.json.optString("title");
+                                String art = r.json.optString("artist");
+                                String app = r.json.optString("app");
+                                String by = (art != null && !art.isEmpty()) ? (" by " + art) : "";
+                                return new ExecOutcome("Playing " + t + by + " on " + app + ".", null, trace.toString(), false);
                             }
-                            return new ExecOutcome("Nothing is playing right now.", null);
+                            return new ExecOutcome("Nothing is playing right now.", null, trace.toString(), false);
                         }
-                        return new ExecOutcome("Can't reach the TV right now.", null);
+                        return new ExecOutcome("Can't reach the TV right now.", null, trace.toString(), true);
                     }
                     case "wait_ms":
                         Thread.sleep(Math.max(100, Math.min(3500, a.optInt("ms", 800))));
+                        appendActionTrace(trace, "wait_ms", true, null);
                         break;
                 }
-            } catch (Exception ignored) {
+            } catch (Exception e) {
+                String errMsg = e.getMessage() != null && !e.getMessage().trim().isEmpty()
+                        ? e.getMessage().trim() : e.getClass().getSimpleName();
+                appendActionTrace(trace, traceTag, false, errMsg);
+                hadFailure = true;
+                appendStep(stepsLog, type + " err");
+                setAiStepStatus(stepsLog.toString());
             }
         }
         if (needRebootConfirm) {
@@ -6140,7 +6355,8 @@ public final class MainActivity extends Activity {
                     .setPositiveButton("Reboot", (d, w) -> applyHealthFix("reboot", null, "Rebooting TV…"))
                     .show());
         }
-        return new ExecOutcome((overrideReply != null ? overrideReply : plan.reply) + extra, nextScreenObs);
+        return new ExecOutcome((overrideReply != null ? overrideReply : plan.reply) + extra,
+                nextScreenObs, trace.toString(), hadFailure);
     }
 
     private void toast(String msg) {

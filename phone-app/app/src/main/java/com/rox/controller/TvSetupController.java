@@ -477,8 +477,9 @@ final class TvSetupController implements TvSetupWizard.Host {
                             76);
                 }
 
-                // Step 4: Save Quick HDMI toggle preferences locally on this phone
+                // Step 4: Save Quick HDMI toggle and voice language preferences locally on this phone
                 emitApply(sink, 4, total, "Syncing remote shortcuts", "Updating Quick HDMI toggle & preferences…", 90);
+                prefs.edit().putString("voice_lang", plan.voiceLang).apply();
                 if (plan.quickHdmiInput != null && !plan.quickHdmiInput.isEmpty()
                         && plan.quickHdmiName != null && !plan.quickHdmiName.isEmpty()) {
                     String inName = plan.quickHdmiInput;
