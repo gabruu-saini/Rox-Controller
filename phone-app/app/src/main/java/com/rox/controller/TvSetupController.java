@@ -178,8 +178,10 @@ final class TvSetupController implements TvSetupWizard.Host {
                 List<TvSetupWizard.UiApp> uiApps = new ArrayList<>();
                 List<String> hdmi = new ArrayList<>();
                 String release = "";
+                int storageFreeMb = 0;
                 if (res.snapshot != null) {
                     release = res.snapshot.androidRelease == null ? "" : res.snapshot.androidRelease;
+                    storageFreeMb = res.snapshot.storageFreeMb;
                     if (res.snapshot.apps != null) {
                         for (TvProvisioner.AppEntry a : res.snapshot.apps) {
                             uiApps.add(new TvSetupWizard.UiApp(a.pkg, a.label, a.isSystem, a.isEnabled));
@@ -194,6 +196,7 @@ final class TvSetupController implements TvSetupWizard.Host {
                         res.abi == null ? "" : res.abi,
                         release,
                         res.ramMb,
+                        storageFreeMb,
                         res.artifactSource == null ? "" : res.artifactSource,
                         res.tvdRunning,
                         res.healthOk,
@@ -280,7 +283,7 @@ final class TvSetupController implements TvSetupWizard.Host {
         worker.execute(() -> {
             AdbTransport adb = null;
             try {
-                final int total = 6;
+                final int total = 7;
                 emitApply(sink, 0, total, "Saving rollback snapshot", "Capturing current TV settings for safe Undo…", 10);
 
                 TvProfile profile = lastProfile;
@@ -429,12 +432,71 @@ final class TvSetupController implements TvSetupWizard.Host {
                     }
                 }
 
-                // Step 3: Verified two-stage default HOME launcher activation (when requested)
+                // Step 3: On-demand download & setup for optional apps (mrowser & Kodi) — non-fatal
+                List<String> newlyInstalledOptional = new ArrayList<>();
+                List<String> optionalWarnings = new ArrayList<>();
+                String prevDefaultBrowser = "";
+                TvProvisioner.OptionalInstallOutcome optRes = null;
+                boolean wantMrowser = plan.installMrowser;
+                boolean wantKodi = plan.installKodi;
+                if ((wantMrowser || wantKodi) && adbReady) {
+                    emitApply(sink, 3, total, "Setting up optional TV apps",
+                            "Preparing browser & media explorer…", 65);
+                    optRes = prov.installAndSetupOptionalApps(
+                            activity.getApplicationContext(),
+                            adb,
+                            wantMrowser,
+                            wantKodi,
+                            new TvProvisioner.ProgressListener() {
+                                @Override
+                                public void onStep(int stepIdx, int totalSteps, String title, String detail, int percent) {
+                                    emitApply(sink, 3, total, title, detail, Math.max(60, Math.min(75, 60 + (percent - 40) / 4)));
+                                }
+
+                                @Override
+                                public void onLog(String line) {
+                                    emitLog(sink, line);
+                                }
+                            });
+                    newlyInstalledOptional.addAll(optRes.newlyInstalledPackages);
+                    optionalWarnings.addAll(optRes.warnings);
+                    prevDefaultBrowser = optRes.prevDefaultBrowser == null ? "" : optRes.prevDefaultBrowser;
+                    if (!newlyInstalledOptional.isEmpty() || !prevDefaultBrowser.isEmpty()) {
+                        TvBackupStore.RollbackSnapshot optSnap = new TvBackupStore.RollbackSnapshot(
+                                snap.timestampMs,
+                                snap.tvHost,
+                                snap.tvPort,
+                                snap.tvModel,
+                                snap.previousLauncherConfig,
+                                snap.hadPreviousLauncherOverride,
+                                snap.prevAnimWindow,
+                                snap.prevAnimTransition,
+                                snap.prevAnimAnimator,
+                                snap.prevDnsMode,
+                                snap.prevDnsSpecifier,
+                                plannedDisable,
+                                snap.prevQuickHdmiInput,
+                                snap.prevQuickHdmiName,
+                                snap.prevHomeActivity,
+                                snap.prevHomePackages,
+                                newlyInstalledOptional,
+                                prevDefaultBrowser);
+                        TvBackupStore.saveSnapshot(activity.getApplicationContext(), optSnap);
+                        emitLog(sink, "Updated rollback snapshot with " + newlyInstalledOptional.size()
+                                + " newly installed optional app(s).");
+                    }
+                } else {
+                    emitApply(sink, 3, total, "Optional TV apps skipped",
+                            (wantMrowser || wantKodi) ? "Reconnect ADB to install optional TV apps" : "No optional apps selected",
+                            65);
+                }
+
+                // Step 4: Verified two-stage default HOME launcher activation (when requested)
                 TvProvisioner.DefaultHomeResult homeRes = null;
                 boolean wantDefaultHome = approvedUiPlan == null || approvedUiPlan.setDefaultHome;
                 if (wantDefaultHome && adbReady) {
-                    emitApply(sink, 3, total, "Setting default Home launcher",
-                            "Switching TV Home button to Rox Launcher…", 76);
+                    emitApply(sink, 4, total, "Setting default Home launcher",
+                            "Switching TV Home button to Rox Launcher…", 80);
                     homeRes = prov.activateDefaultHome(adb, true, new TvProvisioner.ProgressListener() {
                         @Override
                         public void onStep(int stepIdx, int totalSteps, String title, String detail, int percent) {
@@ -466,19 +528,21 @@ final class TvSetupController implements TvSetupWizard.Host {
                                 snap.prevQuickHdmiInput,
                                 snap.prevQuickHdmiName,
                                 snap.prevHomeActivity,
-                                snap.prevHomePackages);
+                                snap.prevHomePackages,
+                                newlyInstalledOptional,
+                                prevDefaultBrowser);
                         TvBackupStore.saveSnapshot(activity.getApplicationContext(), updatedSnap);
                         emitLog(sink, "Updated rollback snapshot with "
                                 + homeRes.disabledStockPackages.size() + " disabled stock launcher(s).");
                     }
                 } else {
-                    emitApply(sink, 3, total, "Default Home unchanged",
+                    emitApply(sink, 4, total, "Default Home unchanged",
                             wantDefaultHome ? "Reconnect ADB to switch default Home launcher" : "Keeping existing TV launcher as default",
-                            76);
+                            80);
                 }
 
-                // Step 4: Save Quick HDMI toggle and voice language preferences locally on this phone
-                emitApply(sink, 4, total, "Syncing remote shortcuts", "Updating Quick HDMI toggle & preferences…", 90);
+                // Step 5: Save Quick HDMI toggle and voice language preferences locally on this phone
+                emitApply(sink, 5, total, "Syncing remote shortcuts", "Updating Quick HDMI toggle & preferences…", 92);
                 prefs.edit().putString("voice_lang", plan.voiceLang).apply();
                 if (plan.quickHdmiInput != null && !plan.quickHdmiInput.isEmpty()
                         && plan.quickHdmiName != null && !plan.quickHdmiName.isEmpty()) {
@@ -488,18 +552,32 @@ final class TvSetupController implements TvSetupWizard.Host {
                     emitLog(sink, "Quick HDMI toggle synced: " + shortLbl + " -> " + inName);
                 }
 
-                // Step 5: Done!
+                // Step 6: Done!
                 String homeNote = "";
                 if (homeRes != null) {
                     homeNote = homeRes.ok
                             ? (homeRes.usedStageB ? ", default Home verified (stock disabled reversibly)" : ", default Home verified")
                             : ", default Home unchanged (" + homeRes.message + ")";
                 }
+                String optNote = "";
+                if (optRes != null) {
+                    List<String> ready = new ArrayList<>();
+                    if (optRes.mrowserReady) ready.add("mrowser");
+                    if (optRes.kodiReady) ready.add("Kodi");
+                    if (!ready.isEmpty()) {
+                        optNote = ", optional apps ready: " + String.join(" & ", ready);
+                    }
+                    if (!optionalWarnings.isEmpty()) {
+                        optNote += " (" + optionalWarnings.size() + " warning(s): "
+                                + String.join("; ", optionalWarnings) + ")";
+                    }
+                }
                 String summary = "Applied layout (" + plan.dockPackages.size() + " dock apps"
                         + (adbReady ? (", " + okCount + "/" + cmds.size() + " optimizations") : "")
                         + homeNote
+                        + optNote
                         + "). Rollback saved for one-tap Undo.";
-                emitApply(sink, 5, total, "All set!", summary, 100);
+                emitApply(sink, 6, total, "All set!", summary, 100);
                 main.post(() -> sink.onDone(true, summary, null));
             } catch (Exception e) {
                 String msg = safeMsg(e, "Failed while applying TV settings.");
@@ -549,6 +627,16 @@ final class TvSetupController implements TvSetupWizard.Host {
                             String retryCmd = "cmd package set-home-activity --user 0 "
                                     + cmd.substring("cmd package set-home-activity ".length());
                             if (TvBackupStore.isSafeShellCommand(retryCmd)) {
+                                AdbTransport.ShellResult retryRes = adb.shell(retryCmd);
+                                if (retryRes.isOk()) okCount++;
+                                emitLog(sink, (retryRes.isOk() ? "OK " : "WARN ") + retryCmd);
+                                continue;
+                            }
+                        }
+                        if (!sr.isOk() && cmd.startsWith("cmd role add-role-holder android.app.role.BROWSER ")) {
+                            String prevPkg = cmd.substring("cmd role add-role-holder android.app.role.BROWSER ".length()).trim();
+                            String retryCmd = "cmd package set-default-browser " + prevPkg;
+                            if (TvPersonalizePlan.isValidPackageName(prevPkg) && TvBackupStore.isSafeShellCommand(retryCmd)) {
                                 AdbTransport.ShellResult retryRes = adb.shell(retryCmd);
                                 if (retryRes.isOk()) okCount++;
                                 emitLog(sink, (retryRes.isOk() ? "OK " : "WARN ") + retryCmd);
@@ -795,6 +883,12 @@ final class TvSetupController implements TvSetupWizard.Host {
         u.quickHdmiInput = p.quickHdmiInput;
         u.quickHdmiName = p.quickHdmiName;
         u.voiceLang = p.voiceLang;
+        u.installMrowser = p.installMrowser;
+        u.installKodi = p.installKodi;
+        u.mrowserAlreadyInstalled = profile != null && profile.hasInstalled(TvPersonalizePlan.MROWSER_PKG);
+        u.kodiAlreadyInstalled = profile != null && profile.hasInstalled(TvPersonalizePlan.KODI_PKG);
+        u.storageFreeMb = profile != null ? profile.storageFreeMb : 0;
+        u.lowStorageForKodi = TvPersonalizePlan.isLowStorageForKodi(profile);
         u.rejectedNotes = new ArrayList<>(p.rejectedNotes);
         u.disableItems = new ArrayList<>();
         for (TvPersonalizePlan.DisableCandidate dc : p.disableCandidates) {
@@ -866,6 +960,8 @@ final class TvSetupController implements TvSetupWizard.Host {
                 u.quickHdmiInput,
                 u.quickHdmiName,
                 u.voiceLang,
+                u.installMrowser,
+                u.installKodi,
                 disables,
                 u.rejectedNotes);
     }

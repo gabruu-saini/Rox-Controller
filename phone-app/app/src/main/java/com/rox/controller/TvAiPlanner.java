@@ -326,6 +326,7 @@ final class TvAiPlanner {
         }
 
         String dnsHost = p.adBlockDns ? TvPersonalizePlan.DNS_ADGUARD : "";
+        boolean kodiDefaultOn = !TvPersonalizePlan.isLowStorageForKodi(profile);
 
         StringBuilder sum = new StringBuilder();
         sum.append("Preset ").append(p.preset);
@@ -334,6 +335,7 @@ final class TvAiPlanner {
         else if (animScale == 0.5f) sum.append(", 0.5x animations for low RAM");
         if (trimCaches) sum.append(", cache trim");
         if (p.adBlockDns) sum.append(", AdGuard DNS");
+        if (!kodiDefaultOn) sum.append(", Kodi unchecked (low TV storage)");
         if (!candidates.isEmpty()) sum.append(", ").append(candidates.size()).append(" optional debloat item(s)");
         if (note != null && !note.trim().isEmpty()) {
             sum.append(" (").append(note.trim()).append(")");
@@ -362,6 +364,8 @@ final class TvAiPlanner {
                 quickHdmiIn,
                 p.quickHdmiName,
                 p.voiceLang,
+                true,
+                kodiDefaultOn,
                 candidates,
                 notes
         );

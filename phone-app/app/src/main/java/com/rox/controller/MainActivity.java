@@ -4815,7 +4815,7 @@ public final class MainActivity extends Activity {
         }
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                 .setTitle("Undo TV Setup Changes?")
-                .setMessage("Restores your previous launcher layout, animation scales, Private DNS, Quick HDMI shortcut, and re-enables any apps disabled by setup.")
+                .setMessage("Restores your previous launcher layout, animation scales, Private DNS, default browser, Quick HDMI shortcut, re-enables disabled apps, and uninstalls any optional apps added by setup.")
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton("Undo", (d, w) -> {
                     toast("Restoring TV settings…");

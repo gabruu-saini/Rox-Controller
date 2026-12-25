@@ -628,4 +628,123 @@ public class TvPersonalizePlanTest {
         assertFalse(TvProvisioner.isX86Abi("armeabi-v7a"));
         assertFalse(TvProvisioner.isX86Abi("arm64-v8a"));
     }
+
+    @Test
+    public void testOptionalAppDefaultsLowStorageAndKodiAbiResolution() throws Exception {
+        // Default profile (1400 MB free): both install_mrowser and install_kodi default to true
+        TvProfile normalTv = sampleLowRamTv();
+        TvPersonalizePlan pNormal = TvAiPlanner.buildHeuristicPlan(normalTv, TvAiPlanner.UserPrefs.defaults(), "ok");
+        assertTrue(pNormal.installMrowser);
+        assertTrue(pNormal.installKodi);
+
+        // Low storage TV (< 250 MB free): install_kodi auto-unchecked, install_mrowser stays on
+        TvProfile lowStorage = new TvProfile(
+                "192.168.1.50", "MiTV-8GB", "Xiaomi", "armeabi-v7a", 28, "9",
+                1024, 300, 180, "com.google.android.tvlauncher",
+                Collections.singletonList(new TvProfile.AppItem("com.google.android.youtube.tv", "YouTube", false, true)),
+                Collections.emptyList(), 1.0f, 1.0f, 1.0f, "opportunistic", "");
+        TvPersonalizePlan pLow = TvAiPlanner.buildHeuristicPlan(lowStorage, TvAiPlanner.UserPrefs.defaults(), "low");
+        assertTrue(pLow.installMrowser);
+        assertFalse("Kodi should auto-disable below 250 MB free", pLow.installKodi);
+        assertTrue(pLow.summary.toLowerCase(java.util.Locale.US).contains("kodi"));
+
+        // Manual override in JSON still respected
+        JSONObject overrideObj = new JSONObject()
+                .put("install_mrowser", false)
+                .put("install_kodi", true);
+        TvPersonalizePlan pOverride = TvPersonalizePlan.validateAndSanitize(overrideObj, lowStorage, TvAiPlanner.UserPrefs.defaults());
+        assertFalse(pOverride.installMrowser);
+        assertTrue(pOverride.installKodi);
+
+        // Plan round-trip preserves toggles
+        TvPersonalizePlan rtPlan = TvPersonalizePlan.fromJson(pOverride.toJson());
+        assertNotNull(rtPlan);
+        assertFalse(rtPlan.installMrowser);
+        assertTrue(rtPlan.installKodi);
+
+        // Kodi ABI directory mapping
+        assertEquals("https://mirrors.kodi.tv/releases/android/arm64-v8a/",
+                TvProvisioner.resolveKodiDirectoryUrl("arm64-v8a", "arm64-v8a,armeabi-v7a"));
+        assertEquals("https://mirrors.kodi.tv/releases/android/arm/",
+                TvProvisioner.resolveKodiDirectoryUrl("armeabi-v7a", "armeabi-v7a"));
+        assertEquals("https://mirrors.kodi.tv/releases/android/arm64-v8a/",
+                TvProvisioner.resolveKodiDirectoryUrl("x86_64", "x86_64,arm64-v8a"));
+        assertEquals("https://mirrors.kodi.tv/releases/android/x86/",
+                TvProvisioner.resolveKodiDirectoryUrl("x86_64", "x86_64,x86"));
+        assertEquals("https://mirrors.kodi.tv/releases/android/x86/",
+                TvProvisioner.resolveKodiDirectoryUrl("x86", "x86"));
+
+        // Kodi HTML parser skips RC/beta/alpha/nightly and picks highest stable
+        String html = "<a href=\"kodi-22.0-Piers_rc2-arm64-v8a.apk\">rc2</a>"
+                + "<a href=\"kodi-22.0-Piers_beta1-arm64-v8a.apk\">b1</a>"
+                + "<a href=\"kodi-21.3-Omega-arm64-v8a.apk\">21.3</a>"
+                + "<a href=\"kodi-21.2-Omega-arm64-v8a.apk\">21.2</a>"
+                + "<a href=\"kodi-20.5-Nexus-arm64-v8a.apk\">20.5</a>";
+        assertEquals("https://mirrors.kodi.tv/releases/android/arm64-v8a/kodi-21.3-Omega-arm64-v8a.apk",
+                TvProvisioner.parseLatestStableKodiApkUrl(
+                        "https://mirrors.kodi.tv/releases/android/arm64-v8a/", html));
+        assertTrue(TvProvisioner.isAllowedHttpsUrl("https://mirror.umd.edu/xbmc/releases/android/arm64-v8a/kodi.apk"));
+        assertFalse(TvProvisioner.isAllowedHttpsUrl("http://mirror.umd.edu/kodi.apk"));
+        assertFalse(TvProvisioner.isAllowedHttpsUrl("https://127.0.0.1/kodi.apk"));
+    }
+
+    @Test
+    public void testRollbackSnapshotOptionalAppsAndBackwardCompatibility() throws Exception {
+        // Snapshot v2 round-trip with newly installed optional apps & previous default browser
+        TvBackupStore.RollbackSnapshot snap = new TvBackupStore.RollbackSnapshot(
+                1700000000555L, "10.0.2.2", 15555, "TV",
+                null, false, 1f, 1f, 1f, "opportunistic", "",
+                Collections.emptyList(), "", "",
+                "com.google.android.tvlauncher/.MainActivity",
+                Collections.singletonList("com.google.android.tvlauncher"),
+                Arrays.asList("net.mrowser", "org.xbmc.kodi", "com.evil.notallowed", "net.mrowser"),
+                "com.google.android.tvbrowser"
+        );
+        JSONObject json = snap.toJson();
+        TvBackupStore.RollbackSnapshot rt = TvBackupStore.RollbackSnapshot.fromJson(json);
+        assertNotNull(rt);
+        assertEquals(Arrays.asList("net.mrowser", "org.xbmc.kodi"), rt.installedOptionalPackages);
+        assertEquals("com.google.android.tvbrowser", rt.prevDefaultBrowser);
+
+        List<String> undo = TvBackupStore.buildUndoCommands(rt);
+        int restoreBrowserIdx = undo.indexOf("cmd role add-role-holder android.app.role.BROWSER com.google.android.tvbrowser");
+        int uninstallMrowserIdx = undo.indexOf("pm uninstall net.mrowser");
+        int uninstallKodiIdx = undo.indexOf("pm uninstall org.xbmc.kodi");
+        assertTrue("Expected restore browser role", restoreBrowserIdx >= 0);
+        assertTrue("Expected uninstall net.mrowser", uninstallMrowserIdx >= 0);
+        assertTrue("Expected uninstall org.xbmc.kodi", uninstallKodiIdx >= 0);
+        assertTrue("Restore browser must precede uninstall net.mrowser", restoreBrowserIdx < uninstallMrowserIdx);
+        assertFalse("Must never uninstall non-allowlisted package", undo.contains("pm uninstall com.evil.notallowed"));
+        for (String cmd : undo) {
+            assertTrue("Unsafe undo cmd: " + cmd, TvBackupStore.isSafeShellCommand(cmd));
+        }
+
+        // Empty prevDefaultBrowser removes net.mrowser role holder before uninstall
+        TvBackupStore.RollbackSnapshot snapNoPrev = new TvBackupStore.RollbackSnapshot(
+                2L, "10.0.2.2", 15555, "TV",
+                null, false, 1f, 1f, 1f, "opportunistic", "",
+                Collections.emptyList(), "", "",
+                "", Collections.emptyList(),
+                Collections.singletonList("net.mrowser"),
+                ""
+        );
+        List<String> undoNoPrev = TvBackupStore.buildUndoCommands(snapNoPrev);
+        assertTrue(undoNoPrev.contains("cmd role remove-role-holder android.app.role.BROWSER net.mrowser"));
+        assertTrue(undoNoPrev.contains("pm uninstall net.mrowser"));
+
+        // Backward compatibility: older snapshot JSON missing installed_optional_packages & prev_default_browser
+        JSONObject oldJson = new JSONObject()
+                .put("schema_version", 1)
+                .put("timestamp_ms", 123L)
+                .put("tv_host", "192.168.1.6")
+                .put("prev_dns_mode", "opportunistic");
+        TvBackupStore.RollbackSnapshot oldRt = TvBackupStore.RollbackSnapshot.fromJson(oldJson);
+        assertNotNull(oldRt);
+        assertTrue(oldRt.installedOptionalPackages.isEmpty());
+        assertEquals("", oldRt.prevDefaultBrowser);
+        List<String> oldUndo = TvBackupStore.buildUndoCommands(oldRt);
+        for (String cmd : oldUndo) {
+            assertFalse("Old snapshot must never emit pm uninstall", cmd.startsWith("pm uninstall "));
+        }
+    }
 }
