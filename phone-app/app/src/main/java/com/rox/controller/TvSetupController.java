@@ -54,6 +54,7 @@ final class TvSetupController implements TvSetupWizard.Host {
     private volatile TvPersonalizePlan lastPlan;
     private volatile String activeHost;
     private volatile int activePort = AdbTransport.DEFAULT_PORT;
+    private volatile boolean applyOverlayActive;
     private volatile boolean disposed;
 
     TvSetupController(Activity activity, SharedPreferences prefs, TvApi api, Callbacks cb) {
@@ -166,7 +167,7 @@ final class TvSetupController implements TvSetupWizard.Host {
 
                 // If phone is not yet paired with the TV (or token invalid), trigger normal TV prompt cleanly
                 if (res.ok) {
-                    prefs.edit().putString("host", host).putInt("adb_port", targetPort).apply();
+                    prefs.edit().putString("host", host).putString("tv_ip", host).putInt("adb_port", targetPort).apply();
                     if (api != null) {
                         api.setHost(host);
                         if (res.healthOk) {
@@ -282,8 +283,12 @@ final class TvSetupController implements TvSetupWizard.Host {
     public void applyPlan(TvSetupWizard.UiPlan approvedUiPlan, TvSetupWizard.ApplySink sink) {
         worker.execute(() -> {
             AdbTransport adb = null;
+            applyOverlayActive = false;
             try {
                 final int total = 7;
+                if (api != null && !api.getToken().isEmpty()) {
+                    applyOverlayActive = true;
+                }
                 emitApply(sink, 0, total, "Saving rollback snapshot", "Capturing current TV settings for safe Undo…", 10);
 
                 TvProfile profile = lastProfile;
@@ -585,6 +590,10 @@ final class TvSetupController implements TvSetupWizard.Host {
                 main.post(() -> sink.onDone(false, msg,
                         "Your previous settings were saved. You can Retry or tap Undo TV Changes."));
             } finally {
+                if (applyOverlayActive && api != null) {
+                    applyOverlayActive = false;
+                    api.clearOverlay();
+                }
                 closeQuietly(adb);
             }
         });
@@ -692,6 +701,10 @@ final class TvSetupController implements TvSetupWizard.Host {
                 String msg = safeMsg(e, "Undo failed.");
                 main.post(() -> sink.onDone(false, msg, "Make sure the TV is awake with ADB enabled and try Undo again."));
             } finally {
+                if (applyOverlayActive && api != null) {
+                    applyOverlayActive = false;
+                    api.clearOverlay();
+                }
                 closeQuietly(adb);
             }
         });
@@ -740,6 +753,73 @@ final class TvSetupController implements TvSetupWizard.Host {
     }
 
     @Override
+    public void probeRemoteHttp(String tvIp, Consumer<Boolean> onResult) {
+        AdbTransport.Endpoint ep = AdbTransport.parseEndpoint(tvIp, activePort);
+        final String host = ep.host;
+        if (host.isEmpty()) {
+            main.post(() -> {
+                if (onResult != null) onResult.accept(false);
+            });
+            return;
+        }
+        Thread t = new Thread(() -> {
+            boolean reachable = false;
+            try {
+                reachable = TvApi.probeTv(host, 1500, 2500);
+            } catch (Throwable ignored) {
+            }
+            final boolean ok = reachable;
+            main.post(() -> {
+                if (!disposed && onResult != null) onResult.accept(ok);
+            });
+        }, "rox-http-probe");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    @Override
+    public void connectDirectToRemote(String tvIp, Consumer<String> onLog, Consumer<Boolean> onDone) {
+        AdbTransport.Endpoint ep = AdbTransport.parseEndpoint(tvIp, activePort);
+        final String host = ep.host;
+        final int port = ep.port;
+        if (host.isEmpty() || api == null) {
+            main.post(() -> {
+                if (onDone != null) onDone.accept(false);
+            });
+            return;
+        }
+        cancelProvision();
+        activeHost = host;
+        activePort = port;
+        api.setHost(host);
+        Thread t = new Thread(() -> {
+            Consumer<String> logger = msg -> main.post(() -> {
+                if (!disposed && onLog != null) onLog.accept(msg);
+            });
+            boolean ok = false;
+            try {
+                ok = ensurePairedIfNeeded(logger);
+                if (ok) {
+                    prefs.edit()
+                            .putString("host", host)
+                            .putString("tv_ip", host)
+                            .putInt("adb_port", port)
+                            .putBoolean("setup_done", true)
+                            .apply();
+                }
+            } catch (Exception e) {
+                logger.accept("Direct pairing failed: " + safeMsg(e, "connection error"));
+            }
+            final boolean paired = ok;
+            main.post(() -> {
+                if (!disposed && onDone != null) onDone.accept(paired);
+            });
+        }, "rox-direct-pair");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    @Override
     public void onWizardFinished(String tvIp, boolean launchSimpleMode) {
         if (tvIp != null && !tvIp.trim().isEmpty()) {
             AdbTransport.Endpoint ep = AdbTransport.parseEndpoint(tvIp, activePort);
@@ -747,11 +827,11 @@ final class TvSetupController implements TvSetupWizard.Host {
                 activeHost = ep.host;
                 activePort = ep.port;
                 if (api != null) api.setHost(activeHost);
-                prefs.edit().putString("host", activeHost).putInt("adb_port", activePort).apply();
+                prefs.edit().putString("host", activeHost).putString("tv_ip", activeHost).putInt("adb_port", activePort).apply();
             }
         }
         prefs.edit().putBoolean("setup_done", true).apply();
-        String tok = api != null ? api.getToken() : prefs.getString("token", "");
+        String tok = api != null ? api.getToken() : SecureKeyStore.getSecret(prefs, "token");
         dispose();
         cb.onFinished(activeHost, tok, launchSimpleMode);
     }
@@ -765,44 +845,49 @@ final class TvSetupController implements TvSetupWizard.Host {
 
     // ------------------------------------------------------------ helpers
 
-    private void ensurePairedIfNeeded(TvSetupWizard.ProgressSink sink) {
-        if (api == null) return;
+    private boolean ensurePairedIfNeeded(TvSetupWizard.ProgressSink sink) {
+        return ensurePairedIfNeeded(msg -> main.post(() -> sink.onLog(msg)));
+    }
+
+    private boolean ensurePairedIfNeeded(Consumer<String> log) {
+        if (api == null) return false;
         // Check existing token first so re-running setup never wipes or re-prompts valid pairings
         if (!api.getToken().isEmpty()) {
             TvApi.ApiResponse chk = api.state();
             if (chk.code == 200) {
-                main.post(() -> sink.onLog("Existing pairing token verified — keeping saved pairing."));
-                return;
+                if (log != null) log.accept("Existing pairing token verified — keeping saved pairing.");
+                return true;
             }
         }
-        main.post(() -> sink.onLog("Requesting pairing prompt on TV (tap Allow with your remote)…"));
+        if (log != null) log.accept("Requesting pairing prompt on TV (tap Allow with your remote)…");
         TvApi.ApiResponse pairRes = api.pair();
         if (pairRes.code != 200 || pairRes.json == null || !pairRes.json.optBoolean("ok", false)) {
-            main.post(() -> sink.onLog("Pairing skipped (" + (pairRes.error != null ? pairRes.error : "HTTP " + pairRes.code) + ") — you can pair right after setup."));
-            return;
+            if (log != null) log.accept("Pairing skipped (" + pairRes.message() + ") — you can pair right after setup.");
+            return false;
         }
         String id = pairRes.json.optString("id", "");
-        if (id.isEmpty()) return;
-        long deadline = System.currentTimeMillis() + 25_000L;
+        if (id.isEmpty()) return false;
+        long deadline = System.currentTimeMillis() + 60_000L;
         while (System.currentTimeMillis() < deadline && !disposed) {
-            try { Thread.sleep(1000); } catch (InterruptedException ie) { return; }
+            try { Thread.sleep(1200); } catch (InterruptedException ie) { return false; }
             TvApi.ApiResponse st = api.pairStatus(id);
-            if (st.code != 200 || st.json == null) continue;
-            String state = st.json.optString("state", "");
-            if ("allowed".equals(state)) {
+            if (st.json != null && st.json.optBoolean("waiting", false)) continue;
+            if (st.isOk() && st.json.has("token")) {
                 String tok = st.json.optString("token", "");
                 if (!tok.isEmpty()) {
                     api.setToken(tok);
-                    prefs.edit().putString("token", tok).apply();
-                    main.post(() -> sink.onLog("Paired phone automatically with TV."));
+                    SecureKeyStore.putSecret(prefs, "token", tok);
+                    if (log != null) log.accept("Paired phone with TV.");
+                    return true;
                 }
-                return;
             }
-            if ("refused".equals(state) || "expired".equals(state)) {
-                main.post(() -> sink.onLog("TV pairing prompt was " + state + " — you can pair later."));
-                return;
+            if (st.code == 200 && st.json != null && !st.isOk()) {
+                if (log != null) log.accept("TV pairing stopped: " + st.message());
+                return false;
             }
         }
+        if (log != null) log.accept("Pairing timed out — you can tap Allow on TV and retry.");
+        return false;
     }
 
     private TvProfile inspectQuickFallback(String host, int port) {
@@ -971,6 +1056,9 @@ final class TvSetupController implements TvSetupWizard.Host {
     }
 
     private void emitApply(TvSetupWizard.ApplySink sink, int idx, int total, String label, String detail, int pct) {
+        if (applyOverlayActive && api != null && !api.getToken().isEmpty()) {
+            api.showSetupOverlay(label, detail, pct);
+        }
         main.post(() -> sink.onStep(idx, total, label, detail, pct));
     }
 

@@ -556,9 +556,9 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     }
     let mut diff = 0u8;
     for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+        diff = core::hint::black_box(diff | core::hint::black_box(x ^ y));
     }
-    diff == 0
+    core::hint::black_box(diff) == 0
 }
 
 fn is_open_path(p: &str) -> bool {
@@ -788,4 +788,19 @@ fn send_raw(
     pkt.extend_from_slice(body);
     out.write_all(&pkt)?;
     out.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ct_eq;
+
+    #[test]
+    fn test_ct_eq_cases() {
+        assert!(ct_eq(b"", b""));
+        assert!(ct_eq(b"secret-token-123", b"secret-token-123"));
+        assert!(!ct_eq(b"secret-token-123", b"secret-token-124"));
+        assert!(!ct_eq(b"secret-token-123", b"Xecret-token-123"));
+        assert!(!ct_eq(b"short", b"longer"));
+        assert!(!ct_eq(b"longer", b"short"));
+    }
 }

@@ -350,11 +350,8 @@ public final class MainActivity extends Activity {
         aiTtsEnabled = prefs.getBoolean("ai_tts", true);
         wakeEnabledSimple = prefs.getBoolean("wake_simple", true);
         wakeEnabledFull = prefs.getBoolean("wake_full", false);
-        // Migrate legacy Gemini key seamlessly into per-provider storage
-        String legacyGemini = prefs.getString("gemini_key", "");
-        if (!legacyGemini.isEmpty() && !prefs.contains("ai_key_gemini")) {
-            prefs.edit().putString("ai_key_gemini", legacyGemini).apply();
-        }
+        // Migrate legacy Gemini key into encrypted per-provider storage and remove plaintext legacy entry
+        SecureKeyStore.migrateLegacyGeminiKey(prefs);
         aiProvider = prefs.getString("ai_provider", AiAssistant.PROV_GEMINI);
         aiLocalUrl = prefs.getString("ai_local_url", "http://192.168.1.100:11434/v1/chat/completions");
         quickInputLabel = sanitizeQuickLabel(prefs.getString("quick_input_label", "CCTV"));
@@ -365,7 +362,7 @@ public final class MainActivity extends Activity {
                 : (prefs.getBoolean("use_dpad", false) ? 1 : 0);
         currentTab = prefs.getString("tab", TAB_REMOTE);
         String ip = prefs.getString("tv_ip", DEFAULT_TV_IP);
-        String token = prefs.getString("token", "");
+        String token = SecureKeyStore.getSecret(prefs, "token");
         api = new TvApi(ip, token);
 
         Window w = getWindow();
@@ -1978,12 +1975,11 @@ public final class MainActivity extends Activity {
             AiAssistant.ProviderMeta meta = AiAssistant.metaFor(aiProvider);
             SharedPreferences.Editor ed = prefs.edit();
             String k = aiKeyInput.getText().toString().trim();
-            boolean hadSavedKey = !prefs.getString("ai_key_" + aiProvider, "").isEmpty()
-                    || (AiAssistant.PROV_GEMINI.equals(aiProvider) && !prefs.getString("gemini_key", "").isEmpty());
+            boolean hadSavedKey = !SecureKeyStore.getSecret(prefs, "ai_key_" + aiProvider).isEmpty();
             if (!AiAssistant.PROV_NONE.equals(aiProvider) && !k.isEmpty()) {
-                ed.putString("ai_key_" + aiProvider, k);
+                SecureKeyStore.putSecret(ed, "ai_key_" + aiProvider, k);
                 if (AiAssistant.PROV_GEMINI.equals(aiProvider)) {
-                    ed.putString("gemini_key", k);
+                    ed.remove(SecureKeyStore.LEGACY_GEMINI_KEY);
                 }
             }
             String m = aiModelInput.getText().toString().trim();
@@ -2624,7 +2620,7 @@ public final class MainActivity extends Activity {
                         pairBtn.setAlpha(1f);
                         pairWaitText.setVisibility(View.GONE);
                         api.setToken(tok);
-                        prefs.edit().putString("token", tok).apply();
+                        SecureKeyStore.putSecret(prefs, "token", tok);
                         fastPool.execute(api::warmFast);
                         UiKit.haptic(this, hapticsEnabled, true);
                         toast("Paired with TV");
@@ -2673,7 +2669,7 @@ public final class MainActivity extends Activity {
         applySimplePadMode();
         api.setToken("");
         fastPool.execute(api::closeFast);
-        prefs.edit().remove("token").apply();
+        SecureKeyStore.removeSecret(prefs, "token");
         bannerCache.evictAll();
         synchronized (this) {
             keyQueue.clear();
@@ -4870,10 +4866,9 @@ public final class MainActivity extends Activity {
             @Override
             public AiAssistant.Config loadAiConfig(String providerId) {
                 String pid = (providerId == null || providerId.isEmpty()) ? aiProvider : providerId;
-                String k = prefs.getString("ai_key_" + pid, "");
-                if (k.isEmpty() && AiAssistant.PROV_GEMINI.equals(pid)) {
-                    k = prefs.getString("gemini_key", "");
-                }
+                String k = AiAssistant.PROV_GEMINI.equals(pid)
+                        ? SecureKeyStore.migrateLegacyGeminiKey(prefs)
+                        : SecureKeyStore.getSecret(prefs, "ai_key_" + pid);
                 String model = prefs.getString("ai_model_" + pid, "");
                 return new AiAssistant.Config(pid, k, model, aiLocalUrl);
             }
@@ -4884,7 +4879,10 @@ public final class MainActivity extends Activity {
                 aiProvider = providerId;
                 SharedPreferences.Editor ed = prefs.edit().putString("ai_provider", providerId);
                 if (key != null && !key.trim().isEmpty()) {
-                    ed.putString("ai_key_" + providerId, key.trim());
+                    SecureKeyStore.putSecret(ed, "ai_key_" + providerId, key.trim());
+                    if (AiAssistant.PROV_GEMINI.equals(providerId)) {
+                        ed.remove(SecureKeyStore.LEGACY_GEMINI_KEY);
+                    }
                 }
                 if (model != null) {
                     ed.putString("ai_model_" + providerId, model.trim());
@@ -4979,10 +4977,9 @@ public final class MainActivity extends Activity {
     }
 
     private AiAssistant.Config currentAiConfig() {
-        String k = prefs.getString("ai_key_" + aiProvider, "");
-        if (k.isEmpty() && AiAssistant.PROV_GEMINI.equals(aiProvider)) {
-            k = prefs.getString("gemini_key", "");
-        }
+        String k = AiAssistant.PROV_GEMINI.equals(aiProvider)
+                ? SecureKeyStore.migrateLegacyGeminiKey(prefs)
+                : SecureKeyStore.getSecret(prefs, "ai_key_" + aiProvider);
         String model = prefs.getString("ai_model_" + aiProvider, "");
         return new AiAssistant.Config(aiProvider, k, model, aiLocalUrl);
     }
@@ -5063,9 +5060,10 @@ public final class MainActivity extends Activity {
                 .setMessage("Removes the stored API key for " + meta.label + " from this phone.")
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton("Clear Key", (d, w) -> {
-                    SharedPreferences.Editor ed = prefs.edit().remove("ai_key_" + aiProvider);
+                    SharedPreferences.Editor ed = prefs.edit();
+                    SecureKeyStore.removeSecret(ed, "ai_key_" + aiProvider);
                     if (AiAssistant.PROV_GEMINI.equals(aiProvider)) {
-                        ed.remove("gemini_key");
+                        ed.remove(SecureKeyStore.LEGACY_GEMINI_KEY);
                     }
                     ed.apply();
                     if (aiKeyInput != null) aiKeyInput.setText("");
@@ -5305,7 +5303,12 @@ public final class MainActivity extends Activity {
         UiKit.haptic(this, hapticsEnabled, true);
         if (aiDialog != null && aiDialog.isShowing()) {
             syncWakeWord();
-            if (launchMicImmediately) startAiMic();
+            if (launchMicImmediately) {
+                if (api != null && !api.getToken().isEmpty()) {
+                    netPool.execute(() -> api.showAiOverlay("Listening…"));
+                }
+                startAiMic();
+            }
             return;
         }
         Dialog d = new Dialog(this, android.R.style.Theme_DeviceDefault_NoActionBar);
@@ -5835,80 +5838,92 @@ public final class MainActivity extends Activity {
         final JSONArray histSnapshot = snapshotAiHistory();
 
         netPool.execute(() -> {
-            String screenObs = null;
-            String actionFeedback = null;
-            AiAssistant.Plan lastPlan = null;
-            String finalReply = "Done!";
-            String finalLang = AiAssistant.detectLangCode(text);
-            StringBuilder stepsLog = new StringBuilder();
-            StringBuilder fullTrace = new StringBuilder();
+            final boolean overlayReady = api != null && !api.getToken().isEmpty();
+            if (overlayReady) api.showAiOverlay("Thinking…");
+            try {
+                String screenObs = null;
+                String actionFeedback = null;
+                boolean uiUnreadable = false;
+                AiAssistant.Plan lastPlan = null;
+                String finalReply = "Done!";
+                String finalLang = AiAssistant.detectLangCode(text);
+                StringBuilder stepsLog = new StringBuilder();
+                StringBuilder fullTrace = new StringBuilder();
 
-            for (int loop = 0; loop < 3; loop++) {
-                if (loop > 0) refreshLiveStateForAi();
-                boolean fwSnapshot = fastwayActive;
-                String fgSnapshot = currentFgPkg == null ? "" : currentFgPkg;
-                boolean spSnapshot = fgSnapshot.toLowerCase(Locale.US).contains("spotify");
-                String stateSummary = formatLiveStateSummary(fwSnapshot, spSnapshot, fgSnapshot);
-                AiAssistant.TvContext tvCtx = buildTvContext(stateSummary, hasFwInstalled, fwSnapshot, spSnapshot, fgSnapshot, text);
+                for (int loop = 0; loop < 3; loop++) {
+                    if (loop > 0) refreshLiveStateForAi();
+                    boolean fwSnapshot = fastwayActive;
+                    String fgSnapshot = currentFgPkg == null ? "" : currentFgPkg;
+                    boolean spSnapshot = fgSnapshot.toLowerCase(Locale.US).contains("spotify");
+                    String stateSummary = formatLiveStateSummary(fwSnapshot, spSnapshot, fgSnapshot);
+                    AiAssistant.TvContext tvCtx = buildTvContext(stateSummary, hasFwInstalled, fwSnapshot, spSnapshot, fgSnapshot, text);
 
-                AiAssistant.Plan plan = AiAssistant.plan(text, aiCfg, refs, tvCtx, histSnapshot, screenObs, actionFeedback);
-                lastPlan = plan;
-                finalLang = plan.lang;
-                if (plan.fromAi) {
-                    appendStep(stepsLog, plan.modelBadge.isEmpty() ? (plan.usedTier2 ? "Smart AI" : "Fast AI") : plan.modelBadge);
-                    setAiStepStatus(stepsLog.toString());
-                }
-                ExecOutcome out = executeAiActions(plan, stepsLog, aiCfg.isReady() ? "1" : "");
-                if (!out.actionTrace.isEmpty()) {
-                    if (fullTrace.length() > 0) fullTrace.append(", ");
-                    fullTrace.append(out.actionTrace);
-                }
-                finalReply = out.reply;
-                if (loop < 2 && aiCfg.isReady()) {
-                    if (out.nextScreenObs != null) {
-                        screenObs = out.nextScreenObs;
-                        actionFeedback = out.actionTrace.isEmpty() ? null : out.actionTrace;
-                        appendStep(stepsLog, "Reading TV screen…");
+                    AiAssistant.Plan plan = AiAssistant.plan(text, aiCfg, refs, tvCtx, histSnapshot, screenObs, actionFeedback);
+                    lastPlan = plan;
+                    finalLang = plan.lang;
+                    if (plan.fromAi) {
+                        appendStep(stepsLog, plan.modelBadge.isEmpty() ? (plan.usedTier2 ? "Smart AI" : "Fast AI") : plan.modelBadge);
                         setAiStepStatus(stepsLog.toString());
-                        continue;
+                        if (overlayReady) api.showAiOverlay(plan.modelBadge.isEmpty() ? "Running…" : plan.modelBadge);
                     }
-                    if (out.hadFailure && !out.actionTrace.isEmpty()) {
-                        screenObs = null;
-                        actionFeedback = out.actionTrace;
-                        appendStep(stepsLog, "Retrying…");
-                        setAiStepStatus(stepsLog.toString());
-                        continue;
+                    ExecOutcome out = executeAiActions(plan, stepsLog, aiCfg.isReady() ? "1" : "", uiUnreadable);
+                    if (out.screenUnreadable) uiUnreadable = true;
+                    if (!out.actionTrace.isEmpty()) {
+                        if (fullTrace.length() > 0) fullTrace.append(", ");
+                        fullTrace.append(out.actionTrace);
                     }
+                    finalReply = out.reply;
+                    if (loop < 2 && aiCfg.isReady()) {
+                        if (out.nextScreenObs != null) {
+                            screenObs = out.nextScreenObs;
+                            actionFeedback = out.actionTrace.isEmpty() ? null : out.actionTrace;
+                            String label = out.screenUnreadable ? "Using playbook…" : "Reading TV screen…";
+                            appendStep(stepsLog, label);
+                            setAiStepStatus(stepsLog.toString());
+                            if (overlayReady) api.showAiOverlay(label);
+                            continue;
+                        }
+                        if (out.hadFailure && !out.actionTrace.isEmpty()) {
+                            screenObs = null;
+                            actionFeedback = out.actionTrace;
+                            appendStep(stepsLog, "Retrying…");
+                            setAiStepStatus(stepsLog.toString());
+                            if (overlayReady) api.showAiOverlay("Retrying…");
+                            continue;
+                        }
+                    }
+                    break;
                 }
-                break;
-            }
-            if (lastPlan != null && lastPlan.error == null) {
-                appendAiHistory(text, finalReply, fullTrace.toString());
-            }
-            final String replyToShow = finalReply;
-            final String langToSpeak = finalLang;
-            main.post(() -> {
-                if (aiOrb != null) aiOrb.setState(VoiceOrbView.DONE);
-                long remBurst = wakeBurstUntilMs - SystemClock.elapsedRealtime();
-                if (aiAura != null) {
-                    if (remBurst > 0L) {
-                        final RoxAuraView auraRef = aiAura;
-                        main.postDelayed(() -> {
-                            if (aiAura == auraRef) auraRef.setState(RoxAuraView.DONE);
-                        }, remBurst);
+                if (lastPlan != null && lastPlan.error == null) {
+                    appendAiHistory(text, finalReply, fullTrace.toString());
+                }
+                final String replyToShow = finalReply;
+                final String langToSpeak = finalLang;
+                main.post(() -> {
+                    if (aiOrb != null) aiOrb.setState(VoiceOrbView.DONE);
+                    long remBurst = wakeBurstUntilMs - SystemClock.elapsedRealtime();
+                    if (aiAura != null) {
+                        if (remBurst > 0L) {
+                            final RoxAuraView auraRef = aiAura;
+                            main.postDelayed(() -> {
+                                if (aiAura == auraRef) auraRef.setState(RoxAuraView.DONE);
+                            }, remBurst);
+                        } else {
+                            aiAura.setState(RoxAuraView.DONE);
+                        }
+                    }
+                    if (aiDialogReply != null) {
+                        aiDialogReply.setText(replyToShow);
+                        UiKit.jellyPop(aiDialogReply, 0.96f, 0.96f, 240);
                     } else {
-                        aiAura.setState(RoxAuraView.DONE);
+                        toast(replyToShow);
                     }
-                }
-                if (aiDialogReply != null) {
-                    aiDialogReply.setText(replyToShow);
-                    UiKit.jellyPop(aiDialogReply, 0.96f, 0.96f, 240);
-                } else {
-                    toast(replyToShow);
-                }
-                speakReply(replyToShow, langToSpeak);
-                UiKit.haptic(this, hapticsEnabled, true);
-            });
+                    speakReply(replyToShow, langToSpeak);
+                    UiKit.haptic(this, hapticsEnabled, true);
+                });
+            } finally {
+                if (overlayReady) api.clearOverlay();
+            }
         });
     }
 
@@ -5922,16 +5937,22 @@ public final class MainActivity extends Activity {
         final String nextScreenObs;
         final String actionTrace;
         final boolean hadFailure;
+        final boolean screenUnreadable;
 
         ExecOutcome(String reply, String nextScreenObs) {
-            this(reply, nextScreenObs, "", false);
+            this(reply, nextScreenObs, "", false, false);
         }
 
         ExecOutcome(String reply, String nextScreenObs, String actionTrace, boolean hadFailure) {
+            this(reply, nextScreenObs, actionTrace, hadFailure, false);
+        }
+
+        ExecOutcome(String reply, String nextScreenObs, String actionTrace, boolean hadFailure, boolean screenUnreadable) {
             this.reply = reply;
             this.nextScreenObs = nextScreenObs;
             this.actionTrace = actionTrace == null ? "" : actionTrace;
             this.hadFailure = hadFailure;
+            this.screenUnreadable = screenUnreadable;
         }
     }
 
@@ -5947,23 +5968,44 @@ public final class MainActivity extends Activity {
         trace.append(']');
     }
 
+    static boolean isScreenUnreadable(JSONObject json) {
+        if (json == null) return true;
+        if (json.optBoolean("secure", false)) return true;
+        JSONArray nodes = json.optJSONArray("nodes");
+        return nodes == null || nodes.length() <= 1;
+    }
+
+    static String unreadableScreenObs(JSONObject json, String reason) {
+        try {
+            JSONObject out = new JSONObject()
+                    .put("unreadable_screen", true)
+                    .put("reason", (reason == null || reason.isEmpty()) ? "unreadable" : reason)
+                    .put("nodes", new JSONArray());
+            if (json != null) {
+                String pkg = json.optString("pkg", "");
+                if (!pkg.isEmpty()) out.put("pkg", pkg);
+                if (json.optBoolean("secure", false)) out.put("secure", true);
+                int w = json.optInt("width", 0);
+                int h = json.optInt("height", 0);
+                if (w > 0 && h > 0) out.put("width", w).put("height", h);
+            }
+            return out.toString();
+        } catch (Exception e) {
+            return "{\"unreadable_screen\":true,\"nodes\":[]}";
+        }
+    }
+
     static String compactUiObs(JSONObject json) {
-        if (json == null) return "{\"secure\":true,\"nodes\":[]}";
+        if (json == null) return "{\"secure\":true,\"unreadable_screen\":true,\"nodes\":[]}";
         int w = json.optInt("width", 0);
         int h = json.optInt("height", 0);
         if (json.optBoolean("secure", false)) {
-            try {
-                JSONObject out = new JSONObject()
-                        .put("pkg", json.optString("pkg"))
-                        .put("secure", true)
-                        .put("nodes", new JSONArray());
-                if (w > 0 && h > 0) out.put("width", w).put("height", h);
-                return out.toString();
-            } catch (Exception e) {
-                return "{\"pkg\":\"" + json.optString("pkg") + "\",\"secure\":true,\"nodes\":[]}";
-            }
+            return unreadableScreenObs(json, "secure_screen");
         }
         JSONArray src = json.optJSONArray("nodes");
+        if (src == null || src.length() <= 1) {
+            return unreadableScreenObs(json, "sparse_nodes");
+        }
         JSONArray slim = new JSONArray();
         if (src != null) {
             for (int i = 0; i < Math.min(45, src.length()); i++) {
@@ -6086,10 +6128,11 @@ public final class MainActivity extends Activity {
         return "Playing " + title + " on Spotify.";
     }
 
-    private ExecOutcome executeAiActions(AiAssistant.Plan plan, StringBuilder stepsLog, String keySnapshot) {
+    private ExecOutcome executeAiActions(AiAssistant.Plan plan, StringBuilder stepsLog, String keySnapshot, boolean skipGetScreen) {
         StringBuilder extra = new StringBuilder();
         StringBuilder trace = new StringBuilder();
         boolean hadFailure = false;
+        boolean screenUnreadable = false;
         String overrideReply = null;
         String nextScreenObs = null;
         boolean needRebootConfirm = false;
@@ -6372,12 +6415,18 @@ public final class MainActivity extends Activity {
                         break;
                     }
                     case "get_screen": {
+                        if (skipGetScreen) {
+                            appendActionTrace(trace, "get_screen", true, null);
+                            break;
+                        }
                         TvApi.ApiResponse ui = api.uiDump();
                         if (ui.isOk() && ui.json != null) {
                             cacheTvScreenSize(ui.json);
-                            if (ui.json.optBoolean("secure", false)) {
-                                appendActionTrace(trace, "get_screen", false, "secure_screen");
-                                extra.append(" (This TV screen is protected and cannot be read.)");
+                            if (isScreenUnreadable(ui.json)) {
+                                screenUnreadable = true;
+                                String reason = ui.json.optBoolean("secure", false) ? "secure_screen" : "sparse_nodes";
+                                appendActionTrace(trace, "get_screen", true, null);
+                                nextScreenObs = unreadableScreenObs(ui.json, reason);
                             } else {
                                 appendActionTrace(trace, "get_screen", true, null);
                                 nextScreenObs = compactUiObs(ui.json);
@@ -6550,7 +6599,7 @@ public final class MainActivity extends Activity {
                     .show());
         }
         return new ExecOutcome((overrideReply != null ? overrideReply : plan.reply) + extra,
-                nextScreenObs, trace.toString(), hadFailure);
+                nextScreenObs, trace.toString(), hadFailure, screenUnreadable);
     }
 
     private void toast(String msg) {

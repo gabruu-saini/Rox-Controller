@@ -238,6 +238,12 @@ final class TvSetupWizard {
         boolean hasMicPermission();
         void onWizardFinished(String tvIp, boolean launchSimpleMode);
         default void onWizardClosed() {}
+        default void probeRemoteHttp(String tvIp, Consumer<Boolean> onResult) {
+            if (onResult != null) onResult.accept(false);
+        }
+        default void connectDirectToRemote(String tvIp, Consumer<String> onLog, Consumer<Boolean> onDone) {
+            if (onDone != null) onDone.accept(false);
+        }
     }
 
     static void show(Activity activity, UiKit.Colors colors, Host host) {
@@ -351,6 +357,12 @@ final class TvSetupWizard {
         private TextView provNextBtn;
         private TextView provRetryBtn;
         private TextView provCancelBtn;
+        private LinearLayout provDirectCard;
+        private TextView provDirectBtn;
+        private boolean remoteHttpReachable;
+        private boolean connectingDirect;
+        private int remoteProbeToken;
+        private String probedHost = "";
 
         // Step 2 Views
         private final Map<String, View> presetCards = new LinkedHashMap<>();
@@ -561,6 +573,7 @@ final class TvSetupWizard {
                 w.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             }
             provisionToken++;
+            remoteProbeToken++;
             planToken++;
             applyToken++;
             if (provisioning) {
@@ -870,6 +883,7 @@ final class TvSetupWizard {
                                 if (portInput != null) portInput.setText(String.valueOf(activePort));
                                 UiKit.jellyPop(ipInput, 0.98f, 0.95f, 240);
                                 showStep0Status("Found TV at " + clean, colors.green);
+                                probeRemoteForActiveHost();
                             } else {
                                 showStep0Status("No TV found automatically. Type the TV IP above.", colors.warningFg);
                             }
@@ -982,6 +996,33 @@ final class TvSetupWizard {
 
             body.addView(banner, cardMargin(12));
 
+            // Optional direct bypass when RoxControllerTV is already running on :8080
+            provDirectCard = new LinearLayout(activity);
+            provDirectCard.setOrientation(LinearLayout.HORIZONTAL);
+            provDirectCard.setGravity(Gravity.CENTER_VERTICAL);
+            provDirectCard.setBackground(UiKit.outlined(activity,
+                    colors.surfaceContainer, 18,
+                    UiKit.Colors.applyAlpha(colors.green, 0x77), 1.1f));
+            provDirectCard.setPadding(dp(14), dp(12), dp(12), dp(12));
+            provDirectCard.setVisibility(View.GONE);
+
+            LinearLayout directTextCol = new LinearLayout(activity);
+            directTextCol.setOrientation(LinearLayout.VERTICAL);
+            TextView directTitle = makeText("Rox Launcher detected", 13.5f, colors.onSurface, true);
+            directTextCol.addView(directTitle);
+            TextView directSub = makeText("Skip ADB and pair straight to the remote.", 12f, colors.onSurfaceVariant, false);
+            directSub.setPadding(0, dp(2), dp(8), 0);
+            directTextCol.addView(directSub);
+            provDirectCard.addView(directTextCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            provDirectBtn = secondaryButton("Connect to Remote");
+            provDirectBtn.setTextSize(12.5f);
+            provDirectBtn.setPadding(dp(12), dp(8), dp(12), dp(8));
+            provDirectBtn.setOnClickListener(v -> connectDirectFromStep1());
+            provDirectCard.addView(provDirectBtn, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)));
+            body.addView(provDirectCard, cardMargin(10));
+
             // 6 visual step rows
             provStepsCard = new LinearLayout(activity);
             provStepsCard.setOrientation(LinearLayout.VERTICAL);
@@ -1017,7 +1058,13 @@ final class TvSetupWizard {
         private void beginProvision() {
             final int token = ++provisionToken;
             provisioning = true;
+            connectingDirect = false;
             lastSummary = null;
+            if (!activeHost.equalsIgnoreCase(probedHost)) {
+                remoteHttpReachable = false;
+            }
+            updateDirectConnectUi();
+            probeRemoteForActiveHost();
 
             provErrorCard.setVisibility(View.GONE);
             provHwChips.setVisibility(View.GONE);
@@ -1108,6 +1155,7 @@ final class TvSetupWizard {
                             }
                         }
                         rebuildBottomBarForStep(1);
+                        updateDirectConnectUi();
                         if (summary != null && summary.ok && provNextBtn != null) {
                             UiKit.jellyPop(provNextBtn, 0.94f, 0.92f, 360);
                         }
@@ -1138,6 +1186,89 @@ final class TvSetupWizard {
             provBannerSub.setText("Tap Retry Setup whenever you're ready.");
             markActiveAsError(provRows);
             rebuildBottomBarForStep(1);
+            updateDirectConnectUi();
+        }
+
+        private void probeRemoteForActiveHost() {
+            final String targetHost = safe(activeHost).trim();
+            if (targetHost.isEmpty()) return;
+            probedHost = targetHost;
+            final int probeTok = ++remoteProbeToken;
+            try {
+                host.probeRemoteHttp(targetHost, reachable -> safeUi(() -> {
+                    if (probeTok != remoteProbeToken) return;
+                    if (!targetHost.equalsIgnoreCase(activeHost)) return;
+                    remoteHttpReachable = Boolean.TRUE.equals(reachable);
+                    updateDirectConnectUi();
+                }));
+            } catch (Exception ignored) {
+            }
+        }
+
+        private void updateDirectConnectUi() {
+            if (provDirectCard == null || provDirectBtn == null) return;
+            boolean alreadyProvisionedOk = lastSummary != null && lastSummary.ok;
+            boolean show = (remoteHttpReachable || connectingDirect) && !alreadyProvisionedOk;
+            boolean wasHidden = provDirectCard.getVisibility() != View.VISIBLE;
+            provDirectCard.setVisibility(show ? View.VISIBLE : View.GONE);
+            provDirectBtn.setEnabled(!connectingDirect);
+            provDirectBtn.setAlpha(connectingDirect ? 0.6f : 1f);
+            provDirectBtn.setText(connectingDirect ? "Connecting…" : "Connect to Remote");
+            if (show && wasHidden) {
+                UiKit.jellyEnter(provDirectCard, 0, 8f);
+            }
+        }
+
+        private void connectDirectFromStep1() {
+            if (connectingDirect || activeHost.isEmpty()) return;
+            connectingDirect = true;
+            provisionToken++;
+            provisioning = false;
+            try {
+                host.cancelProvision();
+            } catch (Exception ignored) {
+            }
+            provErrorCard.setVisibility(View.GONE);
+            provPulseDot.setColor(colors.primary);
+            provPulseDot.start();
+            provProgressBar.setIndeterminate(true);
+            provBannerTitle.setText("Pairing directly over Wi-Fi…");
+            provBannerSub.setText("Watch your TV and tap Allow with your remote.");
+            provLogDrawer.append("Skipping ADB — connecting directly to " + activeHost + ":8080…");
+            updateDirectConnectUi();
+            rebuildBottomBarForStep(1);
+            try {
+                host.connectDirectToRemote(
+                        activeHost,
+                        log -> safeUi(() -> provLogDrawer.append(log)),
+                        ok -> safeUi(() -> {
+                            if (Boolean.TRUE.equals(ok)) {
+                                provPulseDot.stop();
+                                provProgressBar.setIndeterminate(false);
+                                String hostOnly = activeHost;
+                                safeDismiss();
+                                try {
+                                    host.onWizardFinished(hostOnly, false);
+                                } catch (Exception ignored) {
+                                }
+                            } else {
+                                connectingDirect = false;
+                                provPulseDot.stop();
+                                provProgressBar.setIndeterminate(false);
+                                provPulseDot.setColor(colors.warningFg);
+                                provBannerTitle.setText("Direct pairing didn't finish");
+                                provBannerSub.setText("Tap Allow on your TV and retry Connect to Remote.");
+                                updateDirectConnectUi();
+                                rebuildBottomBarForStep(1);
+                            }
+                        }));
+            } catch (Exception e) {
+                connectingDirect = false;
+                provPulseDot.stop();
+                provProgressBar.setIndeterminate(false);
+                updateDirectConnectUi();
+                rebuildBottomBarForStep(1);
+            }
         }
 
         private void populateHwChips(ChipFlowLayout flow, ProvisionSummary s) {

@@ -226,6 +226,7 @@ final class TvApi {
     // ------------------------------------------------------------ standard HTTP pool
 
     ApiResponse getJson(String path) { return requestJson("GET", path, null, null, 8000); }
+    ApiResponse getJson(String path, int timeoutMs) { return requestJson("GET", path, null, null, timeoutMs); }
     ApiResponse postJson(String path, JSONObject body) {
         byte[] bytes = body == null ? new byte[0] : body.toString().getBytes(StandardCharsets.UTF_8);
         return requestJson("POST", path, bytes, body == null ? null : "application/json; charset=utf-8", 8000);
@@ -313,8 +314,29 @@ final class TvApi {
     ApiResponse getTvConfig() { return getJson("/api/config"); }
     ApiResponse postTvConfig(JSONObject cfg) { return postJson("/api/config", cfg); }
     ApiResponse resetTvConfig() { return postJson("/api/config/reset", null); }
-    ApiResponse uiDump() { return getJson("/api/ui"); }
+    ApiResponse uiDump() { return getJson("/api/ui", 6000); }
     ApiResponse tapScreen(int x, int y) { return postJson("/api/tap?x=" + x + "&y=" + y, null); }
+    void showSetupOverlay(String title, String detail, int pct) {
+        try {
+            int p = Math.max(0, Math.min(100, pct));
+            requestJson("POST", "/api/overlay?mode=setup&title=" + enc(title == null ? "" : title)
+                    + "&detail=" + enc(detail == null ? "" : detail) + "&pct=" + p, new byte[0], null, 1500);
+        } catch (Throwable ignored) {
+        }
+    }
+    void showAiOverlay(String text) {
+        try {
+            requestJson("POST", "/api/overlay?mode=ai&text=" + enc(text == null ? "" : text),
+                    new byte[0], null, 1500);
+        } catch (Throwable ignored) {
+        }
+    }
+    void clearOverlay() {
+        try {
+            requestJson("POST", "/api/overlay?mode=clear", new byte[0], null, 1500);
+        } catch (Throwable ignored) {
+        }
+    }
     ApiResponse tvSetting(String key, String value) {
         return postJson("/api/settings?key=" + enc(key) + "&value=" + enc(value), null);
     }
@@ -408,15 +430,20 @@ final class TvApi {
         return found.get();
     }
 
-    private static boolean probeTv(String ip) {
-        if (ip == null || ip.isEmpty()) return false;
+    static boolean probeTv(String ip) {
+        return probeTv(ip, 280, 8000);
+    }
+
+    static boolean probeTv(String ip, int connectTimeoutMs, int readTimeoutMs) {
+        if (ip == null || ip.trim().isEmpty()) return false;
+        String cleanIp = ip.trim();
         try (Socket s = new Socket()) {
-            s.connect(new InetSocketAddress(ip, PORT), 280);
+            s.connect(new InetSocketAddress(cleanIp, PORT), connectTimeoutMs);
         } catch (Exception e) {
             return false;
         }
-        TvApi api = new TvApi(ip, "");
-        ApiResponse r = api.getJson("/api/pair/status?id=__probe__");
+        TvApi api = new TvApi(cleanIp, "");
+        ApiResponse r = api.getJson("/api/pair/status?id=__probe__", readTimeoutMs);
         return r.code == 200 && r.json != null && r.json.optString("error").contains("No pairing request");
     }
 

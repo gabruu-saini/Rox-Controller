@@ -41,6 +41,9 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /**
  * The phone control page: a tiny HTTP server on the home network (port 8080).
@@ -63,6 +66,12 @@ final class PhoneServer {
     private volatile boolean stopped;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService pool = Executors.newFixedThreadPool(10);
+    private final ExecutorService uiDumpPool = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "rox-ui-dump");
+        t.setDaemon(true);
+        return t;
+    });
+    private final StatusOverlay overlay;
     private final AudioManager audio;
     private final SecureRandom rnd = new SecureRandom();
     private volatile ServerSocket server;
@@ -106,6 +115,7 @@ final class PhoneServer {
         tvdSecret = sec;
         audio = (AudioManager) this.c.getSystemService(Context.AUDIO_SERVICE);
         keys = new KeyInjector(this.c);
+        overlay = new StatusOverlay(this.c);
     }
 
     void start() {
@@ -116,10 +126,12 @@ final class PhoneServer {
 
     void stop() {
         stopped = true;
+        if (overlay != null) overlay.clear();
         try {
             if (server != null) server.close();
         } catch (Exception ignored) {
         }
+        uiDumpPool.shutdownNow();
         pool.shutdownNow();
     }
 
@@ -475,6 +487,13 @@ final class PhoneServer {
                 return;
             case "/api/settings":
                 json(out, 200, applyTvSetting(param(r, "key"), param(r, "value")), ka);
+                return;
+            case "/api/overlay":
+                if (!"POST".equals(r.method)) {
+                    json(out, 405, err("method not allowed"), ka);
+                    return;
+                }
+                json(out, 200, handleOverlay(r), ka);
                 return;
             case "/api/banner":
                 byte[] png = banner(param(r, "pkg"));
@@ -1220,8 +1239,16 @@ final class PhoneServer {
             }
             if (!fgPkg.isEmpty()) out.put("pkg", fgPkg);
 
-            String dumpOut = keys.exec("rm -f /data/local/tmp/ai_ui.xml; uiautomator dump /data/local/tmp/ai_ui.xml 2>&1; cat /data/local/tmp/ai_ui.xml 2>/dev/null");
-            if (dumpOut.contains("ERROR:") || !dumpOut.contains("<node")) {
+            String dumpOut;
+            Future<String> dumpFuture = uiDumpPool.submit(() ->
+                    keys.exec("rm -f /data/local/tmp/ai_ui.xml; uiautomator dump /data/local/tmp/ai_ui.xml 2>&1; cat /data/local/tmp/ai_ui.xml 2>/dev/null"));
+            try {
+                dumpOut = dumpFuture.get(4, TimeUnit.SECONDS);
+            } catch (TimeoutException te) {
+                dumpFuture.cancel(true);
+                return out.put("secure", true).put("timeout", true);
+            }
+            if (dumpOut == null || dumpOut.contains("ERROR:") || !dumpOut.contains("<node")) {
                 return out.put("secure", true);
             }
             JSONArray nodes = new JSONArray();
@@ -1255,6 +1282,58 @@ final class PhoneServer {
             out.put("error", e.getMessage());
         }
         return out;
+    }
+
+    private JSONObject handleOverlay(Req r) throws Exception {
+        StatusOverlay.Spec spec = parseOverlaySpec(
+                param(r, "mode"), param(r, "title"), param(r, "detail"), param(r, "pct"), param(r, "text"));
+        if (spec == null) return err("invalid mode");
+        if (StatusOverlay.MODE_CLEAR.equals(spec.mode)) {
+            overlay.clear();
+            return ok().put("shown", false);
+        }
+        boolean shown = overlay.show(spec);
+        return ok().put("shown", shown);
+    }
+
+    static StatusOverlay.Spec parseOverlaySpec(String mode, String title, String detail, String pctRaw, String text) {
+        String m = mode == null ? "" : mode.trim().toLowerCase(Locale.US);
+        if (!StatusOverlay.MODE_SETUP.equals(m)
+                && !StatusOverlay.MODE_AI.equals(m)
+                && !StatusOverlay.MODE_CLEAR.equals(m)) {
+            return null;
+        }
+        String cleanTitle = sanitizeOverlayText(title, 48);
+        String cleanDetail = sanitizeOverlayText(detail, 96);
+        String cleanText = sanitizeOverlayText(text, 64);
+        int pct = -1;
+        if (pctRaw != null && !pctRaw.trim().isEmpty()) {
+            try {
+                pct = Math.max(0, Math.min(100, Integer.parseInt(pctRaw.trim())));
+            } catch (NumberFormatException ignored) {
+                pct = -1;
+            }
+        }
+        return new StatusOverlay.Spec(m, cleanTitle, cleanDetail, pct, cleanText);
+    }
+
+    static String sanitizeOverlayText(String raw, int maxLen) {
+        if (raw == null || raw.isEmpty() || maxLen <= 0) return "";
+        StringBuilder sb = new StringBuilder(Math.min(raw.length(), maxLen));
+        boolean prevSpace = true;
+        for (int i = 0; i < raw.length() && sb.length() < maxLen; i++) {
+            char ch = raw.charAt(i);
+            if (ch < 0x20 || ch == 0x7F || ch == ' ') {
+                if (!prevSpace) {
+                    sb.append(' ');
+                    prevSpace = true;
+                }
+            } else {
+                sb.append(ch);
+                prevSpace = false;
+            }
+        }
+        return sb.toString().trim();
     }
 
     private static String xmlAttr(String tag, String attr) {

@@ -307,17 +307,20 @@ final class AiAssistant {
             );
         }
 
-        boolean smart = (screenObservation != null)
-                || (actionFeedback != null && !actionFeedback.trim().isEmpty())
-                || isComplexCommand(text, history != null && history.length() > 0);
+        boolean smart = shouldUseTier2(text, history != null && history.length() > 0, screenObservation, actionFeedback);
         String systemPrompt = buildSystemPrompt(text, channels, tvCtx);
         StringBuilder userBuilder = new StringBuilder(text);
         if (actionFeedback != null && !actionFeedback.trim().isEmpty()) {
             userBuilder.append("\n[Previous step result]: ").append(actionFeedback.trim());
         }
         if (screenObservation != null) {
-            userBuilder.append("\n[Current TV screen observation]: ").append(screenObservation)
-                    .append("\nChoose the exact tap/key action to finish the user's request, or reply if done.");
+            boolean unreadable = screenObservation.contains("\"unreadable_screen\":true");
+            userBuilder.append("\n[Current TV screen observation]: ").append(screenObservation);
+            if (unreadable) {
+                userBuilder.append("\nScreen is protected or unreadable (DRM/OpenGL). Do NOT call get_screen again; use App hint / D-pad keys or explain clearly if unavailable.");
+            } else {
+                userBuilder.append("\nChoose the exact tap/key action to finish the user's request, or reply if done.");
+            }
         } else if (actionFeedback != null && !actionFeedback.trim().isEmpty()) {
             userBuilder.append("\nSelf-correct with an alternative safe action or explain clearly if unavailable.");
         }
@@ -510,6 +513,16 @@ final class AiAssistant {
         if (u.endsWith("/chat/completions")) return u;
         if (u.endsWith("/v1")) return u + "/chat/completions";
         return u + "/v1/chat/completions";
+    }
+
+    static boolean shouldUseTier2(String raw, boolean hasHistory,
+                                  String screenObservation, String actionFeedback) {
+        boolean hasFeedback = actionFeedback != null && !actionFeedback.trim().isEmpty();
+        boolean feedbackHasError = hasFeedback && actionFeedback.contains("-> err");
+        if (feedbackHasError) return true;
+        if (screenObservation != null) return false;
+        if (hasFeedback) return true;
+        return isComplexCommand(raw, hasHistory);
     }
 
     private static boolean isComplexCommand(String raw, boolean hasHistory) {
