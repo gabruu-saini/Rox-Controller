@@ -116,6 +116,12 @@ final class TvSetupWizard {
         String quickHdmiInput = "";
         String quickHdmiName = "";
         String voiceLang = "en";
+        boolean installMrowser = true;
+        boolean installKodi = true;
+        boolean mrowserAlreadyInstalled = false;
+        boolean kodiAlreadyInstalled = false;
+        int storageFreeMb = 0;
+        boolean lowStorageForKodi = false;
         List<UiDisableItem> disableItems = new ArrayList<>();
         List<String> rejectedNotes = new ArrayList<>();
         Map<String, String> appLabels = new LinkedHashMap<>();
@@ -148,6 +154,7 @@ final class TvSetupWizard {
         final String abi;
         final String androidRelease;
         final int ramMb;
+        final int storageFreeMb;
         final String artifactSource; // "github" | "bundled" | "mixed"
         final boolean tvdRunning;
         final boolean healthOk;
@@ -160,11 +167,20 @@ final class TvSetupWizard {
                          int ramMb, String artifactSource, boolean tvdRunning,
                          boolean healthOk, List<UiApp> installedApps, List<String> hdmiInputs,
                          String error, String hint) {
+            this(ok, tvModel, abi, androidRelease, ramMb, 0, artifactSource, tvdRunning,
+                    healthOk, installedApps, hdmiInputs, error, hint);
+        }
+
+        ProvisionSummary(boolean ok, String tvModel, String abi, String androidRelease,
+                         int ramMb, int storageFreeMb, String artifactSource, boolean tvdRunning,
+                         boolean healthOk, List<UiApp> installedApps, List<String> hdmiInputs,
+                         String error, String hint) {
             this.ok = ok;
             this.tvModel = tvModel == null ? "" : tvModel;
             this.abi = abi == null ? "" : abi;
             this.androidRelease = androidRelease == null ? "" : androidRelease;
             this.ramMb = ramMb;
+            this.storageFreeMb = storageFreeMb;
             this.artifactSource = artifactSource == null ? "" : artifactSource;
             this.tvdRunning = tvdRunning;
             this.healthOk = healthOk;
@@ -257,19 +273,21 @@ final class TvSetupWizard {
         };
         private static final String[] APPLY_DEFAULT_LABELS = {
                 "Saving rollback snapshot",
-                "Applying launcher layout",
-                "Updating dock & hidden apps",
-                "Tuning speed & animation",
-                "Applying Private DNS",
-                "Updating app states"
+                "Updating TV launcher layout",
+                "Applying safe optimizations",
+                "Setting up optional TV apps",
+                "Setting default Home launcher",
+                "Syncing remote shortcuts",
+                "All set!"
         };
         private static final String[] APPLY_DEFAULT_DETAILS = {
                 "Backing up current TV settings",
                 "Pushing columns, wallpaper & greeting",
-                "Organizing your TV Home row",
-                "Setting system transition speed",
-                "Configuring allowlisted DNS host",
-                "Applying reversible app toggles"
+                "Tuning speed, DNS & reversible apps",
+                "Installing mrowser & Kodi if selected",
+                "Switching TV Home button to Rox Launcher",
+                "Updating Quick HDMI toggle & preferences",
+                "Rollback saved for one-tap Undo"
         };
 
         private final Activity activity;
@@ -2048,6 +2066,33 @@ final class TvSetupWizard {
             }
             reviewContent.addView(sysCard, cardMargin(12));
 
+            // Optional TV Apps Card (on-demand download; keeps phone APK compact)
+            LinearLayout optAppsCard = makeCard(20, colors.surfaceContainer);
+            optAppsCard.addView(makeText("Optional TV Apps", 14f, colors.onSurface, true));
+            TextView optAppsSub = makeText("Downloaded on-demand over HTTPS during setup (never bundled in phone APK).",
+                    12f, colors.onSurfaceVariant, false);
+            optAppsSub.setPadding(0, dp(2), 0, dp(4));
+            optAppsCard.addView(optAppsSub);
+
+            String mrowserSub = plan.mrowserAlreadyInstalled
+                    ? "Already installed — will configure as default browser"
+                    : "Downloads latest official APK (~5 MB) and sets as default browser. If Play Protect prompts on TV, choose Install anyway.";
+            makeSwitchRow(optAppsCard, "Install mrowser — Default TV Browser", mrowserSub,
+                    plan.installMrowser, checked -> plan.installMrowser = checked);
+
+            String kodiSub;
+            if (plan.kodiAlreadyInstalled) {
+                kodiSub = "Already installed — will verify storage/file access";
+            } else if (plan.lowStorageForKodi) {
+                kodiSub = "Unchecked: only " + plan.storageFreeMb
+                        + " MB free on TV (< 250 MB). Toggle ON to install anyway.";
+            } else {
+                kodiSub = "Downloads latest stable APK for TV CPU (~65 MB) with file access";
+            }
+            makeSwitchRow(optAppsCard, "Install Kodi — Media & File Explorer", kodiSub,
+                    plan.installKodi, checked -> plan.installKodi = checked);
+            reviewContent.addView(optAppsCard, cardMargin(12));
+
             // Reversible App Disable List
             LinearLayout disCard = makeCard(20, colors.surfaceContainer);
             LinearLayout disHead = new LinearLayout(activity);
@@ -2864,6 +2909,12 @@ final class TvSetupWizard {
             copy.quickHdmiInput = src.quickHdmiInput;
             copy.quickHdmiName = src.quickHdmiName;
             copy.voiceLang = src.voiceLang;
+            copy.installMrowser = src.installMrowser;
+            copy.installKodi = src.installKodi;
+            copy.mrowserAlreadyInstalled = src.mrowserAlreadyInstalled;
+            copy.kodiAlreadyInstalled = src.kodiAlreadyInstalled;
+            copy.storageFreeMb = src.storageFreeMb;
+            copy.lowStorageForKodi = src.lowStorageForKodi;
             if (src.disableItems != null) {
                 for (UiDisableItem it : src.disableItems) {
                     copy.disableItems.add(new UiDisableItem(it.pkg, it.label, it.reason, it.risk, it.selected, it.locked));

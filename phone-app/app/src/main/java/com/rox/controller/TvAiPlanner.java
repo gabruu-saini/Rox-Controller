@@ -31,6 +31,12 @@ final class TvAiPlanner {
     static final String PRESET_CINEMA = "cinema";
     static final String PRESET_SPEED = "speed";
 
+    @FunctionalInterface
+    interface JsonCaller {
+        AiAssistant.RawResult call(AiAssistant.Config cfg, String sysPrompt, String usrPrompt,
+                                   boolean useTier2, int maxTokens);
+    }
+
     private static final int MAX_PROMPT_APPS = 80;
     private static final int PLAN_MAX_TOKENS = 900;
 
@@ -168,6 +174,11 @@ final class TvAiPlanner {
     private TvAiPlanner() {}
 
     static TvPersonalizePlan plan(AiAssistant.Config aiCfg, TvProfile profile, UserPrefs prefs) {
+        return plan(aiCfg, profile, prefs, AiAssistant::callJsonPrompt);
+    }
+
+    static TvPersonalizePlan plan(AiAssistant.Config aiCfg, TvProfile profile, UserPrefs prefs,
+                                  JsonCaller caller) {
         UserPrefs safePrefs = prefs != null ? prefs : UserPrefs.defaults();
         if (aiCfg == null || !aiCfg.isReady()) {
             String note = (aiCfg == null || AiAssistant.PROV_NONE.equals(aiCfg.provider))
@@ -176,32 +187,51 @@ final class TvAiPlanner {
             return buildHeuristicPlan(profile, safePrefs, note);
         }
 
+        JsonCaller safeCaller = caller != null ? caller : AiAssistant::callJsonPrompt;
         String sysPrompt = buildSystemPrompt();
         String usrPrompt = buildUserPrompt(profile, safePrefs);
-        AiAssistant.RawResult res = AiAssistant.callJsonPrompt(aiCfg, sysPrompt, usrPrompt, false, PLAN_MAX_TOKENS);
-        if (res == null || !res.ok || res.text.trim().isEmpty()) {
-            String err = (res != null && res.error != null && !res.error.isEmpty()) ? res.error : "empty";
-            return buildHeuristicPlan(profile, safePrefs, "AI unavailable (" + err + ") — used offline preset");
-        }
+        boolean needDock = profile != null && hasAnyCandidateDockApp(profile);
 
-        String jsonTxt = AiAssistant.extractJsonObject(res.text);
-        if (jsonTxt == null) {
-            return buildHeuristicPlan(profile, safePrefs, "AI reply was not JSON — used offline preset");
-        }
+        // Attempt 1 (Tier 1 fast model); on malformed JSON or empty dock, escalate once to Tier 2.
+        String fallbackReason = null;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            boolean useTier2 = (attempt == 1);
+            String promptForAttempt = useTier2
+                    ? (usrPrompt + "\n[Retry note]: Previous response had " + fallbackReason
+                            + ". Return ONLY valid JSON matching the schema with a non-empty dock_packages array from enabled apps.")
+                    : usrPrompt;
+            AiAssistant.RawResult res = safeCaller.call(aiCfg, sysPrompt, promptForAttempt, useTier2, PLAN_MAX_TOKENS);
+            if (res == null || !res.ok || res.text.trim().isEmpty()) {
+                String err = (res != null && res.error != null && !res.error.isEmpty()) ? res.error : "empty";
+                return buildHeuristicPlan(profile, safePrefs, "AI unavailable (" + err + ") — used offline preset");
+            }
 
-        final JSONObject rawJson;
-        try {
-            rawJson = new JSONObject(jsonTxt);
-        } catch (JSONException e) {
-            return buildHeuristicPlan(profile, safePrefs, "AI JSON parse failed — used offline preset");
-        }
+            String jsonTxt = AiAssistant.extractJsonObject(res.text);
+            if (jsonTxt == null) {
+                fallbackReason = "non-JSON output";
+                if (!useTier2) continue;
+                return buildHeuristicPlan(profile, safePrefs, "AI reply was not JSON — used offline preset");
+            }
 
-        String sourceTag = "ai:" + normalizeSourceTag(res.providerBadge, aiCfg.provider);
-        TvPersonalizePlan validated = TvPersonalizePlan.validateAndSanitize(rawJson, profile, safePrefs, sourceTag);
-        if (profile != null && hasAnyCandidateDockApp(profile) && validated.dockPackages.isEmpty()) {
-            return buildHeuristicPlan(profile, safePrefs, "AI returned empty dock — used offline preset");
+            final JSONObject rawJson;
+            try {
+                rawJson = new JSONObject(jsonTxt);
+            } catch (JSONException e) {
+                fallbackReason = "invalid JSON syntax";
+                if (!useTier2) continue;
+                return buildHeuristicPlan(profile, safePrefs, "AI JSON parse failed — used offline preset");
+            }
+
+            String sourceTag = "ai:" + normalizeSourceTag(res.providerBadge, aiCfg.provider);
+            TvPersonalizePlan validated = TvPersonalizePlan.validateAndSanitize(rawJson, profile, safePrefs, sourceTag);
+            if (needDock && validated.dockPackages.isEmpty()) {
+                fallbackReason = "empty dock_packages";
+                if (!useTier2) continue;
+                return buildHeuristicPlan(profile, safePrefs, "AI returned empty dock — used offline preset");
+            }
+            return validated;
         }
-        return validated;
+        return buildHeuristicPlan(profile, safePrefs, "AI unavailable — used offline preset");
     }
 
     static TvPersonalizePlan buildHeuristicPlan(TvProfile profile, UserPrefs prefs, String note) {
@@ -296,6 +326,7 @@ final class TvAiPlanner {
         }
 
         String dnsHost = p.adBlockDns ? TvPersonalizePlan.DNS_ADGUARD : "";
+        boolean kodiDefaultOn = !TvPersonalizePlan.isLowStorageForKodi(profile);
 
         StringBuilder sum = new StringBuilder();
         sum.append("Preset ").append(p.preset);
@@ -304,6 +335,7 @@ final class TvAiPlanner {
         else if (animScale == 0.5f) sum.append(", 0.5x animations for low RAM");
         if (trimCaches) sum.append(", cache trim");
         if (p.adBlockDns) sum.append(", AdGuard DNS");
+        if (!kodiDefaultOn) sum.append(", Kodi unchecked (low TV storage)");
         if (!candidates.isEmpty()) sum.append(", ").append(candidates.size()).append(" optional debloat item(s)");
         if (note != null && !note.trim().isEmpty()) {
             sum.append(" (").append(note.trim()).append(")");
@@ -332,6 +364,8 @@ final class TvAiPlanner {
                 quickHdmiIn,
                 p.quickHdmiName,
                 p.voiceLang,
+                true,
+                kodiDefaultOn,
                 candidates,
                 notes
         );

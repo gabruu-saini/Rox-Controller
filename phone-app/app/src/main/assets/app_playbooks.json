@@ -1,0 +1,131 @@
+{
+  "version": 2,
+  "playbooks": {
+    "com.rox.controller.tv": {
+      "name": "Rox Launcher",
+      "aliases": ["rox launcher", "home screen", "tv home"],
+      "nav_style": "home_dock",
+      "ui_dump_reliable": false,
+      "search_flow": "No in-app search; use open_app with exact package or label.",
+      "navigation_hints": "Custom home UI exposes only clock/network text; never rely on tap coords for app tiles—call open_app directly.",
+      "deep_links": []
+    },
+    "com.android.tv.settings": {
+      "name": "Settings",
+      "aliases": ["android settings", "tv settings", "settings", "system settings"],
+      "nav_style": "right_drawer",
+      "ui_dump_reliable": true,
+      "search_flow": "No search box; scroll right drawer via D-pad up/down or use setting actions (wifi_settings, bt_settings, display_settings, sound_settings, app_settings).",
+      "navigation_hints": "Drawer rows on right expose #title/#summary/#main_container; OK opens section, Back exits.",
+      "deep_links": ["package:"]
+    },
+    "com.android.vending": {
+      "name": "Play Store",
+      "aliases": ["play store", "google play", "app store", "store"],
+      "nav_style": "top_tabs",
+      "ui_dump_reliable": true,
+      "search_flow": "Tap Search at top-right or navigate up+right to Search tab, press OK, type app name.",
+      "navigation_hints": "Top bar has Search, Apps, Games tabs; content rows expose labeled clickable app cards. Press OK to open install details.",
+      "deep_links": ["market:", "https://play.google.com/", "ACTION_SEARCH"]
+    },
+    "com.google.android.youtube.tv": {
+      "name": "YouTube",
+      "aliases": ["youtube", "yt"],
+      "nav_style": "left_rail",
+      "ui_dump_reliable": false,
+      "search_flow": "Prefer play_youtube intent; manually press Left for rail then Up to Search.",
+      "navigation_hints": "Cobalt/WebView surface emits 1 unlabeled node; use play_youtube or blind D-pad (Back opens rail, OK selects, playpause toggles).",
+      "deep_links": ["vnd.youtube:", "vnd.youtube.launch:", "https://www.youtube.com/", "MEDIA_PLAY_FROM_SEARCH"]
+    },
+    "com.google.android.youtube.tvmusic": {
+      "name": "YouTube Music",
+      "aliases": ["youtube music", "yt music", "ytm"],
+      "nav_style": "left_rail",
+      "ui_dump_reliable": false,
+      "search_flow": "Launch via open_app; press Left for rail then Up to Search. Supports MEDIA_PLAY_FROM_SEARCH.",
+      "navigation_hints": "Shares YouTube Cobalt shell with 1 unlabeled node; use D-pad and media keys (playpause/next/prev).",
+      "deep_links": ["https://music.youtube.com/", "MEDIA_PLAY_FROM_SEARCH"]
+    },
+    "com.spotify.tv.android": {
+      "name": "Spotify",
+      "aliases": ["spotify"],
+      "nav_style": "top_tabs",
+      "ui_dump_reliable": true,
+      "search_flow": "Prefer play_spotify (spotify:search:<q>); manually tap #navigation_tab_search on top bar.",
+      "navigation_hints": "Top tabs: Home, #navigation_tab_search, #navigation_tab_your_library. Track/playlist cards are labeled; press OK (not playpause) to start playback.",
+      "deep_links": ["spotify:", "https://open.spotify.com/"]
+    },
+    "com.soundcloud.android": {
+      "name": "SoundCloud",
+      "aliases": ["soundcloud", "sound cloud"],
+      "nav_style": "left_rail",
+      "ui_dump_reliable": true,
+      "search_flow": "Tap #drawerSearchButton in left rail or press Left/Down to Search, then type query.",
+      "navigation_hints": "Left rail exposes #drawerSettingsButton (top), #drawerLibraryButton, #drawerSearchButton with full IDs and labels.",
+      "deep_links": ["soundcloud:", "sc:", "ACTION_SEARCH", "MEDIA_PLAY_FROM_SEARCH"]
+    },
+    "com.amazon.amazonvideo.livingroom": {
+      "name": "Prime Video",
+      "aliases": ["prime video", "amazon prime", "prime"],
+      "nav_style": "left_rail",
+      "ui_dump_reliable": false,
+      "search_flow": "Press Left to open sidebar then Up to Search (or use play_media); tap coords won't match inner items.",
+      "navigation_hints": "Custom #ignite_surface emits only 1 full-screen node; navigate blindly with D-pad arrows, OK, Back, and media keys.",
+      "deep_links": ["https://app.primevideo.com/", "https://watch.amazon.com/"]
+    },
+    "in.startv.hotstar": {
+      "name": "JioHotstar",
+      "aliases": ["jiohotstar", "hotstar", "jio hotstar"],
+      "nav_style": "left_rail",
+      "ui_dump_reliable": true,
+      "search_flow": "Prefer play_media (hotstar search URL) or press Left to sidebar then Search.",
+      "navigation_hints": "Native UI exposes labeled buttons (e.g. #btn_continue on intro/age gate); tap or press OK to proceed past gates.",
+      "deep_links": ["hotstar:", "https://www.hotstar.com/", "ACTION_SEARCH"]
+    },
+    "com.graymatrix.did": {
+      "name": "ZEE5",
+      "aliases": ["zee5", "zee 5", "zee"],
+      "nav_style": "drm_secure",
+      "ui_dump_reliable": false,
+      "search_flow": "FLAG_SECURE blocks screen reading; use D-pad Left for menu then Up to Search.",
+      "navigation_hints": "Always returns secure=true with 0 nodes; rely on blind D-pad (Up/Down/Left/Right/OK/Back) and media keys only.",
+      "deep_links": ["zee5:", "https://www.zee5.com/"]
+    },
+    "com.sonyliv": {
+      "name": "Sony LIV",
+      "aliases": ["sonyliv", "sony liv", "sony"],
+      "nav_style": "left_rail",
+      "ui_dump_reliable": true,
+      "search_flow": "Press Left to open navigation rail for Search/Home; profile icon #profile_image_holder sits bottom-left.",
+      "navigation_hints": "Leanback rows show #row_header and #iv_play_indicator (Play Now), though many poster cards lack titles—prefer D-pad navigation.",
+      "deep_links": ["sonyliv:", "sony:", "https://"]
+    },
+    "com.plexapp.android": {
+      "name": "Plex",
+      "aliases": ["plex", "plex tv"],
+      "nav_style": "top_tabs",
+      "ui_dump_reliable": true,
+      "search_flow": "Use D-pad Left/Up to top nav tabs (#primary-navigation-home, -trending, -activity) to browse; search via top bar/rail.",
+      "navigation_hints": "Rich accessibility dump: #row-scroller-*-* cards carry full titles/descriptions and content-desc for direct tap or OK.",
+      "deep_links": ["plex:", "https://watch.plex.tv/"]
+    },
+    "org.xbmc.kodi": {
+      "name": "Kodi",
+      "aliases": ["kodi", "file explorer", "files", "file manager"],
+      "nav_style": "custom_gl_kodi",
+      "ui_dump_reliable": false,
+      "search_flow": "Open via open_app org.xbmc.kodi; screen dump is always empty—navigate with D-pad arrows, OK, Back, and Context/Menu.",
+      "navigation_hints": "Custom OpenGL UI exposes 0 nodes; never call get_screen/tap. Use D-pad Up/Down on left menu (Movies/TV/Videos/Files) and Back to return.",
+      "deep_links": ["file:", "content:", "ACTION_SEARCH"]
+    },
+    "net.mrowser": {
+      "name": "mrowser",
+      "aliases": ["mrowser", "browser", "web browser", "internet"],
+      "nav_style": "dpad_cursor",
+      "ui_dump_reliable": true,
+      "search_flow": "Focus #homeUrlInput ('Search or type a web address'), press OK if needed, type URL/search text, then press enter.",
+      "navigation_hints": "Top bar exposes #homeUrlInput, #homeHistoryButton, #homeDownloadsButton, #homeSettingsButton; page renders inside #webView.",
+      "deep_links": ["http:", "https:"]
+    }
+  }
+}

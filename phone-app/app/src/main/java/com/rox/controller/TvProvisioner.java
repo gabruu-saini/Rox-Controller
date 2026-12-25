@@ -42,6 +42,10 @@ import java.util.regex.Pattern;
 public final class TvProvisioner {
     public static final String GITHUB_LATEST_RELEASE_URL =
             "https://api.github.com/repos/gabruu-saini/Rox-Controller/releases/latest";
+    public static final String MROWSER_LATEST_RELEASE_URL =
+            "https://api.github.com/repos/m-salehi-v/mrowser/releases/latest";
+    public static final String KODI_RELEASES_BASE_URL =
+            "https://mirrors.kodi.tv/releases/android/";
     public static final String BUNDLE_ASSET_DIR = "tv-bundle";
     public static final String BUNDLE_MANIFEST_ASSET = "tv-bundle/manifest.json";
     public static final String TV_PKG = "com.rox.controller.tv";
@@ -53,15 +57,18 @@ public final class TvProvisioner {
 
     private static final int TOTAL_STEPS = 6;
     private static final long MAX_APK_BYTES = 64L * 1024L * 1024L;
+    private static final long MAX_OPTIONAL_APK_BYTES = 160L * 1024L * 1024L;
     private static final long MAX_TVD_BYTES = 16L * 1024L * 1024L;
     private static final int MAX_TEXT_BYTES = 64 * 1024;
-    private static final int MAX_REDIRECTS = 4;
-    private static final String USER_AGENT = "RoxController/0.9 (Android)";
+    private static final int MAX_REDIRECTS = 5;
+    private static final String USER_AGENT = "RoxController/0.10.7 (Android)";
 
     private static final Pattern HEX64 = Pattern.compile("(?i)\\b([0-9a-f]{64})\\b");
     private static final Pattern SHA_LINE = Pattern.compile("(?i)^([0-9a-f]{64})\\s+\\*?([^\\s]+)$");
     private static final Pattern HDMI_PORT_PAT = Pattern.compile("(?i)hdmi[_\\s-]*(\\d+)|port\\s*[=:]\\s*(\\d+)");
     private static final Pattern VERSION_NAME_PAT = Pattern.compile("versionName=([^\\s]+)");
+    private static final Pattern KODI_APK_HREF_PAT =
+            Pattern.compile("(?i)href=\"(kodi-(\\d+)\\.(\\d+)(?:\\.(\\d+))?-[^\"]*\\.apk)\"");
 
     private static final Map<String, String> KNOWN_APP_LABELS = buildKnownLabels();
 
@@ -1485,6 +1492,7 @@ public final class TvProvisioner {
         m.put("com.stremio.one", "Stremio");
         m.put("com.esaba.downloader", "Downloader");
         m.put("com.phlox.tvwebbrowser", "TV Bro");
+        m.put("net.mrowser", "mrowser");
         m.put("com.lonelycatgames.Xplore", "X-plore");
         m.put("com.cxinventor.file.explorer", "Cx File Explorer");
         m.put("com.android.vending", "Play Store");
@@ -1496,7 +1504,407 @@ public final class TvProvisioner {
         return Collections.unmodifiableMap(m);
     }
 
+    // ------------------------------------------------------------ optional apps (mrowser & Kodi)
+
+    static final class OptionalInstallOutcome {
+        final List<String> newlyInstalledPackages;
+        final List<String> warnings;
+        final String prevDefaultBrowser;
+        final boolean mrowserReady;
+        final boolean kodiReady;
+        final boolean defaultBrowserUpdated;
+
+        OptionalInstallOutcome(List<String> newlyInstalledPackages, List<String> warnings,
+                               String prevDefaultBrowser, boolean mrowserReady,
+                               boolean kodiReady, boolean defaultBrowserUpdated) {
+            this.newlyInstalledPackages = Collections.unmodifiableList(new ArrayList<>(newlyInstalledPackages));
+            this.warnings = Collections.unmodifiableList(new ArrayList<>(warnings));
+            this.prevDefaultBrowser = safe(prevDefaultBrowser);
+            this.mrowserReady = mrowserReady;
+            this.kodiReady = kodiReady;
+            this.defaultBrowserUpdated = defaultBrowserUpdated;
+        }
+    }
+
+    static String resolveKodiMirrorDir(String primaryAbi, String abiListCsv) {
+        String abi = primaryAbi == null ? "" : primaryAbi.trim().toLowerCase(Locale.US);
+        String list = abiListCsv == null ? "" : abiListCsv.trim().toLowerCase(Locale.US);
+        if ("arm64-v8a".equals(abi)) return "arm64-v8a";
+        if ("armeabi-v7a".equals(abi) || "armeabi".equals(abi)) return "arm";
+        if ("x86".equals(abi)) return "x86";
+        if ("x86_64".equals(abi)) {
+            // Kodi mirrors publish arm64-v8a/arm/x86 (no x86_64 dir); prefer arm64-v8a when supported via abilist.
+            if (list.contains("arm64-v8a")) return "arm64-v8a";
+            return "x86";
+        }
+        if (list.contains("arm64-v8a")) return "arm64-v8a";
+        if (list.contains("armeabi-v7a")) return "arm";
+        if (list.contains("x86")) return "x86";
+        return null;
+    }
+
+    static String resolveKodiDirectoryUrl(String primaryAbi, String abiListCsv) {
+        String dir = resolveKodiMirrorDir(primaryAbi, abiListCsv);
+        return dir == null ? null : (KODI_RELEASES_BASE_URL + dir + "/");
+    }
+
+    static String parseLatestStableKodiApkUrl(String dirUrl, String html) {
+        if (dirUrl == null || dirUrl.isEmpty() || html == null || html.isEmpty()) return null;
+        String base = dirUrl.endsWith("/") ? dirUrl : (dirUrl + "/");
+        Matcher m = KODI_APK_HREF_PAT.matcher(html);
+        String bestFile = null;
+        int bestMajor = -1, bestMinor = -1, bestPatch = -1;
+        while (m.find()) {
+            String file = m.group(1);
+            if (file == null || !isSafeAssetName(file)) continue;
+            String lower = file.toLowerCase(Locale.US);
+            if (lower.contains("_rc") || lower.contains("_beta") || lower.contains("_alpha")
+                    || lower.contains("nightly") || lower.contains("-rc")
+                    || lower.contains("-beta") || lower.contains("-alpha")) {
+                continue;
+            }
+            int major = parsePositiveInt(m.group(2));
+            int minor = parsePositiveInt(m.group(3));
+            int patch = m.group(4) != null ? parsePositiveInt(m.group(4)) : 0;
+            boolean newer = (major > bestMajor)
+                    || (major == bestMajor && minor > bestMinor)
+                    || (major == bestMajor && minor == bestMinor && patch > bestPatch);
+            if (newer) {
+                bestMajor = major;
+                bestMinor = minor;
+                bestPatch = patch;
+                bestFile = file;
+            }
+        }
+        return bestFile == null ? null : (base + bestFile);
+    }
+
+    static String parseDefaultBrowserHolder(String roleOutput) {
+        if (roleOutput == null || roleOutput.trim().isEmpty()) return "";
+        for (String raw : roleOutput.split("[\\s,;]+")) {
+            String tok = raw.trim();
+            if (TvPersonalizePlan.isValidPackageName(tok)) return tok;
+        }
+        return "";
+    }
+
+    boolean isPackageInstalled(AdbTransport adb, String pkg) {
+        if (adb == null || !TvPersonalizePlan.isValidPackageName(pkg)) return false;
+        String out = safeShell(adb, "pm path " + pkg + " 2>/dev/null");
+        return out != null && out.contains("package:");
+    }
+
+    String readDefaultBrowserHolder(AdbTransport adb) {
+        if (adb == null) return "";
+        String out = safeShell(adb, "cmd role get-role-holders android.app.role.BROWSER 2>/dev/null");
+        return parseDefaultBrowserHolder(out);
+    }
+
+    OptionalInstallOutcome installAndSetupOptionalApps(
+            Context ctx,
+            AdbTransport adb,
+            boolean wantMrowser,
+            boolean wantKodi,
+            ProgressListener listener) {
+        List<String> newlyInstalled = new ArrayList<>();
+        List<String> warnings = new ArrayList<>();
+        String prevBrowser = "";
+        boolean mrowserReady = false;
+        boolean kodiReady = false;
+        boolean browserUpdated = false;
+
+        if (adb == null || (!wantMrowser && !wantKodi)) {
+            return new OptionalInstallOutcome(newlyInstalled, warnings, prevBrowser, false, false, false);
+        }
+
+        File dlDir = new File(ctx != null ? ctx.getCacheDir() : tempDir, "optional_apks");
+        if (!dlDir.isDirectory()) dlDir.mkdirs();
+
+        if (wantMrowser) {
+            try {
+                prevBrowser = readDefaultBrowserHolder(adb);
+                boolean installed = isPackageInstalled(adb, TvPersonalizePlan.MROWSER_PKG);
+                if (!installed) {
+                    emitLog(listener, "Downloading latest mrowser release over HTTPS…");
+                    File apk = downloadLatestMrowserApk(dlDir, listener);
+                    try {
+                        emitLog(listener, "Installing mrowser on TV…");
+                        installApkWithReconnectCheck(adb, TvPersonalizePlan.MROWSER_PKG, apk, listener);
+                        newlyInstalled.add(TvPersonalizePlan.MROWSER_PKG);
+                        installed = true;
+                        emitLog(listener, "Installed net.mrowser.");
+                    } finally {
+                        safeDelete(apk);
+                    }
+                } else {
+                    emitLog(listener, "mrowser is already installed — configuring defaults.");
+                }
+                if (installed) {
+                    mrowserReady = true;
+                    browserUpdated = configureMrowserPostInstall(adb, prevBrowser, listener);
+                }
+            } catch (Exception e) {
+                String w = "mrowser setup skipped: " + safeMsg(e);
+                warnings.add(w);
+                emitLog(listener, "WARN " + w);
+            }
+        }
+
+        if (wantKodi) {
+            try {
+                boolean installed = isPackageInstalled(adb, TvPersonalizePlan.KODI_PKG);
+                if (!installed) {
+                    String abi = safeShell(adb, "getprop ro.product.cpu.abi");
+                    String abilist = safeShell(adb, "getprop ro.product.cpu.abilist");
+                    String dirUrl = resolveKodiDirectoryUrl(abi, abilist);
+                    if (dirUrl == null) {
+                        throw new IOException("No Kodi Android build for ABI '" + abi + "'.");
+                    }
+                    emitLog(listener, "Resolving latest stable Kodi from " + dirUrl);
+                    String html = httpGetTextAnyHttps(dirUrl, 512 * 1024, "text/html");
+                    String apkUrl = parseLatestStableKodiApkUrl(dirUrl, html);
+                    if (apkUrl == null) {
+                        throw new IOException("Could not find a stable Kodi APK at " + dirUrl);
+                    }
+                    File apk = downloadOptionalApk(apkUrl, new File(dlDir, "kodi_latest.apk"),
+                            MAX_OPTIONAL_APK_BYTES, "Kodi", false, listener);
+                    try {
+                        emitLog(listener, "Installing Kodi on TV (this may take a minute)…");
+                        installApkWithReconnectCheck(adb, TvPersonalizePlan.KODI_PKG, apk, listener);
+                        newlyInstalled.add(TvPersonalizePlan.KODI_PKG);
+                        installed = true;
+                        emitLog(listener, "Installed org.xbmc.kodi.");
+                    } finally {
+                        safeDelete(apk);
+                    }
+                } else {
+                    emitLog(listener, "Kodi is already installed — verifying storage access.");
+                }
+                if (installed) {
+                    kodiReady = true;
+                    configureKodiPostInstall(adb, listener);
+                }
+            } catch (Exception e) {
+                String w = "Kodi setup skipped: " + safeMsg(e);
+                warnings.add(w);
+                emitLog(listener, "WARN " + w);
+            }
+        }
+
+        return new OptionalInstallOutcome(newlyInstalled, warnings, prevBrowser, mrowserReady, kodiReady, browserUpdated);
+    }
+
+    private File downloadLatestMrowserApk(File dir, ProgressListener listener)
+            throws IOException, CancelledException {
+        String jsonStr = httpGetText(MROWSER_LATEST_RELEASE_URL, MAX_TEXT_BYTES * 2, "application/vnd.github+json");
+        JSONObject release;
+        try {
+            release = new JSONObject(jsonStr);
+        } catch (Exception e) {
+            throw new IOException("Invalid JSON from mrowser releases API.", e);
+        }
+        JSONArray assets = release.optJSONArray("assets");
+        if (assets == null || assets.length() == 0) {
+            throw new IOException("No downloadable assets found in latest mrowser release.");
+        }
+        String chosenUrl = null;
+        for (int i = 0; i < assets.length(); i++) {
+            JSONObject a = assets.optJSONObject(i);
+            if (a == null) continue;
+            String name = a.optString("name", "");
+            String url = a.optString("browser_download_url", "");
+            if (name.equalsIgnoreCase("app-release.apk") && isAllowedGitHubUrl(url)) {
+                chosenUrl = url;
+                break;
+            }
+            if (chosenUrl == null && name.toLowerCase(Locale.US).endsWith(".apk") && isAllowedGitHubUrl(url)) {
+                chosenUrl = url;
+            }
+        }
+        if (chosenUrl == null) {
+            throw new IOException("No valid HTTPS APK asset found for mrowser.");
+        }
+        return downloadOptionalApk(chosenUrl, new File(dir, "mrowser_latest.apk"),
+                MAX_APK_BYTES, "mrowser", true, listener);
+    }
+
+    private File downloadOptionalApk(String urlStr, File dest, long maxBytes,
+                                     String label, boolean githubOnly, ProgressListener listener)
+            throws IOException, CancelledException {
+        File part = new File(dest.getParentFile(), dest.getName() + ".part");
+        safeDelete(part);
+        HttpURLConnection conn = null;
+        try {
+            conn = githubOnly
+                    ? openHttpsWithRedirects(urlStr, "*/*", 8_000, 30_000)
+                    : openAnyHttpsWithRedirects(urlStr, "*/*", 8_000, 45_000);
+            int code = conn.getResponseCode();
+            if (code != HttpURLConnection.HTTP_OK) {
+                throw new IOException("HTTP " + code + " downloading " + label);
+            }
+            long total = conn.getContentLengthLong();
+            if (total > maxBytes) {
+                throw new IOException(label + " APK exceeds max allowed size.");
+            }
+            try (InputStream in = conn.getInputStream();
+                 FileOutputStream out = new FileOutputStream(part)) {
+                byte[] buf = new byte[32 * 1024];
+                long written = 0;
+                int lastStepPct = -10;
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    checkCancelled();
+                    written += n;
+                    if (written > maxBytes) {
+                        throw new IOException(label + " APK exceeded max allowed size.");
+                    }
+                    out.write(buf, 0, n);
+                    if (total > 0) {
+                        int pct = (int) ((written * 100L) / total);
+                        if (pct >= lastStepPct + 10) {
+                            lastStepPct = pct;
+                            emitStep(listener, 2, "Installing optional TV apps",
+                                    "Downloading " + label + " (" + pct + "%, " + (written / (1024 * 1024)) + " MB)…",
+                                    40 + (pct / 5));
+                        }
+                    }
+                }
+                out.flush();
+            }
+            if (dest.exists()) safeDelete(dest);
+            if (!part.renameTo(dest)) {
+                throw new IOException("Could not finalize downloaded " + label + " APK.");
+            }
+            emitLog(listener, "Downloaded " + label + " (" + (dest.length() / 1024) + " KB).");
+            return dest;
+        } catch (IOException | CancelledException e) {
+            safeDelete(part);
+            throw e;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private boolean configureMrowserPostInstall(AdbTransport adb, String prevBrowser, ProgressListener listener) {
+        boolean roleSet = false;
+        if (TvPersonalizePlan.MROWSER_PKG.equals(prevBrowser)) {
+            emitLog(listener, "net.mrowser is already the default browser.");
+            roleSet = true;
+        } else {
+            String cmdRole = "cmd role add-role-holder android.app.role.BROWSER " + TvPersonalizePlan.MROWSER_PKG;
+            if (TvBackupStore.isSafeShellCommand(cmdRole)) {
+                AdbTransport.ShellResult r = null;
+                try { r = adb.shell(cmdRole); } catch (Exception ignored) {}
+                if (r != null && r.isOk()) {
+                    roleSet = true;
+                    emitLog(listener, "Set net.mrowser as default browser (BROWSER role).");
+                } else {
+                    // Android 9 fallback
+                    String[] fallbacks = {
+                            "pm set-default-browser " + TvPersonalizePlan.MROWSER_PKG,
+                            "cmd package set-default-browser " + TvPersonalizePlan.MROWSER_PKG
+                    };
+                    for (String fb : fallbacks) {
+                        if (!TvBackupStore.isSafeShellCommand(fb)) continue;
+                        try {
+                            AdbTransport.ShellResult fr = adb.shell(fb);
+                            if (fr != null && fr.isOk()) {
+                                roleSet = true;
+                                emitLog(listener, "Set net.mrowser as default browser (legacy fallback).");
+                                break;
+                            }
+                        } catch (Exception ignored) {}
+                    }
+                    if (!roleSet) {
+                        emitLog(listener, "Default browser role note: OEM ignored change (non-fatal).");
+                    }
+                }
+            }
+        }
+        grantBestEffort(adb, "pm grant " + TvPersonalizePlan.MROWSER_PKG + " android.permission.READ_EXTERNAL_STORAGE");
+        grantBestEffort(adb, "pm grant " + TvPersonalizePlan.MROWSER_PKG + " android.permission.WRITE_EXTERNAL_STORAGE");
+        return roleSet;
+    }
+
+    private void configureKodiPostInstall(AdbTransport adb, ProgressListener listener) {
+        grantBestEffort(adb, "pm grant " + TvPersonalizePlan.KODI_PKG + " android.permission.READ_EXTERNAL_STORAGE");
+        grantBestEffort(adb, "pm grant " + TvPersonalizePlan.KODI_PKG + " android.permission.WRITE_EXTERNAL_STORAGE");
+        boolean allFiles = grantBestEffort(adb, "appops set " + TvPersonalizePlan.KODI_PKG + " MANAGE_EXTERNAL_STORAGE allow");
+        emitLog(listener, allFiles
+                ? "Granted Kodi file/storage access (MANAGE_EXTERNAL_STORAGE)."
+                : "Granted best-effort Kodi storage permissions.");
+    }
+
+    static boolean isRecoverableInstallDrop(Throwable e) {
+        Throwable cur = e;
+        int depth = 0;
+        while (cur != null && depth < 6) {
+            if (cur instanceof java.io.EOFException || cur instanceof java.net.SocketTimeoutException) {
+                return true;
+            }
+            String msg = cur.getMessage();
+            if (msg != null) {
+                String lower = msg.toLowerCase(Locale.US);
+                if (lower.contains("eof") || lower.contains("timeout") || lower.contains("timed out")
+                        || lower.contains("connection dropped") || lower.contains("connection reset")
+                        || lower.contains("broken pipe") || lower.contains("closed")) {
+                    return true;
+                }
+            }
+            cur = cur.getCause();
+            depth++;
+        }
+        return false;
+    }
+
+    private void installApkWithReconnectCheck(AdbTransport adb, String pkg, File apk, ProgressListener listener)
+            throws IOException {
+        try {
+            adb.installApk(apk);
+        } catch (IOException e) {
+            if (!isRecoverableInstallDrop(e)) {
+                throw e;
+            }
+            emitLog(listener, "ADB connection interrupted during " + pkg
+                    + " install (e.g. Play Protect prompt) — reconnecting to check status…");
+            try {
+                adb.connect(5_000, 15_000);
+                if (isPackageInstalled(adb, pkg)) {
+                    emitLog(listener, "Recovered after reconnect — " + pkg + " is installed.");
+                    return;
+                }
+            } catch (Exception reconErr) {
+                emitLog(listener, "Reconnect check failed: " + safeMsg(reconErr));
+            }
+            throw e;
+        }
+    }
+
+    private static boolean grantBestEffort(AdbTransport adb, String cmd) {
+        if (adb == null || !TvBackupStore.isSafeShellCommand(cmd)) return false;
+        try {
+            AdbTransport.ShellResult r = adb.shell(cmd);
+            return r != null && r.isOk();
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
     // ------------------------------------------------------------ HTTP & I/O helpers
+
+    static boolean isAllowedHttpsUrl(String urlStr) {
+        try {
+            URL u = new URL(urlStr);
+            if (!"https".equalsIgnoreCase(u.getProtocol())) return false;
+            String host = u.getHost().toLowerCase(Locale.US);
+            return !host.isEmpty()
+                    && !host.equals("localhost")
+                    && !host.equals("127.0.0.1")
+                    && !host.equals("::1");
+        } catch (Exception e) {
+            return false;
+        }
+    }
 
     static boolean isAllowedGitHubUrl(String urlStr) {
         try {
@@ -1513,10 +1921,24 @@ public final class TvProvisioner {
 
     private static HttpURLConnection openHttpsWithRedirects(
             String urlStr, String accept, int connectTimeoutMs, int readTimeoutMs) throws IOException {
+        return openHttpsWithRedirectsInternal(urlStr, accept, connectTimeoutMs, readTimeoutMs, true);
+    }
+
+    private static HttpURLConnection openAnyHttpsWithRedirects(
+            String urlStr, String accept, int connectTimeoutMs, int readTimeoutMs) throws IOException {
+        return openHttpsWithRedirectsInternal(urlStr, accept, connectTimeoutMs, readTimeoutMs, false);
+    }
+
+    private static HttpURLConnection openHttpsWithRedirectsInternal(
+            String urlStr, String accept, int connectTimeoutMs, int readTimeoutMs,
+            boolean githubOnly) throws IOException {
         String current = urlStr;
         for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
-            if (!isAllowedGitHubUrl(current)) {
-                throw new IOException("Blocked non-GitHub or insecure download URL.");
+            boolean ok = githubOnly ? isAllowedGitHubUrl(current) : isAllowedHttpsUrl(current);
+            if (!ok) {
+                throw new IOException(githubOnly
+                        ? "Blocked non-GitHub or insecure download URL."
+                        : "Blocked insecure non-HTTPS download URL.");
             }
             HttpURLConnection conn = (HttpURLConnection) new URL(current).openConnection();
             conn.setInstanceFollowRedirects(false);
@@ -1538,6 +1960,22 @@ public final class TvProvisioner {
             return conn;
         }
         throw new IOException("Too many HTTP redirects.");
+    }
+
+    private static String httpGetTextAnyHttps(String urlStr, int maxBytes, String accept) throws IOException {
+        HttpURLConnection conn = null;
+        try {
+            conn = openAnyHttpsWithRedirects(urlStr, accept, 6_000, 12_000);
+            int code = conn.getResponseCode();
+            if (code != HttpURLConnection.HTTP_OK) {
+                throw new IOException("HTTP " + code);
+            }
+            try (InputStream in = conn.getInputStream()) {
+                return readUtf8Limited(in, maxBytes);
+            }
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
     }
 
     private static String httpGetText(String urlStr, int maxBytes, String accept) throws IOException {

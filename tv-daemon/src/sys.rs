@@ -1,6 +1,11 @@
 use std::collections::HashSet;
 use std::fs;
 use std::process::Command;
+use std::sync::OnceLock;
+
+const DEFAULT_SCREEN_WIDTH: i32 = 1280;
+const DEFAULT_SCREEN_HEIGHT: i32 = 720;
+static CACHED_SCREEN_SIZE: OnceLock<(i32, i32)> = OnceLock::new();
 
 const TRACKED_APPS: &[(&str, &str)] = &[
     ("com.netflix.ninja", "Netflix"),
@@ -126,12 +131,59 @@ fn df_data_mb() -> (u64, u64) {
     (0, 0)
 }
 
+pub fn parse_wm_size(output: &str) -> Option<(i32, i32)> {
+    let mut physical: Option<(i32, i32)> = None;
+    let mut override_sz: Option<(i32, i32)> = None;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        let (is_override, val) = if let Some(rest) = trimmed.strip_prefix("Override size:") {
+            (true, rest.trim())
+        } else if let Some(rest) = trimmed.strip_prefix("Physical size:") {
+            (false, rest.trim())
+        } else {
+            continue;
+        };
+        let mut parts = val.split('x');
+        let Some(ws) = parts.next() else { continue };
+        let Some(hs) = parts.next() else { continue };
+        if parts.next().is_some() {
+            continue;
+        }
+        let Ok(w) = ws.trim().parse::<i32>() else { continue };
+        let Ok(h) = hs.trim().parse::<i32>() else { continue };
+        if w > 0 && h > 0 {
+            if is_override {
+                override_sz = Some((w, h));
+            } else {
+                physical = Some((w, h));
+            }
+        }
+    }
+    override_sz.or(physical)
+}
+
+pub fn screen_size(mock: bool) -> (i32, i32) {
+    if mock {
+        return (DEFAULT_SCREEN_WIDTH, DEFAULT_SCREEN_HEIGHT);
+    }
+    *CACHED_SCREEN_SIZE.get_or_init(|| {
+        if let Ok(out) = Command::new("wm").arg("size").output() {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            if let Some(sz) = parse_wm_size(&txt) {
+                return sz;
+            }
+        }
+        (DEFAULT_SCREEN_WIDTH, DEFAULT_SCREEN_HEIGHT)
+    })
+}
+
 pub fn tap_screen(x: i32, y: i32, mock: bool) -> Result<(i32, i32), String> {
     if x < 0 || y < 0 {
         return Err("invalid coordinates".to_string());
     }
-    let cx = x.clamp(0, 1280);
-    let cy = y.clamp(0, 720);
+    let (w, h) = screen_size(mock);
+    let cx = x.clamp(0, w);
+    let cy = y.clamp(0, h);
     if mock {
         return Ok((cx, cy));
     }
@@ -161,22 +213,20 @@ pub fn trigger_home_am() {
 }
 
 pub fn ui_snapshot_json(mock: bool) -> String {
+    let (w, h) = screen_size(mock);
     if mock {
-        return "{\"ok\":true,\"engine\":\"rust-tvd\",\"secure\":false,\"pkg\":\"mock.app\",\"nodes\":[{\"t\":\"Play\",\"x\":640,\"y\":360,\"c\":true}]}".to_string();
+        return format!(
+            "{{\"ok\":true,\"engine\":\"rust-tvd\",\"secure\":false,\"pkg\":\"mock.app\",\"width\":{},\"height\":{},\"nodes\":[{{\"t\":\"Play\",\"x\":640,\"y\":360,\"c\":true}}]}}",
+            w, h
+        );
     }
     let mut pkg = String::new();
     if let Ok(out) = Command::new("dumpsys").args(["window", "windows"]).output() {
-        let txt = String::from_utf8_lossy(&out.stdout);
-        for line in txt.lines() {
-            if line.contains("mCurrentFocus") {
-                if let Some(pos) = line.find("u0 ") {
-                    let rest = &line[pos + 3..];
-                    if let Some(slash) = rest.find('/') {
-                        pkg = rest[..slash].trim().to_string();
-                        break;
-                    }
-                }
-            }
+        pkg = parse_focused_pkg(&String::from_utf8_lossy(&out.stdout));
+    }
+    if pkg.is_empty() {
+        if let Ok(out) = Command::new("dumpsys").arg("window").output() {
+            pkg = parse_focused_pkg(&String::from_utf8_lossy(&out.stdout));
         }
     }
 
@@ -194,15 +244,19 @@ pub fn ui_snapshot_json(mock: bool) -> String {
     };
     if xml.is_empty() || !xml.contains("<node") {
         return format!(
-            "{{\"ok\":true,\"engine\":\"rust-tvd\",\"secure\":true,\"pkg\":\"{}\",\"nodes\":[]}}",
-            json_escape(&pkg)
+            "{{\"ok\":true,\"engine\":\"rust-tvd\",\"secure\":true,\"pkg\":\"{}\",\"width\":{},\"height\":{},\"nodes\":[]}}",
+            json_escape(&pkg),
+            w,
+            h
         );
     }
 
     let nodes = parse_ui_nodes(&xml);
     format!(
-        "{{\"ok\":true,\"engine\":\"rust-tvd\",\"secure\":false,\"pkg\":\"{}\",\"nodes\":{}}}",
+        "{{\"ok\":true,\"engine\":\"rust-tvd\",\"secure\":false,\"pkg\":\"{}\",\"width\":{},\"height\":{},\"nodes\":{}}}",
         json_escape(&pkg),
+        w,
+        h,
         nodes
     )
 }
@@ -227,9 +281,10 @@ pub fn parse_ui_nodes(xml: &str) -> String {
 
         let text = xml_attr(tag, "text");
         let desc = xml_attr(tag, "content-desc");
+        let res_id = short_resource_id(&xml_attr(tag, "resource-id"));
         let clickable = xml_attr(tag, "clickable") == "true";
         let focused = xml_attr(tag, "focused") == "true";
-        if text.is_empty() && desc.is_empty() && !focused {
+        if text.is_empty() && desc.is_empty() && !clickable && !focused {
             continue;
         }
         let Some((x, y)) = parse_bounds_center(&xml_attr(tag, "bounds")) else {
@@ -252,6 +307,13 @@ pub fn parse_ui_nodes(xml: &str) -> String {
             }
             let d = truncate_chars(&desc, 48);
             out.push_str(&format!("\"d\":\"{}\"", json_escape(&d)));
+            need_comma = true;
+        }
+        if !res_id.is_empty() {
+            if need_comma {
+                out.push(',');
+            }
+            out.push_str(&format!("\"id\":\"{}\"", json_escape(&res_id)));
             need_comma = true;
         }
         if need_comma {
@@ -308,6 +370,89 @@ fn parse_bounds_center(s: &str) -> Option<(i32, i32)> {
     Some(((x1 + x2) / 2, (y1 + y2) / 2))
 }
 
+pub fn parse_focused_pkg(output: &str) -> String {
+    for needle in ["mCurrentFocus", "mFocusedApp"] {
+        for line in output.lines() {
+            if !line.contains(needle) {
+                continue;
+            }
+            if let Some(pos) = line.find("u0") {
+                let rest = line[pos + 2..].trim_start();
+                if let Some(slash) = rest.find('/') {
+                    let candidate = rest[..slash].trim();
+                    if !candidate.is_empty()
+                        && candidate
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_')
+                    {
+                        return candidate.to_string();
+                    }
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+fn short_resource_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let suffix = match trimmed.rsplit_once('/') {
+        Some((_, tail)) => tail.trim(),
+        None => trimmed,
+    };
+    if suffix.is_empty() || suffix == "0_resource_name_obfuscated" {
+        return String::new();
+    }
+    truncate_chars(suffix, 32)
+}
+
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_wm_size_override_physical_and_fallback() {
+        assert_eq!(parse_wm_size("Physical size: 1920x1080\n"), Some((1920, 1080)));
+        assert_eq!(
+            parse_wm_size("Physical size: 1920x1080\nOverride size: 1280x720\n"),
+            Some((1280, 720))
+        );
+        assert_eq!(parse_wm_size("Physical size: 0x0\n"), None);
+        assert_eq!(parse_wm_size("garbage"), None);
+        assert_eq!(screen_size(true), (1280, 720));
+    }
+
+    #[test]
+    fn test_parse_ui_nodes_keeps_unlabeled_clickable_with_short_id() {
+        let xml = concat!(
+            "<node text=\"\" content-desc=\"\" resource-id=\"com.google.android.tvlauncher:id/search_orb\" clickable=\"true\" focused=\"false\" bounds=\"[100,40][200,140]\"/>",
+            "<node text=\"\" content-desc=\"\" resource-id=\"com.android.vending:id/very_long_resource_identifier_name_over_32\" clickable=\"false\" focused=\"true\" bounds=\"[1500,800][1700,900]\"/>",
+            "<node text=\"\" content-desc=\"\" resource-id=\"com.android.vending:id/0_resource_name_obfuscated\" clickable=\"true\" focused=\"false\" bounds=\"[300,300][400,400]\"/>",
+            "<node text=\"\" content-desc=\"\" resource-id=\"com.example:id/ignored\" clickable=\"false\" focused=\"false\" bounds=\"[10,10][20,20]\"/>"
+        );
+        let parsed = parse_ui_nodes(xml);
+        assert!(parsed.contains("\"id\":\"search_orb\",\"x\":150,\"y\":90,\"c\":true"));
+        assert!(parsed.contains("\"id\":\"very_long_resource_identifier_na\",\"x\":1600,\"y\":850,\"f\":true"));
+        assert!(parsed.contains("{\"x\":350,\"y\":350,\"c\":true}"));
+        assert!(!parsed.contains("0_resource_name_obfuscated"));
+        assert!(!parsed.contains("ignored"));
+    }
+
+    #[test]
+    fn test_parse_focused_pkg_current_focus_and_fallback() {
+        let focus = "  mCurrentFocus=Window{1f1a590 u0 com.google.android.tvlauncher/com.google.android.tvlauncher.MainActivity}\n";
+        assert_eq!(parse_focused_pkg(focus), "com.google.android.tvlauncher");
+
+        let app_only = "  mCurrentFocus=null\n  mFocusedApp=ActivityRecord{141826687 u0 com.amazon.amazonvideo.livingroom/com.amazon.ignition.IgnitionActivity t8}\n";
+        assert_eq!(parse_focused_pkg(app_only), "com.amazon.amazonvideo.livingroom");
+
+        assert_eq!(parse_focused_pkg("  mCurrentFocus=null\n"), "");
+    }
 }

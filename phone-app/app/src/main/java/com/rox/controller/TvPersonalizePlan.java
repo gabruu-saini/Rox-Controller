@@ -31,6 +31,13 @@ final class TvPersonalizePlan {
 
     static final String LAUNCHER_PKG = "com.rox.controller.tv";
     static final String PHONE_PKG = "com.rox.controller";
+    static final String MROWSER_PKG = "net.mrowser";
+    static final String KODI_PKG = "org.xbmc.kodi";
+    static final int MIN_KODI_STORAGE_FREE_MB = 250;
+    static final Set<String> OPTIONAL_APP_PACKAGES = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
+            MROWSER_PKG,
+            KODI_PKG
+    )));
     static final String STOCK_TV_LAUNCHER = "com.google.android.tvlauncher";
     static final String STOCK_LEANBACK_LAUNCHER = "com.google.android.leanbacklauncher";
     static final String STOCK_GOOGLE_TV_LAUNCHERX = "com.google.android.apps.tv.launcherx";
@@ -138,6 +145,8 @@ final class TvPersonalizePlan {
             "quick_hdmi_input", "quickHdmiInput",
             "quick_hdmi_name", "quickHdmiName",
             "voice_lang", "voiceLang",
+            "install_mrowser", "installMrowser",
+            "install_kodi", "installKodi",
             "disable_candidates", "disableCandidates",
             "rejected_notes", "rejectedNotes"
     )));
@@ -201,6 +210,8 @@ final class TvPersonalizePlan {
     final String quickHdmiInput;
     final String quickHdmiName;
     final String voiceLang;
+    final boolean installMrowser;
+    final boolean installKodi;
     final List<DisableCandidate> disableCandidates;
     final List<String> rejectedNotes;
 
@@ -212,6 +223,23 @@ final class TvPersonalizePlan {
                       boolean enableAdBlockDns, String privateDnsHost,
                       String quickHdmiInput, String quickHdmiName,
                       String voiceLang,
+                      List<DisableCandidate> disableCandidates,
+                      List<String> rejectedNotes) {
+        this(source, summary, greetingName, columns, dockColumns, dockPackages, hiddenPackages,
+                showRecentlyWatched, useWallpaper, wallpaperSeconds, animScale, trimCaches,
+                enableAdBlockDns, privateDnsHost, quickHdmiInput, quickHdmiName, voiceLang,
+                true, true, disableCandidates, rejectedNotes);
+    }
+
+    TvPersonalizePlan(String source, String summary, String greetingName,
+                      int columns, int dockColumns,
+                      List<String> dockPackages, List<String> hiddenPackages,
+                      boolean showRecentlyWatched, boolean useWallpaper, int wallpaperSeconds,
+                      float animScale, boolean trimCaches,
+                      boolean enableAdBlockDns, String privateDnsHost,
+                      String quickHdmiInput, String quickHdmiName,
+                      String voiceLang,
+                      boolean installMrowser, boolean installKodi,
                       List<DisableCandidate> disableCandidates,
                       List<String> rejectedNotes) {
         this.source = sanitizeSource(source);
@@ -235,6 +263,8 @@ final class TvPersonalizePlan {
         this.quickHdmiInput = quickHdmiInput == null ? "" : quickHdmiInput.trim();
         this.quickHdmiName = sanitizeHdmiName(quickHdmiName);
         this.voiceLang = normalizeVoiceLang(voiceLang);
+        this.installMrowser = installMrowser;
+        this.installKodi = installKodi;
         this.disableCandidates = Collections.unmodifiableList(
                 disableCandidates == null ? new ArrayList<>() : new ArrayList<>(disableCandidates));
         this.rejectedNotes = Collections.unmodifiableList(
@@ -587,6 +617,14 @@ final class TvPersonalizePlan {
             }
         }
 
+        boolean defaultLowStorage = isLowStorageForKodi(profile);
+        boolean installMrowser = hasAny(raw, "install_mrowser", "installMrowser")
+                ? optBool(raw, "install_mrowser", "installMrowser", true)
+                : true;
+        boolean installKodi = hasAny(raw, "install_kodi", "installKodi")
+                ? optBool(raw, "install_kodi", "installKodi", !defaultLowStorage)
+                : !defaultLowStorage;
+
         return new TvPersonalizePlan(
                 source, summary, greeting,
                 columns, dockColumns,
@@ -595,7 +633,8 @@ final class TvPersonalizePlan {
                 animScale, trimCaches,
                 enableDns, finalDnsHost,
                 quickHdmiInput, quickHdmiName,
-                voiceLang, candidates, notes
+                voiceLang, installMrowser, installKodi,
+                candidates, notes
         );
     }
 
@@ -646,6 +685,8 @@ final class TvPersonalizePlan {
             obj.put("quick_hdmi_input", quickHdmiInput);
             obj.put("quick_hdmi_name", quickHdmiName);
             obj.put("voice_lang", voiceLang);
+            obj.put("install_mrowser", installMrowser);
+            obj.put("install_kodi", installKodi);
             JSONArray candArr = new JSONArray();
             for (DisableCandidate c : disableCandidates) candArr.put(c.toJson());
             obj.put("disable_candidates", candArr);
@@ -663,6 +704,18 @@ final class TvPersonalizePlan {
     }
 
     // ------------------------------------------------------------ Sanitizers
+
+    static boolean isLowStorageForKodi(TvProfile profile) {
+        return profile != null && profile.storageFreeMb > 0 && profile.storageFreeMb < MIN_KODI_STORAGE_FREE_MB;
+    }
+
+    static boolean isLowStorageForKodi(int storageFreeMb) {
+        return storageFreeMb > 0 && storageFreeMb < MIN_KODI_STORAGE_FREE_MB;
+    }
+
+    static boolean isOptionalInstallPackage(String pkg) {
+        return pkg != null && OPTIONAL_APP_PACKAGES.contains(pkg.trim());
+    }
 
     static float snapAnimScale(float val) {
         if (Float.isNaN(val) || Float.isInfinite(val)) return 1.0f;

@@ -53,6 +53,8 @@ final class TvBackupStore {
         final String prevQuickHdmiName;
         final String prevHomeActivity;
         final List<String> prevHomePackages;
+        final List<String> installedOptionalPackages;
+        final String prevDefaultBrowser;
 
         RollbackSnapshot(long timestampMs, String tvHost, String tvModel,
                          JSONObject previousLauncherConfig, boolean hadPreviousLauncherOverride,
@@ -65,7 +67,7 @@ final class TvBackupStore {
                     prevAnimWindow, prevAnimTransition, prevAnimAnimator,
                     prevDnsMode, prevDnsSpecifier,
                     disabledPackages, prevQuickHdmiInput, prevQuickHdmiName,
-                    "", Collections.emptyList());
+                    "", Collections.emptyList(), Collections.emptyList(), "");
         }
 
         RollbackSnapshot(long timestampMs, String tvHost, int tvPort, String tvModel,
@@ -75,6 +77,22 @@ final class TvBackupStore {
                          List<String> disabledPackages,
                          String prevQuickHdmiInput, String prevQuickHdmiName,
                          String prevHomeActivity, List<String> prevHomePackages) {
+            this(timestampMs, tvHost, tvPort, tvModel,
+                    previousLauncherConfig, hadPreviousLauncherOverride,
+                    prevAnimWindow, prevAnimTransition, prevAnimAnimator,
+                    prevDnsMode, prevDnsSpecifier,
+                    disabledPackages, prevQuickHdmiInput, prevQuickHdmiName,
+                    prevHomeActivity, prevHomePackages, Collections.emptyList(), "");
+        }
+
+        RollbackSnapshot(long timestampMs, String tvHost, int tvPort, String tvModel,
+                         JSONObject previousLauncherConfig, boolean hadPreviousLauncherOverride,
+                         float prevAnimWindow, float prevAnimTransition, float prevAnimAnimator,
+                         String prevDnsMode, String prevDnsSpecifier,
+                         List<String> disabledPackages,
+                         String prevQuickHdmiInput, String prevQuickHdmiName,
+                         String prevHomeActivity, List<String> prevHomePackages,
+                         List<String> installedOptionalPackages, String prevDefaultBrowser) {
             this.timestampMs = timestampMs;
             this.tvHost = tvHost == null ? "" : tvHost.trim();
             this.tvPort = (tvPort >= 1 && tvPort <= 65535) ? tvPort : AdbTransport.DEFAULT_PORT;
@@ -112,6 +130,19 @@ final class TvBackupStore {
                 }
             }
             this.prevHomePackages = Collections.unmodifiableList(homePkgCopy);
+            List<String> optCopy = new ArrayList<>();
+            if (installedOptionalPackages != null) {
+                for (String p : installedOptionalPackages) {
+                    if (p == null) continue;
+                    String clean = p.trim();
+                    if (TvPersonalizePlan.isOptionalInstallPackage(clean) && !optCopy.contains(clean)) {
+                        optCopy.add(clean);
+                    }
+                }
+            }
+            this.installedOptionalPackages = Collections.unmodifiableList(optCopy);
+            String cleanBrowser = prevDefaultBrowser == null ? "" : prevDefaultBrowser.trim();
+            this.prevDefaultBrowser = TvPersonalizePlan.isValidPackageName(cleanBrowser) ? cleanBrowser : "";
         }
 
         JSONObject toJson() {
@@ -142,6 +173,10 @@ final class TvBackupStore {
                 JSONArray hpArr = new JSONArray();
                 for (String p : prevHomePackages) hpArr.put(p);
                 obj.put("prev_home_packages", hpArr);
+                JSONArray optArr = new JSONArray();
+                for (String p : installedOptionalPackages) optArr.put(p);
+                obj.put("installed_optional_packages", optArr);
+                obj.put("prev_default_browser", prevDefaultBrowser);
             } catch (JSONException ignored) {
             }
             return obj;
@@ -171,6 +206,16 @@ final class TvBackupStore {
                     }
                 }
             }
+            List<String> optPkgs = new ArrayList<>();
+            JSONArray optArr = obj.optJSONArray("installed_optional_packages");
+            if (optArr != null) {
+                for (int i = 0; i < optArr.length(); i++) {
+                    String p = optArr.optString(i, "").trim();
+                    if (TvPersonalizePlan.isOptionalInstallPackage(p) && !optPkgs.contains(p)) {
+                        optPkgs.add(p);
+                    }
+                }
+            }
             return new RollbackSnapshot(
                     obj.optLong("timestamp_ms", 0L),
                     obj.optString("tv_host", ""),
@@ -187,7 +232,9 @@ final class TvBackupStore {
                     obj.optString("prev_quick_hdmi_input", ""),
                     obj.optString("prev_quick_hdmi_name", ""),
                     obj.optString("prev_home_activity", ""),
-                    homePkgs
+                    homePkgs,
+                    optPkgs,
+                    obj.optString("prev_default_browser", "")
             );
         }
     }
@@ -363,6 +410,23 @@ final class TvBackupStore {
         // Restore original default HOME activity after its package is enabled.
         if (TvPersonalizePlan.isValidComponentName(snap.prevHomeActivity)) {
             addIfSafe(cmds, "cmd package set-home-activity " + snap.prevHomeActivity);
+        }
+
+        // Restore previous default browser role before removing newly installed optional apps.
+        if (TvPersonalizePlan.isValidPackageName(snap.prevDefaultBrowser)
+                && !snap.installedOptionalPackages.contains(snap.prevDefaultBrowser)) {
+            addIfSafe(cmds, "cmd role add-role-holder android.app.role.BROWSER " + snap.prevDefaultBrowser);
+        } else if (snap.installedOptionalPackages.contains(TvPersonalizePlan.MROWSER_PKG)) {
+            addIfSafe(cmds, "cmd role remove-role-holder android.app.role.BROWSER " + TvPersonalizePlan.MROWSER_PKG);
+        }
+
+        // Uninstall ONLY optional packages newly installed by Rox (strictly allowlisted).
+        for (String rawPkg : snap.installedOptionalPackages) {
+            if (rawPkg == null) continue;
+            String pkg = rawPkg.trim();
+            if (TvPersonalizePlan.isOptionalInstallPackage(pkg)) {
+                addIfSafe(cmds, "pm uninstall " + pkg);
+            }
         }
 
         return cmds;
