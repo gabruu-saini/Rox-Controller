@@ -221,6 +221,10 @@ final class TvSetupWizard {
         void onDone(boolean ok, String summary, String hint);
     }
 
+    interface PairCallback {
+        void onResult(boolean ok, String message, int connectPort);
+    }
+
     interface Host {
         String initialHost();
         boolean hasExistingRollback();
@@ -246,6 +250,17 @@ final class TvSetupWizard {
         }
         default void scanQrToPair(Consumer<Boolean> onDone) {
             if (onDone != null) onDone.accept(false);
+        }
+        default void startMdnsScan(Consumer<List<AdbMdnsDiscovery.DiscoveredService>> onServices, Consumer<String> onStatus) {}
+        default void stopMdnsScan() {}
+        default void pairWireless(
+                String host,
+                int pairingPort,
+                String pairingCode,
+                int connectPort,
+                Consumer<String> onStatus,
+                PairCallback onDone) {
+            if (onDone != null) onDone.onResult(false, TlsKeyExporter.unsupportedApiMessage(), -1);
         }
     }
 
@@ -342,6 +357,15 @@ final class TvSetupWizard {
         private TextView android11Toggle;
         private LinearLayout android11Body;
         private boolean android11Expanded;
+        private LinearLayout mdnsListContainer;
+        private TextView mdnsStatusTv;
+        private EditText pairEndpointInput;
+        private EditText pairCodeInput;
+        private EditText connectPortInput;
+        private TextView pairStatusTv;
+        private TextView pairSubmitBtn;
+        private int lastDiscoveredConnectPort = -1;
+        private String lastDiscoveredConnectHost = "";
 
         // Step 1 Views
         private TextView provBannerTitle;
@@ -593,6 +617,10 @@ final class TvSetupWizard {
             if (applyProgressBar != null) applyProgressBar.cancel();
             if (stepDots != null) stepDots.cancel();
             try {
+                host.stopMdnsScan();
+            } catch (Exception ignored) {
+            }
+            try {
                 host.onWizardClosed();
             } catch (Exception ignored) {
             }
@@ -812,11 +840,76 @@ final class TvSetupWizard {
 
             TextView infoTxt = makeText(
                     "• Classic Android TV (port 5555): Enable Developer Options → USB / Network Debugging, then enter the TV IP above.\n"
-                            + "• Already installed Rox Controller on your TV? Tap \"Scan TV QR\" below to connect without ADB.\n"
-                            + "• Android 11+ Wireless Debugging (6-digit pairing): Full in-app pairing requires an Android 12+ phone (API 31+) and is coming in the next update. Until then, enable TCP ADB (port 5555) or run 'adb tcpip 5555' once from a computer.",
+                            + "• Already installed Rox Controller on your TV? Tap \"Scan TV QR\" below to connect without ADB.",
                     12.5f, colors.onSurfaceVariant, false);
             infoTxt.setLineSpacing(dp(2), 1.08f);
             android11Body.addView(infoTxt);
+
+            // Wireless Debugging (6-digit SPAKE2+ pairing) section
+            LinearLayout wlHeader = new LinearLayout(activity);
+            wlHeader.setOrientation(LinearLayout.HORIZONTAL);
+            wlHeader.setGravity(Gravity.CENTER_VERTICAL);
+            wlHeader.setPadding(0, dp(12), 0, dp(6));
+            TextView wlTitle = makeText("Wireless Debugging (6-Digit Code)", 13f, colors.onSurface, true);
+            wlHeader.addView(wlTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            android11Body.addView(wlHeader);
+
+            if (!TlsKeyExporter.isWirelessPairingSupported()) {
+                TextView unsupportedTv = makeText(
+                        TlsKeyExporter.unsupportedApiMessage(), 12f, colors.warningFg, false);
+                unsupportedTv.setPadding(dp(10), dp(8), dp(10), dp(8));
+                unsupportedTv.setBackground(UiKit.shape(activity, colors.warningBg, 12));
+                android11Body.addView(unsupportedTv, matchWrap());
+            } else {
+                TextView scanMdnsBtn = pillButton("Scan Wi-Fi (mDNS)", colors.secondaryContainer, colors.onSecondaryContainer, 12f, 12, 8);
+                wlHeader.addView(scanMdnsBtn);
+
+                mdnsStatusTv = makeText("Tap Scan Wi-Fi to auto-discover pairing & connect services.", 11.5f, colors.onSurfaceMuted, false);
+                mdnsStatusTv.setPadding(0, 0, 0, dp(6));
+                android11Body.addView(mdnsStatusTv);
+
+                mdnsListContainer = new LinearLayout(activity);
+                mdnsListContainer.setOrientation(LinearLayout.VERTICAL);
+                android11Body.addView(mdnsListContainer, matchWrap());
+
+                scanMdnsBtn.setOnClickListener(v -> triggerMdnsScan());
+
+                TextView manualLbl = makeText("Or enter manually:", 12f, colors.onSurfaceVariant, true);
+                manualLbl.setPadding(0, dp(10), 0, dp(6));
+                android11Body.addView(manualLbl);
+
+                pairEndpointInput = makeInput("Pairing IP:port (e.g. 192.168.1.50:37123)",
+                        InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+                android11Body.addView(pairEndpointInput, new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(44)));
+
+                LinearLayout codeRow = new LinearLayout(activity);
+                codeRow.setOrientation(LinearLayout.HORIZONTAL);
+                codeRow.setPadding(0, dp(8), 0, 0);
+                pairCodeInput = makeInput("6-digit code", InputType.TYPE_CLASS_NUMBER);
+                pairCodeInput.setFilters(new InputFilter[]{new InputFilter.LengthFilter(6)});
+                LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(0, dp(44), 1f);
+                cLp.rightMargin = dp(8);
+                codeRow.addView(pairCodeInput, cLp);
+
+                connectPortInput = makeInput("Connect port", InputType.TYPE_CLASS_NUMBER);
+                connectPortInput.setFilters(new InputFilter[]{new InputFilter.LengthFilter(5)});
+                codeRow.addView(connectPortInput, new LinearLayout.LayoutParams(0, dp(44), 1f));
+                android11Body.addView(codeRow);
+
+                pairSubmitBtn = secondaryButton("Pair & Connect");
+                pairSubmitBtn.setGravity(Gravity.CENTER);
+                LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(44));
+                pLp.topMargin = dp(8);
+                pairSubmitBtn.setOnClickListener(v -> triggerWirelessPairing());
+                android11Body.addView(pairSubmitBtn, pLp);
+
+                pairStatusTv = makeText("", 12f, colors.onSurfaceVariant, false);
+                pairStatusTv.setVisibility(View.GONE);
+                pairStatusTv.setPadding(0, dp(6), 0, 0);
+                android11Body.addView(pairStatusTv);
+            }
 
             LinearLayout portRow = new LinearLayout(activity);
             portRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -839,8 +932,12 @@ final class TvSetupWizard {
                 if (android11Expanded) {
                     android11Body.setVisibility(View.VISIBLE);
                     UiKit.jellyEnter(android11Body, 0, 6f);
+                    if (TlsKeyExporter.isWirelessPairingSupported()) {
+                        triggerMdnsScan();
+                    }
                 } else {
                     android11Body.setVisibility(View.GONE);
+                    host.stopMdnsScan();
                 }
             });
             body.addView(infoCard, cardMargin(14));
@@ -925,6 +1022,137 @@ final class TvSetupWizard {
             step0StatusTv.setText(msg);
             step0StatusTv.setTextColor(color);
             step0StatusTv.setVisibility(View.VISIBLE);
+        }
+
+        private void triggerMdnsScan() {
+            if (mdnsStatusTv == null || mdnsListContainer == null) return;
+            mdnsStatusTv.setText("Scanning Wi-Fi for Wireless Debugging TVs…");
+            host.startMdnsScan(
+                    services -> safeUi(() -> renderMdnsServices(services)),
+                    msg -> safeUi(() -> {
+                        if (mdnsStatusTv != null && msg != null && !msg.isEmpty()) {
+                            mdnsStatusTv.setText(msg);
+                        }
+                    }));
+        }
+
+        private void renderMdnsServices(List<AdbMdnsDiscovery.DiscoveredService> services) {
+            if (mdnsListContainer == null) return;
+            mdnsListContainer.removeAllViews();
+            if (services == null || services.isEmpty()) {
+                if (mdnsStatusTv != null) mdnsStatusTv.setText("No Wireless Debugging TVs found yet. Enter IP:port manually below.");
+                return;
+            }
+            if (mdnsStatusTv != null) {
+                mdnsStatusTv.setText("Tap a discovered TV service to fill its address:");
+            }
+            for (AdbMdnsDiscovery.DiscoveredService svc : services) {
+                if (svc.isConnect()) {
+                    lastDiscoveredConnectHost = svc.host;
+                    lastDiscoveredConnectPort = svc.port;
+                    if (connectPortInput != null && (connectPortInput.getText() == null
+                            || connectPortInput.getText().toString().trim().isEmpty())) {
+                        connectPortInput.setText(String.valueOf(svc.port));
+                    }
+                }
+                LinearLayout row = new LinearLayout(activity);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setPadding(dp(10), dp(8), dp(10), dp(8));
+                row.setBackground(UiKit.ripple(activity, colors.surfaceHigh, 12, 0x1AFFFFFF));
+
+                TextView lbl = makeText(
+                        (svc.isPairing() ? "PAIR · " : "CONNECT · ") + svc.endpoint(),
+                        12.5f, svc.isPairing() ? colors.primary : colors.green, true);
+                row.addView(lbl, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                row.setOnClickListener(v -> {
+                    if (svc.isPairing()) {
+                        if (pairEndpointInput != null) pairEndpointInput.setText(svc.endpoint());
+                        if (ipInput != null) ipInput.setText(svc.host);
+                    } else {
+                        activeHost = svc.host;
+                        activePort = svc.port;
+                        if (ipInput != null) ipInput.setText(svc.endpoint());
+                        if (portInput != null) portInput.setText(String.valueOf(svc.port));
+                        if (connectPortInput != null) connectPortInput.setText(String.valueOf(svc.port));
+                    }
+                });
+                LinearLayout.LayoutParams lp = matchWrap();
+                lp.bottomMargin = dp(6);
+                mdnsListContainer.addView(row, lp);
+            }
+        }
+
+        private void triggerWirelessPairing() {
+            if (pairEndpointInput == null || pairCodeInput == null || pairStatusTv == null) return;
+            String epRaw = pairEndpointInput.getText() == null ? "" : pairEndpointInput.getText().toString().trim();
+            AdbTransport.Endpoint ep = AdbMdnsDiscovery.parseHostAndPortStrict(epRaw);
+            if (ep == null) {
+                pairStatusTv.setText("Enter pairing IP:port (e.g. 192.168.1.50:37123).");
+                pairStatusTv.setTextColor(colors.error);
+                pairStatusTv.setVisibility(View.VISIBLE);
+                return;
+            }
+            String code = pairCodeInput.getText() == null ? "" : pairCodeInput.getText().toString().trim();
+            if (code.length() != 6) {
+                pairStatusTv.setText("Enter the 6-digit pairing code shown on your TV.");
+                pairStatusTv.setTextColor(colors.error);
+                pairStatusTv.setVisibility(View.VISIBLE);
+                return;
+            }
+            int connectPort = -1;
+            if (connectPortInput != null && connectPortInput.getText() != null) {
+                String cpStr = connectPortInput.getText().toString().trim();
+                if (!cpStr.isEmpty()) {
+                    try {
+                        int p = Integer.parseInt(cpStr);
+                        if (p >= 1 && p <= 65535) connectPort = p;
+                    } catch (NumberFormatException ignored) {}
+                }
+            }
+            if (connectPort < 1 && ep.host.equals(lastDiscoveredConnectHost) && lastDiscoveredConnectPort > 0) {
+                connectPort = lastDiscoveredConnectPort;
+            }
+
+            pairSubmitBtn.setEnabled(false);
+            pairSubmitBtn.setAlpha(0.65f);
+            pairStatusTv.setText("Pairing with " + ep.host + ":" + ep.port + "…");
+            pairStatusTv.setTextColor(colors.onSurfaceVariant);
+            pairStatusTv.setVisibility(View.VISIBLE);
+
+            final int finalConnectPort = connectPort;
+            host.pairWireless(
+                    ep.host,
+                    ep.port,
+                    code,
+                    finalConnectPort,
+                    status -> safeUi(() -> {
+                        if (pairStatusTv != null) pairStatusTv.setText(status);
+                    }),
+                    (ok, message, resolvedPort) -> safeUi(() -> {
+                        if (pairSubmitBtn != null) {
+                            pairSubmitBtn.setEnabled(true);
+                            pairSubmitBtn.setAlpha(1f);
+                        }
+                        if (pairStatusTv != null) {
+                            pairStatusTv.setText(message);
+                            pairStatusTv.setTextColor(ok ? colors.green : colors.error);
+                            pairStatusTv.setVisibility(View.VISIBLE);
+                        }
+                        if (ok) {
+                            activeHost = ep.host;
+                            if (resolvedPort >= 1 && resolvedPort <= 65535) {
+                                activePort = resolvedPort;
+                                if (ipInput != null) ipInput.setText(ep.host + ":" + resolvedPort);
+                                if (portInput != null) portInput.setText(String.valueOf(resolvedPort));
+                                host.stopMdnsScan();
+                                goToStep(1);
+                                beginProvision();
+                            } else if (ipInput != null) {
+                                ipInput.setText(ep.host);
+                            }
+                        }
+                    }));
         }
 
         private void startSetupFromStep0() {
