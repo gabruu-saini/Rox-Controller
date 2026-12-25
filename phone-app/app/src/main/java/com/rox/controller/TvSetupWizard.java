@@ -112,6 +112,7 @@ final class TvSetupWizard {
         boolean trimCaches = true;
         boolean enableAdBlockDns = false;
         String privateDnsHost = ""; // "" or allowlisted DNS host
+        boolean setDefaultHome = true;
         String quickHdmiInput = "";
         String quickHdmiName = "";
         String voiceLang = "en";
@@ -131,6 +132,7 @@ final class TvSetupWizard {
         boolean optimizeDebloat = true;
         boolean adBlockDns = true;
         String dnsHost = DNS_ADGUARD;
+        boolean setDefaultHome = true;
         String quickHdmiInput = "";
         String quickHdmiName = "";
         String aiProvider = AiAssistant.PROV_GEMINI;
@@ -346,6 +348,7 @@ final class TvSetupWizard {
         private Switch recentsSwitch;
         private ChipFlowLayout hdmiChips;
         private EditText hdmiLabelInput;
+        private Switch defaultHomeSwitch;
         private Switch debloatSwitch;
         private Switch dnsSwitch;
         private ChipFlowLayout dnsChips;
@@ -441,6 +444,7 @@ final class TvSetupWizard {
                 }
                 w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
                         | WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN);
+                w.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             }
 
             LinearLayout root = new LinearLayout(activity);
@@ -534,6 +538,10 @@ final class TvSetupWizard {
         private void cleanupOnDismiss() {
             if (dismissed) return;
             dismissed = true;
+            Window w = dialog.getWindow();
+            if (w != null) {
+                w.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            }
             provisionToken++;
             planToken++;
             applyToken++;
@@ -738,7 +746,7 @@ final class TvSetupWizard {
             inputRow.setGravity(Gravity.CENTER_VERTICAL);
             inputRow.setPadding(0, dp(10), 0, 0);
 
-            ipInput = makeInput("192.168.1.50", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+            ipInput = makeInput("192.168.1.50 or IP:port", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
             ipInput.setText(formatEndpointForField());
             inputRow.addView(ipInput, new LinearLayout.LayoutParams(0, dp(48), 1f));
 
@@ -903,27 +911,12 @@ final class TvSetupWizard {
         }
 
         private void parseAndStoreEndpoint(String raw, int fallbackPort) {
-            String s = safe(raw).trim();
-            if (s.startsWith("http://")) s = s.substring(7);
-            else if (s.startsWith("https://")) s = s.substring(8);
-            int slash = s.indexOf('/');
-            if (slash >= 0) s = s.substring(0, slash);
-
-            int parsedPort = (fallbackPort >= 1 && fallbackPort <= 65535) ? fallbackPort : DEFAULT_ADB_PORT;
-            int colon = s.lastIndexOf(':');
-            if (colon > 0 && colon < s.length() - 1) {
-                String maybePort = s.substring(colon + 1);
-                try {
-                    int p = Integer.parseInt(maybePort);
-                    if (p >= 1 && p <= 65535) {
-                        parsedPort = p;
-                        s = s.substring(0, colon);
-                    }
-                } catch (NumberFormatException ignored) {
-                }
+            AdbTransport.Endpoint ep = AdbTransport.parseEndpoint(raw, fallbackPort);
+            activeHost = ep.host;
+            activePort = ep.port;
+            if (portInput != null) {
+                portInput.setText(String.valueOf(activePort));
             }
-            activeHost = s.trim();
-            activePort = parsedPort;
         }
 
         private String formatEndpointForField() {
@@ -1312,6 +1305,11 @@ final class TvSetupWizard {
             // Optimization & Privacy Card
             LinearLayout optCard = makeCard(20, colors.surfaceContainer);
             optCard.addView(makeText("Optimization & Privacy", 13.5f, colors.onSurface, true));
+            defaultHomeSwitch = makeSwitchRow(optCard,
+                    "Set Rox Launcher as default home",
+                    "Reversibly disables competing stock launchers if needed (can be undone anytime)",
+                    prefs.setDefaultHome, (checked) -> prefs.setDefaultHome = checked);
+
             debloatSwitch = makeSwitchRow(optCard,
                     "Safe Debloat & Speed Boost",
                     "Reversible disable only — protected apps locked",
@@ -1551,6 +1549,7 @@ final class TvSetupWizard {
             }
             updateWallpaperControlsState();
             if (recentsSwitch != null) recentsSwitch.setChecked(prefs.showRecentlyWatched);
+            if (defaultHomeSwitch != null) defaultHomeSwitch.setChecked(prefs.setDefaultHome);
             if (debloatSwitch != null) debloatSwitch.setChecked(prefs.optimizeDebloat);
             if (dnsSwitch != null) dnsSwitch.setChecked(prefs.adBlockDns);
             updateDnsChipsState();
@@ -1747,6 +1746,7 @@ final class TvSetupWizard {
                         if (token != planToken) return;
                         hideThinkingOverlay();
                         currentPlan = normalizePlan(plan != null ? plan : new UiPlan());
+                        currentPlan.setDefaultHome = prefs.setDefaultHome;
                         goToStep(3);
                     });
                 }
@@ -1869,6 +1869,11 @@ final class TvSetupWizard {
             metaChips.addView(infoChip(plan.useWallpaper
                     ? ("Wallpapers " + plan.wallpaperSeconds + "s")
                     : "Wallpapers Off", colors.surfaceHigh, colors.onSurfaceVariant));
+            metaChips.addView(infoChip(plan.setDefaultHome
+                    ? "Default Home: Rox"
+                    : "Default Home: Keep current",
+                    plan.setDefaultHome ? colors.primaryContainer : colors.surfaceHigh,
+                    plan.setDefaultHome ? colors.onPrimaryContainer : colors.onSurfaceVariant));
             if (!safe(plan.quickHdmiInput).isEmpty()) {
                 String lbl = safe(plan.quickHdmiName).isEmpty() ? plan.quickHdmiInput : plan.quickHdmiName;
                 metaChips.addView(infoChip("Quick " + lbl, colors.surfaceHigh, colors.onSurfaceVariant));
@@ -2855,6 +2860,7 @@ final class TvSetupWizard {
             copy.trimCaches = src.trimCaches;
             copy.enableAdBlockDns = src.enableAdBlockDns;
             copy.privateDnsHost = src.enableAdBlockDns ? allowlistedDns(src.privateDnsHost) : "";
+            copy.setDefaultHome = src.setDefaultHome;
             copy.quickHdmiInput = src.quickHdmiInput;
             copy.quickHdmiName = src.quickHdmiName;
             copy.voiceLang = src.voiceLang;
@@ -2880,6 +2886,7 @@ final class TvSetupWizard {
             p.optimizeDebloat = src.optimizeDebloat;
             p.adBlockDns = src.adBlockDns;
             p.dnsHost = allowlistedDns(src.dnsHost);
+            p.setDefaultHome = src.setDefaultHome;
             p.quickHdmiInput = src.quickHdmiInput;
             p.quickHdmiName = src.quickHdmiName;
             p.aiProvider = src.aiProvider;

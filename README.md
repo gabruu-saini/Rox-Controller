@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/gabruu-saini/Rox-Controller/releases/tag/v0.10.5"><img src="https://img.shields.io/badge/Release-v0.10.5-brightgreen.svg" alt="Latest Release v0.10.5" /></a>
+  <a href="https://github.com/gabruu-saini/Rox-Controller/releases/tag/v0.10.6"><img src="https://img.shields.io/badge/Release-v0.10.6-brightgreen.svg" alt="Latest Release v0.10.6" /></a>
   <a href="https://github.com/gabruu-saini/Rox-Controller/actions/workflows/ci.yml"><img src="https://github.com/gabruu-saini/Rox-Controller/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
   <img src="https://img.shields.io/badge/Platform-Android%20%2B%20Android%20TV-3DDC84.svg?logo=android&logoColor=white" alt="Android + Android TV" />
@@ -18,7 +18,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/gabruu-saini/Rox-Controller/releases/latest"><strong>⬇ Download Latest Release (<code>v0.10.5</code>)</strong></a>
+  <a href="https://github.com/gabruu-saini/Rox-Controller/releases/latest"><strong>⬇ Download Latest Release (<code>v0.10.6</code>)</strong></a>
   &nbsp;·&nbsp;
   <a href="#quick-start-no-pc-required">Quick Start</a>
   &nbsp;·&nbsp;
@@ -91,7 +91,7 @@ flowchart LR
 ```
 
 - **Zero-PC Wi-Fi Provisioning:** Connects from your phone directly to your TV over local TCP ADB (`:5555`) using a persistent per-phone RSA keypair (`AdbKeyStore`). A pluggable `WirelessPairingAdapter` interface is also included for future Android 11+ SPAKE2+/TLS pairing.
-- **Hybrid Artifact Delivery + Offline Fallback:** Pulls signed releases over HTTPS with constant-time SHA-256 verification (`MessageDigest.isEqual`) and automatically falls back to the **offline `assets/tv-bundle/`** embedded inside `RoxController-v0.10.5.apk`.
+- **Hybrid Artifact Delivery + Offline Fallback:** Pulls signed releases over HTTPS with constant-time SHA-256 verification (`MessageDigest.isEqual`) and automatically falls back to the **offline `assets/tv-bundle/`** embedded inside `RoxController-v0.10.6.apk`.
 - **Live `RuntimeConfig` Overrides:** Updates dock order, grid columns, greeting, wallpaper timer, and hidden apps atomically via `.tmp` + `fsync` + `.bak` fallback (`GET`/`POST /api/config` and `POST /api/config/reset`)—no APK rebuilds required.
 - **Pure-Java Fallback:** If `tvd` is not running on a device, `tv-launcher` automatically falls back to serving on port `:8080` directly.
 
@@ -105,7 +105,7 @@ flowchart LR
 
 ## Quick Start (No PC Required)
 
-1. **Download & install on your phone:** Grab **`RoxController-v0.10.5.apk`** (includes offline TV bundle) from the **[Releases page](https://github.com/gabruu-saini/Rox-Controller/releases/latest)**.
+1. **Download & install on your phone:** Grab **`RoxController-v0.10.6.apk`** (includes offline TV bundle) from the **[Releases page](https://github.com/gabruu-saini/Rox-Controller/releases/latest)**.
 2. **Enable Network Debugging on your Android TV:**
    - Open **Settings → System → About** and tap **Build** 7 times to unlock Developer Options.
    - Go to **Settings → Developer Options** and enable **USB / Network Debugging** (TCP port `5555`).
@@ -113,7 +113,7 @@ flowchart LR
 3. **Run the 5-step guided Setup Wizard:**
    - Open **Rox Controller** on your phone (same Wi-Fi network as the TV).
    - Go to **More → Setup wizard → Open**, enter your TV IP, and tap **Start Setup**.
-   - Approve the one-time **"Allow USB debugging"** prompt on your TV screen.
+   - Approve the one-time **"Allow USB debugging"** prompt on your TV screen (on a freshly reset TV you will see two expected one-time prompts: phone remote first, TV launcher local input second).
    - Choose your layout preset, greeting, optional Private DNS, and safe optimizations → review every toggle on **Step 4** → tap **Apply to TV**.
 4. **Customize or roll back anytime:** Re-open the wizard anytime without losing pairings or favorites, or tap **More → Undo TV setup changes** to restore your previous TV configuration in one tap.
 

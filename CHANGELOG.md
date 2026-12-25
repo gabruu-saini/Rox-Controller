@@ -2,6 +2,13 @@
 
 All notable changes to **Rox Controller** are documented here.
 
+## [0.10.6] - 2026-12-25
+### Fixed & Improved
+- **Two-Stage Default-Launcher Handoff (`TvProvisioner`, `TvSetupController`, `TvSetupWizard`):** Added a pre-check guardrail verifying `com.rox.controller.tv/.HomeActivity` is installed before touching any stock launcher, an explicit **"Set Rox Launcher as default home"** wizard toggle (ON by default), Stage A `set-home-activity` with Stage B reversible `pm disable-user --user 0` fallback when OEM launchers override Home priority, and Android 16 / Android 9 `HOME` query compatibility (`query-activities` → `query-intent-activities` → `pm query-activities`). Removed blind `set-home-activity` from Step 2 so the original stock launcher is captured before changes.
+- **Launcher Rollback Ordering (`RollbackSnapshot` v2):** Snapshots `tvPort`, original default `HOME` activity, and competing enabled `HOME` packages before Apply, merges Stage B disabled stock launchers into the saved rollback snapshot, re-enables disabled launchers (`pm enable --user 0`) strictly before `cmd package set-home-activity` (with `--user 0` retry), and launches the restored stock Home activity on Undo.
+- **Optional `host:port` ADB Input & Keep-Awake Wizard:** Unified endpoint parsing (`AdbTransport.parseEndpoint`) supporting `IP:port` (defaulting to `:5555`) while keeping HTTP `:8080` host-only and persisting `adb_port`; added `FLAG_KEEP_SCREEN_ON` on the Setup Wizard dialog window (cleared on dismiss) and graceful `x86`/`x86_64` handling that skips ARM `tvd` binaries.
+- **Dynamic Version Display:** Enabled `buildConfig` in `phone-app` and replaced hardcoded `"Rox Controller v0.9"` strings in `MainActivity` (`More` tab About card and About Me footer) with `"Rox Controller v" + BuildConfig.VERSION_NAME`.
+
 ## [0.10.5] - 2026-12-24
 ### Added
 - **Zero-PC Phone → TV ADB Setup Wizard:** Added `TvSetupWizard`, `TvSetupController`, `AdbTransport` (`TcpAdbTransport` on `:5555` plus pluggable `WirelessPairingAdapter` stub for future Android 11+ SPAKE2+/TLS pairing), and persistent RSA `AdbKeyStore`.

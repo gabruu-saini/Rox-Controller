@@ -470,4 +470,162 @@ public class TvPersonalizePlanTest {
             assertTrue("Unsafe off-DNS undo command: " + cmd, TvBackupStore.isSafeShellCommand(cmd));
         }
     }
+
+    @Test
+    public void testParseEndpointHostPortAndFallbacks() {
+        AdbTransport.Endpoint ep1 = AdbTransport.parseEndpoint("10.0.2.2:15555", 5555);
+        assertEquals("10.0.2.2", ep1.host);
+        assertEquals(15555, ep1.port);
+
+        AdbTransport.Endpoint ep2 = AdbTransport.parseEndpoint("192.168.1.6", 5555);
+        assertEquals("192.168.1.6", ep2.host);
+        assertEquals(5555, ep2.port);
+
+        AdbTransport.Endpoint ep3 = AdbTransport.parseEndpoint("http://10.0.2.2:15555/api/health", 5555);
+        assertEquals("10.0.2.2", ep3.host);
+        assertEquals(15555, ep3.port);
+
+        AdbTransport.Endpoint ep4 = AdbTransport.parseEndpoint("[::1]:15555", 5555);
+        assertEquals("::1", ep4.host);
+        assertEquals(15555, ep4.port);
+
+        AdbTransport.Endpoint ep5 = AdbTransport.parseEndpoint("192.168.1.6:99999", 5555);
+        assertEquals("192.168.1.6:99999", ep5.host);
+        assertEquals(5555, ep5.port);
+
+        AdbTransport.Endpoint ep6 = AdbTransport.parseEndpoint("192.168.1.6", 0);
+        assertEquals("192.168.1.6", ep6.host);
+        assertEquals(5555, ep6.port);
+
+        AdbTransport.Endpoint ep7 = AdbTransport.parseEndpoint("192.168.1.6", 39411);
+        assertEquals("192.168.1.6", ep7.host);
+        assertEquals(39411, ep7.port);
+    }
+
+    @Test
+    public void testRollbackSnapshotV2RoundTripAndHomeOrdering() {
+        TvBackupStore.RollbackSnapshot snap = new TvBackupStore.RollbackSnapshot(
+                1700000000123L,
+                "10.0.2.2",
+                15555,
+                "sdk_google_atv64_x86_64",
+                null,
+                false,
+                1.0f, 1.0f, 1.0f,
+                "opportunistic",
+                "",
+                Arrays.asList("com.xiaomi.mitv.advertise", "com.google.android.tvlauncher"),
+                "HDMI 1",
+                "PS5",
+                "com.google.android.tvlauncher/.MainActivity",
+                Arrays.asList("com.google.android.tvlauncher", "com.google.android.leanbacklauncher", "com.rox.controller.tv")
+        );
+        JSONObject json = snap.toJson();
+        assertEquals(2, json.optInt("schema_version"));
+        assertEquals(15555, json.optInt("tv_port"));
+        assertEquals("com.google.android.tvlauncher/.MainActivity", json.optString("prev_home_activity"));
+
+        TvBackupStore.RollbackSnapshot rt = TvBackupStore.RollbackSnapshot.fromJson(json);
+        assertNotNull(rt);
+        assertEquals(15555, rt.tvPort);
+        assertEquals("com.google.android.tvlauncher/.MainActivity", rt.prevHomeActivity);
+        assertEquals(3, rt.prevHomePackages.size());
+
+        List<String> undoCmds = TvBackupStore.buildUndoCommands(rt);
+        int enableStockIdx = undoCmds.indexOf("pm enable --user 0 com.google.android.tvlauncher");
+        int enableLeanbackIdx = undoCmds.indexOf("pm enable --user 0 com.google.android.leanbacklauncher");
+        int setHomeIdx = undoCmds.indexOf("cmd package set-home-activity com.google.android.tvlauncher/.MainActivity");
+        assertTrue("Expected pm enable for tvlauncher", enableStockIdx >= 0);
+        assertTrue("Expected pm enable for leanbacklauncher", enableLeanbackIdx >= 0);
+        assertTrue("Expected set-home-activity restore", setHomeIdx >= 0);
+        assertTrue("pm enable must precede set-home-activity", enableStockIdx < setHomeIdx);
+        assertTrue("leanback pm enable must precede set-home-activity", enableLeanbackIdx < setHomeIdx);
+        assertFalse("Must not emit pm enable for com.rox.controller.tv as competing home",
+                undoCmds.contains("pm enable --user 0 com.rox.controller.tv"));
+        for (String cmd : undoCmds) {
+            assertTrue("Unsafe undo command: " + cmd, TvBackupStore.isSafeShellCommand(cmd));
+        }
+    }
+
+    @Test
+    public void testSafeCompetingHomePackagesAndProtection() {
+        assertTrue(TvPersonalizePlan.isSafeCompetingHomePackage("com.google.android.tvlauncher"));
+        assertTrue(TvPersonalizePlan.isSafeCompetingHomePackage("com.google.android.leanbacklauncher"));
+        assertTrue(TvPersonalizePlan.isSafeCompetingHomePackage("com.google.android.apps.tv.launcherx"));
+        assertTrue(TvPersonalizePlan.isSafeCompetingHomePackage("com.mitv.tvhome.atv"));
+        assertTrue(TvPersonalizePlan.isSafeCompetingHomePackage("com.mitv.tvhome"));
+
+        assertFalse(TvPersonalizePlan.isSafeCompetingHomePackage("com.android.tv.settings"));
+        assertFalse(TvPersonalizePlan.isSafeCompetingHomePackage("com.google.android.tv.remote.service"));
+        assertFalse(TvPersonalizePlan.isSafeCompetingHomePackage("com.google.android.gms"));
+        assertFalse(TvPersonalizePlan.isSafeCompetingHomePackage("com.rox.controller.tv"));
+        assertFalse(TvPersonalizePlan.isSafeCompetingHomePackage("com.rox.controller"));
+        assertFalse(TvPersonalizePlan.isSafeCompetingHomePackage("com.google.android.tvinput.hdmi"));
+        assertFalse(TvPersonalizePlan.isSafeCompetingHomePackage("com.vendor.input.tv"));
+        assertFalse(TvPersonalizePlan.isSafeCompetingHomePackage("com.android.settings.fallbackhome"));
+        assertFalse(TvPersonalizePlan.isSafeCompetingHomePackage("com.bad;reboot"));
+        assertFalse(TvPersonalizePlan.isSafeCompetingHomePackage(""));
+    }
+
+    @Test
+    public void testProvisionerHomeParsingAndX86Abi() {
+        String resolveOut = "priority=2 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=true\n"
+                + "com.google.android.tvlauncher/.MainActivity\n";
+        assertEquals("com.google.android.tvlauncher/.MainActivity", TvProvisioner.parseHomeComponent(resolveOut));
+        assertEquals("com.google.android.tvlauncher", TvProvisioner.parseHomePackage(resolveOut));
+
+        String queryOut = "2 activities found:\n"
+                + "  Activity #0:\n"
+                + "    priority=2 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=true\n"
+                + "    com.google.android.tvlauncher/.MainActivity\n"
+                + "  Activity #1:\n"
+                + "    priority=-1000 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=true\n"
+                + "    com.android.tv.settings/.system.FallbackHome\n";
+        assertEquals(Arrays.asList(
+                "com.google.android.tvlauncher/.MainActivity",
+                "com.android.tv.settings/.system.FallbackHome"
+        ), TvProvisioner.parseHomeActivities(queryOut));
+
+        // Android 16 style: query-activities succeeds on first call without invoking fallback
+        java.util.List<String> callsPrimary = new java.util.ArrayList<>();
+        List<String> primaryRes = TvProvisioner.queryHomeActivitiesWithFallback(cmd -> {
+            callsPrimary.add(cmd);
+            return TvProvisioner.CMD_QUERY_HOME_PRIMARY.equals(cmd) ? queryOut : "";
+        });
+        assertEquals(Collections.singletonList(TvProvisioner.CMD_QUERY_HOME_PRIMARY), callsPrimary);
+        assertEquals(2, primaryRes.size());
+
+        // Android 9 / MiTV4I style: query-activities returns empty/error, falls back to query-intent-activities
+        String android9Out = "2 activities found:\n"
+                + "  Activity #0:\n"
+                + "    priority=2 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=true\n"
+                + "    com.mitv.tvhome.atv/.MainActivity\n"
+                + "  Activity #1:\n"
+                + "    priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=true\n"
+                + "    com.rox.controller.tv/.HomeActivity\n";
+        java.util.List<String> callsFallback = new java.util.ArrayList<>();
+        List<String> fallbackRes = TvProvisioner.queryHomeActivitiesWithFallback(cmd -> {
+            callsFallback.add(cmd);
+            if (TvProvisioner.CMD_QUERY_HOME_PRIMARY.equals(cmd)) {
+                return "Unknown command: query-activities";
+            }
+            if (TvProvisioner.CMD_QUERY_HOME_INTENT_FALLBACK.equals(cmd)) {
+                return android9Out;
+            }
+            return "";
+        });
+        assertEquals(Arrays.asList(
+                TvProvisioner.CMD_QUERY_HOME_PRIMARY,
+                TvProvisioner.CMD_QUERY_HOME_INTENT_FALLBACK
+        ), callsFallback);
+        assertEquals(Arrays.asList(
+                "com.mitv.tvhome.atv/.MainActivity",
+                "com.rox.controller.tv/.HomeActivity"
+        ), fallbackRes);
+
+        assertTrue(TvProvisioner.isX86Abi("x86_64"));
+        assertTrue(TvProvisioner.isX86Abi("x86"));
+        assertFalse(TvProvisioner.isX86Abi("armeabi-v7a"));
+        assertFalse(TvProvisioner.isX86Abi("arm64-v8a"));
+    }
 }

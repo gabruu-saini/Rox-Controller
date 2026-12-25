@@ -25,6 +25,67 @@ import dadb.Dadb;
 public interface AdbTransport extends Closeable {
     int DEFAULT_PORT = 5555;
 
+    /** Parsed ADB endpoint (host without port + validated TCP port). */
+    final class Endpoint {
+        public final String host;
+        public final int port;
+
+        public Endpoint(String host, int port) {
+            this.host = host == null ? "" : host;
+            this.port = (port >= 1 && port <= 65535) ? port : DEFAULT_PORT;
+        }
+    }
+
+    /**
+     * Parses {@code host}, {@code host:port}, {@code [ipv6]:port}, or {@code http://host:port/...}.
+     * Falls back to {@code fallbackPort} (or {@value #DEFAULT_PORT} if out of range) when omitted.
+     */
+    static Endpoint parseEndpoint(String raw, int fallbackPort) {
+        int defaultPort = (fallbackPort >= 1 && fallbackPort <= 65535) ? fallbackPort : DEFAULT_PORT;
+        if (raw == null) return new Endpoint("", defaultPort);
+        String s = raw.trim();
+        if (s.startsWith("http://")) s = s.substring(7);
+        else if (s.startsWith("https://")) s = s.substring(8);
+        int slash = s.indexOf('/');
+        if (slash >= 0) s = s.substring(0, slash);
+        s = s.trim();
+        if (s.isEmpty()) return new Endpoint("", defaultPort);
+
+        int port = defaultPort;
+        if (s.startsWith("[")) {
+            int close = s.indexOf(']');
+            if (close > 1) {
+                String hostPart = s.substring(1, close).trim();
+                String rest = s.substring(close + 1).trim();
+                if (rest.startsWith(":") && rest.length() > 1) {
+                    port = parsePortOrDefault(rest.substring(1), defaultPort);
+                }
+                return new Endpoint(hostPart, port);
+            }
+        }
+        int colon = s.lastIndexOf(':');
+        if (colon > 0 && colon == s.indexOf(':') && colon < s.length() - 1) {
+            String maybePort = s.substring(colon + 1).trim();
+            try {
+                int p = Integer.parseInt(maybePort);
+                if (p >= 1 && p <= 65535) {
+                    return new Endpoint(s.substring(0, colon).trim(), p);
+                }
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return new Endpoint(s, port);
+    }
+
+    private static int parsePortOrDefault(String raw, int fallback) {
+        try {
+            int p = Integer.parseInt(raw.trim());
+            return (p >= 1 && p <= 65535) ? p : fallback;
+        } catch (NumberFormatException ignored) {
+            return fallback;
+        }
+    }
+
     String getHost();
 
     int getPort();

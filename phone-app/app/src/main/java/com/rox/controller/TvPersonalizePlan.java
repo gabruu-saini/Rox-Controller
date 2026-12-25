@@ -32,9 +32,22 @@ final class TvPersonalizePlan {
     static final String LAUNCHER_PKG = "com.rox.controller.tv";
     static final String PHONE_PKG = "com.rox.controller";
     static final String STOCK_TV_LAUNCHER = "com.google.android.tvlauncher";
+    static final String STOCK_LEANBACK_LAUNCHER = "com.google.android.leanbacklauncher";
     static final String STOCK_GOOGLE_TV_LAUNCHERX = "com.google.android.apps.tv.launcherx";
+    static final String STOCK_MITV_HOME_ATV = "com.mitv.tvhome.atv";
+    static final String STOCK_MITV_HOME = "com.mitv.tvhome";
+
+    static final Set<String> KNOWN_STOCK_LAUNCHERS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
+            STOCK_TV_LAUNCHER,
+            STOCK_LEANBACK_LAUNCHER,
+            STOCK_GOOGLE_TV_LAUNCHERX,
+            STOCK_MITV_HOME_ATV,
+            STOCK_MITV_HOME
+    )));
 
     static final Pattern PKG_PATTERN = Pattern.compile("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+$");
+    static final Pattern HOME_COMPONENT_PATTERN =
+            Pattern.compile("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+/\\.?[A-Za-z0-9_$.]+$");
     static final Pattern SAFE_HDMI_LABEL_PATTERN = Pattern.compile("^[A-Za-z0-9 _.()\\-]{1,40}$");
 
     static final String DNS_ADGUARD = "dns.adguard-dns.com";
@@ -234,8 +247,40 @@ final class TvPersonalizePlan {
         return PKG_PATTERN.matcher(pkg).matches();
     }
 
+    static boolean isValidComponentName(String component) {
+        if (component == null) return false;
+        String c = component.trim();
+        if (c.isEmpty() || c.length() > MAX_PKG_LEN * 2) return false;
+        return HOME_COMPONENT_PATTERN.matcher(c).matches();
+    }
+
+    static String packageFromComponent(String component) {
+        if (!isValidComponentName(component)) return "";
+        String c = component.trim();
+        int slash = c.indexOf('/');
+        return slash > 0 ? c.substring(0, slash) : "";
+    }
+
     static boolean isStockLauncherPackage(String pkg) {
-        return STOCK_TV_LAUNCHER.equals(pkg) || STOCK_GOOGLE_TV_LAUNCHERX.equals(pkg);
+        return pkg != null && KNOWN_STOCK_LAUNCHERS.contains(pkg.trim());
+    }
+
+    /**
+     * Strict guardrail for Stage B fallback: determines whether a detected competing HOME package
+     * may be reversibly disabled via {@code pm disable-user --user 0}. Never allows disabling
+     * Rox packages, Settings/FallbackHome, Remote Service, TV inputs, or protected system packages.
+     */
+    static boolean isSafeCompetingHomePackage(String pkg) {
+        if (pkg == null) return false;
+        String p = pkg.trim();
+        if (!isValidPackageName(p)) return false;
+        if (isProtectedPackage(p)) return false;
+        String lower = p.toLowerCase(Locale.US);
+        if (lower.contains(".tvinput") || lower.contains(".input.") || lower.endsWith(".settings")
+                || lower.endsWith(".settings.fallbackhome") || lower.contains("remote.service")) {
+            return false;
+        }
+        return true;
     }
 
     static boolean isProtectedPackage(String pkg) {

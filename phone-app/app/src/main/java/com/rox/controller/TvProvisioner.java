@@ -329,11 +329,17 @@ public final class TvProvisioner {
             ramMb = baseHw.ramTotalMb;
 
             String tvdAssetName = resolveTvdBinaryName(abi);
+            boolean skipTvdForX86 = false;
             if (tvdAssetName == null) {
-                return ProvisionResult.fail(
-                        "Unsupported TV CPU architecture: " + (abi.isEmpty() ? "unknown" : abi),
-                        "Rox Controller TV currently supports arm64-v8a and armeabi-v7a Android TVs.",
-                        abi, sdkInt, tvModel, ramMb);
+                if (isX86Abi(abi)) {
+                    skipTvdForX86 = true;
+                    emitLog(listener, "Detected " + abi + " (emulator/x86) — skipping ARM tvd binary; launcher HTTP (:8080) fallback will be used.");
+                } else {
+                    return ProvisionResult.fail(
+                            "Unsupported TV CPU architecture: " + (abi.isEmpty() ? "unknown" : abi),
+                            "Rox Controller TV currently supports arm64-v8a and armeabi-v7a Android TVs.",
+                            abi, sdkInt, tvModel, ramMb);
+                }
             }
             emitLog(listener, "Detected " + (tvModel.isEmpty() ? "Android TV" : tvModel)
                     + " | Android " + (baseHw.androidRelease.isEmpty() ? "API " + sdkInt : baseHw.androidRelease)
@@ -346,10 +352,15 @@ public final class TvProvisioner {
             emitLog(listener, "Using " + bundle.source + " artifacts"
                     + (bundle.version.isEmpty() ? "" : " (v" + bundle.version + ")") + ".");
 
-            // Step 4: Deploying tvd
+            // Step 4: Deploying tvd (ARM TVs only; skipped on x86/x86_64 emulators)
             checkCancelled();
-            emitStep(listener, 3, "Deploying tvd", "Pushing " + tvdAssetName + " and running selftest...", 58);
-            deployTvd(adb, bundle.tvdFile, listener);
+            if (skipTvdForX86 || bundle.tvdFile == null) {
+                emitStep(listener, 3, "Deploying tvd", "Skipped on " + abi + " (using HTTP :8080 fallback)...", 58);
+                emitLog(listener, "Skipping ARM tvd deployment on " + abi + ".");
+            } else {
+                emitStep(listener, 3, "Deploying tvd", "Pushing " + tvdAssetName + " and running selftest...", 58);
+                deployTvd(adb, bundle.tvdFile, listener);
+            }
 
             // Step 5: Installing Launcher
             checkCancelled();
@@ -365,13 +376,13 @@ public final class TvProvisioner {
             boolean healthOk = false;
             for (int i = 0; i < 10; i++) {
                 checkCancelled();
-                if (!tvdRunning) {
+                if (!skipTvdForX86 && !tvdRunning) {
                     tvdRunning = checkTvdRunning(adb);
                 }
                 if (!healthOk) {
                     healthOk = checkLauncherHttp(adb.getHost(), TV_HTTP_PORT);
                 }
-                if (tvdRunning && healthOk) {
+                if ((skipTvdForX86 || tvdRunning) && healthOk) {
                     break;
                 }
                 sleepQuietly(1_000);
@@ -387,7 +398,7 @@ public final class TvProvisioner {
             String hint = "";
             if (!tvdRunning && !healthOk) {
                 hint = "Launcher installed, but neither tvd nor port 8080 responded yet. Give the TV a few seconds or restart the TV.";
-            } else if (!tvdRunning) {
+            } else if (!skipTvdForX86 && !tvdRunning) {
                 hint = "Launcher is up, but tvd is still starting. Open Rox Controller TV on the TV to trigger startup.";
             } else if (!healthOk) {
                 hint = "tvd is running, but port 8080 didn't answer yet. Check TV Wi-Fi or reopen Rox Controller TV.";
@@ -557,16 +568,17 @@ public final class TvProvisioner {
         }
 
         // 2) Fallback to offline assets/tv-bundle/ for any missing artifact.
-        if (apkFile == null || tvdFile == null) {
+        boolean needTvd = (tvdAssetName != null && !tvdAssetName.isEmpty());
+        if (apkFile == null || (needTvd && tvdFile == null)) {
             checkCancelled();
             emitStep(listener, 2, "Fetching TV Artifacts", "Loading offline bundled TV files...", 44);
             ArtifactBundle bundled = loadFromBundleAssets(ctx.getAssets(), cacheDir, tvdAssetName,
-                    apkFile == null, tvdFile == null, listener);
+                    apkFile == null, needTvd && tvdFile == null, listener);
             if (apkFile == null && bundled.apkFile != null) {
                 apkFile = bundled.apkFile;
                 apkSource = "bundled";
             }
-            if (tvdFile == null && bundled.tvdFile != null) {
+            if (needTvd && tvdFile == null && bundled.tvdFile != null) {
                 tvdFile = bundled.tvdFile;
                 tvdSource = "bundled";
             }
@@ -575,13 +587,13 @@ public final class TvProvisioner {
             }
         }
 
-        if (apkFile == null || tvdFile == null) {
+        if (apkFile == null || (needTvd && tvdFile == null)) {
             throw new IOException(
                     "Could not obtain verified TV artifacts from GitHub Releases or bundled app assets. "
                             + "Connect to the internet or rebuild with scripts/bundle-tv-assets.sh.");
         }
 
-        String combinedSource = apkSource.equals(tvdSource) ? apkSource : "mixed";
+        String combinedSource = !needTvd ? apkSource : (apkSource.equals(tvdSource) ? apkSource : "mixed");
         return new ArtifactBundle(apkFile, tvdFile, combinedSource, version);
     }
 
@@ -875,7 +887,7 @@ public final class TvProvisioner {
         adb.installApk(apkFile);
         emitLog(listener, "RoxControllerTV installed cleanly.");
 
-        // Non-fatal privileged setup helpers.
+        // Non-fatal privileged setup helper (default home handoff happens cleanly in Apply after snapshot).
         try {
             AdbTransport.ShellResult op = adb.shell(
                     "appops set " + TV_PKG + " SYSTEM_ALERT_WINDOW allow");
@@ -884,16 +896,6 @@ public final class TvProvisioner {
                     : "Overlay permission note: " + op.combined());
         } catch (Exception e) {
             emitLog(listener, "Overlay permission skipped: " + safeMsg(e));
-        }
-
-        try {
-            AdbTransport.ShellResult home = adb.shell(
-                    "cmd package set-home-activity " + TV_HOME_ACTIVITY);
-            emitLog(listener, home.isOk()
-                    ? "Default home activity updated."
-                    : "Default home note (restricted by TV OS): " + home.combined());
-        } catch (Exception e) {
-            emitLog(listener, "Default home skipped: " + safeMsg(e));
         }
 
         String ver = fallbackVersion;
@@ -1069,6 +1071,183 @@ public final class TvProvisioner {
 
     // ------------------------------------------------------------ pure parsing helpers (unit-testable)
 
+    static final class HomeState {
+        final String resolvedComponent;
+        final List<String> homeComponents;
+        final List<String> competingPackages;
+
+        HomeState(String resolvedComponent, List<String> homeComponents, List<String> competingPackages) {
+            this.resolvedComponent = safe(resolvedComponent);
+            this.homeComponents = Collections.unmodifiableList(new ArrayList<>(homeComponents));
+            this.competingPackages = Collections.unmodifiableList(new ArrayList<>(competingPackages));
+        }
+
+        boolean hasRoxHome() {
+            for (String comp : homeComponents) {
+                if (comp.startsWith(TV_PKG + "/")) return true;
+            }
+            return false;
+        }
+    }
+
+    static final class DefaultHomeResult {
+        final boolean ok;
+        final String resolvedComponent;
+        final List<String> disabledStockPackages;
+        final boolean usedStageB;
+        final String message;
+
+        DefaultHomeResult(boolean ok, String resolvedComponent, List<String> disabledStockPackages,
+                          boolean usedStageB, String message) {
+            this.ok = ok;
+            this.resolvedComponent = safe(resolvedComponent);
+            this.disabledStockPackages = Collections.unmodifiableList(new ArrayList<>(disabledStockPackages));
+            this.usedStageB = usedStageB;
+            this.message = safe(message);
+        }
+    }
+
+    static final String CMD_QUERY_HOME_PRIMARY =
+            "cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null";
+    static final String CMD_QUERY_HOME_INTENT_FALLBACK =
+            "cmd package query-intent-activities --brief -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null";
+    static final String CMD_QUERY_HOME_PM_FALLBACK =
+            "pm query-activities --brief -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null";
+
+    static List<String> queryHomeActivitiesWithFallback(java.util.function.Function<String, String> runner) {
+        if (runner == null) return Collections.emptyList();
+        List<String> components = parseHomeActivities(runner.apply(CMD_QUERY_HOME_PRIMARY));
+        if (components.isEmpty()) {
+            components = parseHomeActivities(runner.apply(CMD_QUERY_HOME_INTENT_FALLBACK));
+        }
+        if (components.isEmpty()) {
+            components = parseHomeActivities(runner.apply(CMD_QUERY_HOME_PM_FALLBACK));
+        }
+        return components;
+    }
+
+    HomeState readHomeState(AdbTransport adb) {
+        String resolved = parseHomeComponent(safeShell(adb,
+                "cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null"
+                        + " || pm resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null"));
+        List<String> components = queryHomeActivitiesWithFallback(cmd -> safeShell(adb, cmd));
+        Set<String> enabledPkgs = parsePackageList(safeShell(adb, "pm list packages -e"));
+        List<String> competing = new ArrayList<>();
+        for (String comp : components) {
+            String pkg = TvPersonalizePlan.packageFromComponent(comp);
+            if (pkg.isEmpty() || !TvPersonalizePlan.isSafeCompetingHomePackage(pkg)) continue;
+            if (!enabledPkgs.isEmpty() && !enabledPkgs.contains(pkg)) continue;
+            if (!competing.contains(pkg)) competing.add(pkg);
+        }
+        return new HomeState(resolved, components, competing);
+    }
+
+    /**
+     * Verified two-stage default launcher activation:
+     * - Pre-check guardrail ensures com.rox.controller.tv/.HomeActivity is present in HOME query
+     *   results before disabling any stock launcher.
+     * - Stage A: set-home-activity (with --user 0, fallback without) + resolve-activity check.
+     * - Stage B (only if Stage A didn't stick and allowDisableCompeting is true): reversibly
+     *   disables competing stock launchers via pm disable-user --user 0 (never uninstall),
+     *   re-runs set-home-activity, launches HOME, and re-verifies resolve-activity.
+     */
+    DefaultHomeResult activateDefaultHome(AdbTransport adb, boolean allowDisableCompeting, ProgressListener listener) {
+        List<String> disabled = new ArrayList<>();
+        HomeState before = readHomeState(adb);
+        if (!before.hasRoxHome()) {
+            String msg = "Guardrail: Rox TV Launcher HOME activity was not found; left existing launchers untouched.";
+            emitLog(listener, msg);
+            return new DefaultHomeResult(false, before.resolvedComponent, disabled, false, msg);
+        }
+
+        // Stage A: direct set-home-activity
+        runSetHomeActivity(adb, TV_HOME_ACTIVITY, listener);
+        String afterA = readResolvedHomeComponent(adb);
+        if (afterA.startsWith(TV_PKG + "/")) {
+            emitLog(listener, "Default HOME verified (Stage A): " + afterA);
+            return new DefaultHomeResult(true, afterA, disabled, false, "Rox Launcher set as default home.");
+        }
+
+        if (!allowDisableCompeting) {
+            String msg = "TV kept " + afterA + " as default home (competing launcher disable skipped).";
+            emitLog(listener, msg);
+            return new DefaultHomeResult(false, afterA, disabled, false, msg);
+        }
+
+        // Stage B: prioritize known stock launchers, then any other safe competing HOME launcher.
+        List<String> candidates = new ArrayList<>();
+        for (String pkg : before.competingPackages) {
+            if (TvPersonalizePlan.isStockLauncherPackage(pkg) && !candidates.contains(pkg)) {
+                candidates.add(pkg);
+            }
+        }
+        for (String pkg : before.competingPackages) {
+            if (!candidates.contains(pkg)) candidates.add(pkg);
+        }
+
+        if (candidates.isEmpty()) {
+            String msg = "TV still resolves HOME to " + afterA + "; no safe competing stock launcher found to disable.";
+            emitLog(listener, msg);
+            return new DefaultHomeResult(false, afterA, disabled, true, msg);
+        }
+
+        for (String pkg : candidates) {
+            if (!TvPersonalizePlan.isSafeCompetingHomePackage(pkg)) continue;
+            String cmd = "pm disable-user --user 0 " + pkg;
+            if (!TvBackupStore.isSafeShellCommand(cmd)) continue;
+            try {
+                AdbTransport.ShellResult r = adb.shell(cmd);
+                if (r.isOk()) {
+                    disabled.add(pkg);
+                    emitLog(listener, "Reversibly disabled competing launcher: " + pkg);
+                } else {
+                    emitLog(listener, "Could not disable launcher " + pkg + ": " + r.combined());
+                }
+            } catch (Exception e) {
+                emitLog(listener, "Launcher disable skipped (" + pkg + "): " + safeMsg(e));
+            }
+        }
+
+        runSetHomeActivity(adb, TV_HOME_ACTIVITY, listener);
+        amStartLauncher(adb, listener);
+        String afterB = readResolvedHomeComponent(adb);
+        boolean ok = afterB.startsWith(TV_PKG + "/");
+        String msg = ok
+                ? ("Default HOME verified (Stage B): " + afterB + " (" + disabled.size() + " competing launcher(s) disabled).")
+                : ("Default HOME verification failed after Stage B (still " + afterB + ").");
+        emitLog(listener, msg);
+        return new DefaultHomeResult(ok, afterB, disabled, true, msg);
+    }
+
+    private String readResolvedHomeComponent(AdbTransport adb) {
+        return parseHomeComponent(safeShell(adb,
+                "cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null"
+                        + " || pm resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null"));
+    }
+
+    private void runSetHomeActivity(AdbTransport adb, String component, ProgressListener listener) {
+        if (!TvPersonalizePlan.isValidComponentName(component)) return;
+        try {
+            AdbTransport.ShellResult r = adb.shell("cmd package set-home-activity --user 0 " + component);
+            if (!r.isOk()) {
+                AdbTransport.ShellResult fb = adb.shell("cmd package set-home-activity " + component);
+                emitLog(listener, fb.isOk()
+                        ? "set-home-activity applied (fallback): " + component
+                        : "set-home-activity note: " + fb.combined());
+            } else {
+                emitLog(listener, "set-home-activity applied: " + component);
+            }
+        } catch (Exception e) {
+            emitLog(listener, "set-home-activity skipped: " + safeMsg(e));
+        }
+    }
+
+    static boolean isX86Abi(String abi) {
+        if (abi == null) return false;
+        String clean = abi.trim().toLowerCase(Locale.US);
+        return "x86_64".equals(clean) || "x86".equals(clean) || "i686".equals(clean);
+    }
+
     static String resolveTvdBinaryName(String abi) {
         if (abi == null) return null;
         String clean = abi.trim().toLowerCase(Locale.US);
@@ -1175,18 +1354,41 @@ public final class TvProvisioner {
         }
     }
 
-    static String parseHomePackage(String output) {
+    static String parseHomeComponent(String output) {
         if (output == null || output.isEmpty()) return "";
         String[] lines = output.trim().split("\\r?\\n");
         for (int i = lines.length - 1; i >= 0; i--) {
             String line = lines[i].trim();
-            if (line.isEmpty() || line.startsWith("priority=") || line.startsWith("name=")) continue;
-            int slash = line.indexOf('/');
-            if (slash > 0) {
-                return line.substring(0, slash).trim();
+            if (line.isEmpty() || line.startsWith("priority=") || line.startsWith("name=")
+                    || line.startsWith("Activity #") || line.contains("activities found")) {
+                continue;
+            }
+            if (TvPersonalizePlan.isValidComponentName(line)) {
+                return line;
             }
         }
         return "";
+    }
+
+    static List<String> parseHomeActivities(String output) {
+        List<String> out = new ArrayList<>();
+        if (output == null || output.isEmpty()) return out;
+        for (String raw : output.split("\\r?\\n")) {
+            String line = raw.trim();
+            if (line.isEmpty() || line.startsWith("priority=") || line.startsWith("name=")
+                    || line.startsWith("Activity #") || line.contains("activities found")) {
+                continue;
+            }
+            if (TvPersonalizePlan.isValidComponentName(line) && !out.contains(line)) {
+                out.add(line);
+            }
+        }
+        return out;
+    }
+
+    static String parseHomePackage(String output) {
+        String comp = parseHomeComponent(output);
+        return comp.isEmpty() ? "" : TvPersonalizePlan.packageFromComponent(comp);
     }
 
     static List<String> parseHdmiInputs(String output) {
