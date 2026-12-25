@@ -53,6 +53,7 @@ final class TvSetupController implements TvSetupWizard.Host {
 
     private volatile TvProvisioner activeProvisioner;
     private volatile AdbTransport activeAdb;
+    private volatile AdbMdnsDiscovery mdnsDiscovery;
     private volatile TvProfile lastProfile;
     private volatile TvPersonalizePlan lastPlan;
     private volatile String activeHost;
@@ -147,7 +148,7 @@ final class TvSetupController implements TvSetupWizard.Host {
             activeProvisioner = prov;
             AdbTransport adb = null;
             try {
-                adb = AdbTransport.createDefault(activity.getApplicationContext(), host, targetPort);
+                adb = openAdb(host, targetPort);
                 activeAdb = adb;
                 TvProvisioner.ProvisionResult res = prov.provision(
                         activity.getApplicationContext(),
@@ -300,7 +301,7 @@ final class TvSetupController implements TvSetupWizard.Host {
                 TvProvisioner prov = new TvProvisioner(activity.getApplicationContext());
 
                 // Connect fresh ADB session (if available) to snapshot & apply system tweaks
-                adb = AdbTransport.createDefault(activity.getApplicationContext(), activeHost, activePort);
+                adb = openAdb(activeHost, activePort);
                 boolean adbReady = false;
                 try {
                     adb.connect(5000, 20000);
@@ -618,7 +619,7 @@ final class TvSetupController implements TvSetupWizard.Host {
 
                 String host = snap.tvHost == null || snap.tvHost.isEmpty() ? activeHost : snap.tvHost;
                 int targetPort = (snap.tvPort >= 1 && snap.tvPort <= 65535) ? snap.tvPort : activePort;
-                adb = AdbTransport.createDefault(activity.getApplicationContext(), host, targetPort);
+                adb = openAdb(host, targetPort);
                 boolean adbReady = false;
                 try {
                     adb.connect(5000, 20000);
@@ -904,7 +905,7 @@ final class TvSetupController implements TvSetupWizard.Host {
     private TvProfile inspectQuickFallback(String host, int port) {
         AdbTransport adb = null;
         try {
-            adb = AdbTransport.createDefault(activity.getApplicationContext(), host, port);
+            adb = openAdb(host, port);
             adb.connect(4000, 10000);
             TvProvisioner.TvSnapshot snap = new TvProvisioner(activity.getApplicationContext()).inspectTv(adb, null);
             return snap != null ? toProfile(host, snap) : null;
@@ -1075,6 +1076,94 @@ final class TvSetupController implements TvSetupWizard.Host {
 
     private void emitLog(TvSetupWizard.ApplySink sink, String line) {
         main.post(() -> sink.onLog(line));
+    }
+
+    @Override
+    public void startMdnsScan(Consumer<List<AdbMdnsDiscovery.DiscoveredService>> onServices, Consumer<String> onStatus) {
+        stopMdnsScan();
+        AdbMdnsDiscovery disc = new AdbMdnsDiscovery(activity, new AdbMdnsDiscovery.Listener() {
+            @Override
+            public void onServicesChanged(List<AdbMdnsDiscovery.DiscoveredService> services) {
+                main.post(() -> {
+                    if (onServices != null) onServices.accept(services);
+                });
+            }
+
+            @Override
+            public void onStatus(String message) {
+                main.post(() -> {
+                    if (onStatus != null) onStatus.accept(message);
+                });
+            }
+        });
+        mdnsDiscovery = disc;
+        disc.start();
+    }
+
+    @Override
+    public void stopMdnsScan() {
+        AdbMdnsDiscovery d = mdnsDiscovery;
+        mdnsDiscovery = null;
+        if (d != null) d.stop();
+    }
+
+    @Override
+    public void pairWireless(
+            String host,
+            int pairingPort,
+            String pairingCode,
+            int connectPort,
+            Consumer<String> onStatus,
+            TvSetupWizard.PairCallback onDone) {
+        if (!TlsKeyExporter.isWirelessPairingSupported()) {
+            main.post(() -> {
+                if (onDone != null) onDone.onResult(false, TlsKeyExporter.unsupportedApiMessage(), -1);
+            });
+            return;
+        }
+        worker.execute(() -> {
+            try {
+                if (onStatus != null) main.post(() -> onStatus.accept("Establishing TLS 1.3 pairing link…"));
+                dadb.AdbKeyPair adbKp = AdbKeyStore.loadOrCreate(activity);
+                java.security.KeyPair tlsKp = AdbKeyStore.loadOrCreateKeyPair(activity);
+                java.security.cert.X509Certificate cert = AdbKeyStore.loadOrCreateCertificate(activity);
+                AdbWirelessPairing pairing = new AdbWirelessPairing(tlsKp, cert);
+                AdbTransport.PairingResult res = pairing.pair(host, pairingPort, pairingCode, adbKp);
+                if (!res.ok) {
+                    String err = res.error + (res.hint.isEmpty() ? "" : "\n" + res.hint);
+                    main.post(() -> {
+                        if (onDone != null) onDone.onResult(false, err, -1);
+                    });
+                    return;
+                }
+                String cleanHost = host.trim();
+                prefs.edit().putString("adb_tls_host", cleanHost).apply();
+                activeHost = cleanHost;
+                if (connectPort >= 1 && connectPort <= 65535) {
+                    activePort = connectPort;
+                    prefs.edit().putString("host", cleanHost).putString("tv_ip", cleanHost).putInt("adb_port", connectPort).apply();
+                }
+                String msg = connectPort >= 1 && connectPort <= 65535
+                        ? "Paired! Connecting via TLS ADB on " + cleanHost + ":" + connectPort + "…"
+                        : "Paired with " + cleanHost + "! Select the TV's connect port or tap a discovered connect entry.";
+                main.post(() -> {
+                    if (onDone != null) onDone.onResult(true, msg, connectPort);
+                });
+            } catch (Exception e) {
+                String msg = safeMsg(e, "Wireless pairing failed.");
+                main.post(() -> {
+                    if (onDone != null) onDone.onResult(false, msg, -1);
+                });
+            }
+        });
+    }
+
+    private AdbTransport openAdb(String host, int port) {
+        String tlsHost = prefs.getString("adb_tls_host", "");
+        boolean useTls = port != AdbTransport.DEFAULT_PORT && host != null && host.equals(tlsHost);
+        return useTls
+                ? AdbTransport.createTls(activity.getApplicationContext(), host, port)
+                : AdbTransport.createDefault(activity.getApplicationContext(), host, port);
     }
 
     private static void closeQuietly(AdbTransport adb) {
