@@ -19,8 +19,8 @@ android {
         applicationId 'com.rox.controller'
         minSdk 26
         targetSdk 34
-        versionCode 10
-        versionName '0.10.5'
+        versionCode 11
+        versionName '0.10.6'
     }
 
     signingConfigs {
@@ -42,6 +42,10 @@ android {
             // Use private release keystore when present; fall back to debug keystore for forks/CI
             signingConfig hasReleaseSigning ? signingConfigs.release : signingConfigs.debug
         }
+    }
+
+    buildFeatures {
+        buildConfig true
     }
 
     compileOptions {

@@ -39,6 +39,7 @@ final class TvBackupStore {
     static final class RollbackSnapshot {
         final long timestampMs;
         final String tvHost;
+        final int tvPort;
         final String tvModel;
         final JSONObject previousLauncherConfig; // nullable
         final boolean hadPreviousLauncherOverride;
@@ -50,6 +51,8 @@ final class TvBackupStore {
         final List<String> disabledPackages;
         final String prevQuickHdmiInput;
         final String prevQuickHdmiName;
+        final String prevHomeActivity;
+        final List<String> prevHomePackages;
 
         RollbackSnapshot(long timestampMs, String tvHost, String tvModel,
                          JSONObject previousLauncherConfig, boolean hadPreviousLauncherOverride,
@@ -57,8 +60,24 @@ final class TvBackupStore {
                          String prevDnsMode, String prevDnsSpecifier,
                          List<String> disabledPackages,
                          String prevQuickHdmiInput, String prevQuickHdmiName) {
+            this(timestampMs, tvHost, AdbTransport.DEFAULT_PORT, tvModel,
+                    previousLauncherConfig, hadPreviousLauncherOverride,
+                    prevAnimWindow, prevAnimTransition, prevAnimAnimator,
+                    prevDnsMode, prevDnsSpecifier,
+                    disabledPackages, prevQuickHdmiInput, prevQuickHdmiName,
+                    "", Collections.emptyList());
+        }
+
+        RollbackSnapshot(long timestampMs, String tvHost, int tvPort, String tvModel,
+                         JSONObject previousLauncherConfig, boolean hadPreviousLauncherOverride,
+                         float prevAnimWindow, float prevAnimTransition, float prevAnimAnimator,
+                         String prevDnsMode, String prevDnsSpecifier,
+                         List<String> disabledPackages,
+                         String prevQuickHdmiInput, String prevQuickHdmiName,
+                         String prevHomeActivity, List<String> prevHomePackages) {
             this.timestampMs = timestampMs;
             this.tvHost = tvHost == null ? "" : tvHost.trim();
+            this.tvPort = (tvPort >= 1 && tvPort <= 65535) ? tvPort : AdbTransport.DEFAULT_PORT;
             this.tvModel = tvModel == null ? "" : tvModel.trim();
             this.previousLauncherConfig = copyJson(previousLauncherConfig);
             this.hadPreviousLauncherOverride = hadPreviousLauncherOverride;
@@ -80,14 +99,28 @@ final class TvBackupStore {
             this.disabledPackages = Collections.unmodifiableList(pkgCopy);
             this.prevQuickHdmiInput = prevQuickHdmiInput == null ? "" : prevQuickHdmiInput.trim();
             this.prevQuickHdmiName = prevQuickHdmiName == null ? "" : prevQuickHdmiName.trim();
+            String cleanHome = prevHomeActivity == null ? "" : prevHomeActivity.trim();
+            this.prevHomeActivity = TvPersonalizePlan.isValidComponentName(cleanHome) ? cleanHome : "";
+            List<String> homePkgCopy = new ArrayList<>();
+            if (prevHomePackages != null) {
+                for (String p : prevHomePackages) {
+                    if (p == null) continue;
+                    String clean = p.trim();
+                    if (TvPersonalizePlan.isValidPackageName(clean) && !homePkgCopy.contains(clean)) {
+                        homePkgCopy.add(clean);
+                    }
+                }
+            }
+            this.prevHomePackages = Collections.unmodifiableList(homePkgCopy);
         }
 
         JSONObject toJson() {
             JSONObject obj = new JSONObject();
             try {
-                obj.put("schema_version", 1);
+                obj.put("schema_version", 2);
                 obj.put("timestamp_ms", timestampMs);
                 obj.put("tv_host", tvHost);
+                obj.put("tv_port", tvPort);
                 obj.put("tv_model", tvModel);
                 if (previousLauncherConfig != null) {
                     obj.put("previous_launcher_config", copyJson(previousLauncherConfig));
@@ -105,6 +138,10 @@ final class TvBackupStore {
                 obj.put("disabled_packages", disArr);
                 obj.put("prev_quick_hdmi_input", prevQuickHdmiInput);
                 obj.put("prev_quick_hdmi_name", prevQuickHdmiName);
+                obj.put("prev_home_activity", prevHomeActivity);
+                JSONArray hpArr = new JSONArray();
+                for (String p : prevHomePackages) hpArr.put(p);
+                obj.put("prev_home_packages", hpArr);
             } catch (JSONException ignored) {
             }
             return obj;
@@ -124,9 +161,20 @@ final class TvBackupStore {
                     }
                 }
             }
+            List<String> homePkgs = new ArrayList<>();
+            JSONArray hpArr = obj.optJSONArray("prev_home_packages");
+            if (hpArr != null) {
+                for (int i = 0; i < hpArr.length(); i++) {
+                    String p = hpArr.optString(i, "").trim();
+                    if (TvPersonalizePlan.isValidPackageName(p) && !homePkgs.contains(p)) {
+                        homePkgs.add(p);
+                    }
+                }
+            }
             return new RollbackSnapshot(
                     obj.optLong("timestamp_ms", 0L),
                     obj.optString("tv_host", ""),
+                    obj.optInt("tv_port", AdbTransport.DEFAULT_PORT),
                     obj.optString("tv_model", ""),
                     prevCfg,
                     obj.optBoolean("had_previous_launcher_override", false),
@@ -137,7 +185,9 @@ final class TvBackupStore {
                     obj.optString("prev_dns_specifier", ""),
                     disabled,
                     obj.optString("prev_quick_hdmi_input", ""),
-                    obj.optString("prev_quick_hdmi_name", "")
+                    obj.optString("prev_quick_hdmi_name", ""),
+                    obj.optString("prev_home_activity", ""),
+                    homePkgs
             );
         }
     }
@@ -280,11 +330,39 @@ final class TvBackupStore {
             }
         }
 
+        // Re-enable disabled packages AND original competing stock HOME launchers BEFORE set-home-activity.
+        List<String> toEnable = new ArrayList<>();
         for (String rawPkg : snap.disabledPackages) {
             if (rawPkg == null) continue;
             String pkg = rawPkg.trim();
-            if (!TvPersonalizePlan.isValidPackageName(pkg)) continue;
+            if (TvPersonalizePlan.isValidPackageName(pkg) && !toEnable.contains(pkg)) {
+                toEnable.add(pkg);
+            }
+        }
+        for (String rawPkg : snap.prevHomePackages) {
+            if (rawPkg == null) continue;
+            String pkg = rawPkg.trim();
+            if (TvPersonalizePlan.isValidPackageName(pkg)
+                    && !TvPersonalizePlan.LAUNCHER_PKG.equals(pkg)
+                    && !toEnable.contains(pkg)) {
+                toEnable.add(pkg);
+            }
+        }
+        if (TvPersonalizePlan.isValidComponentName(snap.prevHomeActivity)) {
+            String homePkg = TvPersonalizePlan.packageFromComponent(snap.prevHomeActivity);
+            if (!homePkg.isEmpty()
+                    && !TvPersonalizePlan.LAUNCHER_PKG.equals(homePkg)
+                    && !toEnable.contains(homePkg)) {
+                toEnable.add(homePkg);
+            }
+        }
+        for (String pkg : toEnable) {
             addIfSafe(cmds, "pm enable --user 0 " + pkg);
+        }
+
+        // Restore original default HOME activity after its package is enabled.
+        if (TvPersonalizePlan.isValidComponentName(snap.prevHomeActivity)) {
+            addIfSafe(cmds, "cmd package set-home-activity " + snap.prevHomeActivity);
         }
 
         return cmds;

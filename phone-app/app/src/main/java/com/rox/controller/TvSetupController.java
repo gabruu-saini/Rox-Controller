@@ -53,7 +53,7 @@ final class TvSetupController implements TvSetupWizard.Host {
     private volatile TvProfile lastProfile;
     private volatile TvPersonalizePlan lastPlan;
     private volatile String activeHost;
-    private volatile int activePort = 5555;
+    private volatile int activePort = AdbTransport.DEFAULT_PORT;
     private volatile boolean disposed;
 
     TvSetupController(Activity activity, SharedPreferences prefs, TvApi api, Callbacks cb) {
@@ -62,12 +62,17 @@ final class TvSetupController implements TvSetupWizard.Host {
         this.api = api;
         this.cb = cb;
         this.activeHost = api != null ? api.getHost() : "192.168.1.6";
+        int savedPort = prefs.getInt("adb_port", AdbTransport.DEFAULT_PORT);
+        this.activePort = (savedPort >= 1 && savedPort <= 65535) ? savedPort : AdbTransport.DEFAULT_PORT;
     }
 
     @Override
     public String initialHost() {
         String h = api != null ? api.getHost() : prefs.getString("host", "192.168.1.6");
-        return h == null || h.trim().isEmpty() ? "192.168.1.6" : h.trim();
+        h = (h == null || h.trim().isEmpty()) ? "192.168.1.6" : h.trim();
+        AdbTransport.Endpoint ep = AdbTransport.parseEndpoint(h, activePort);
+        String hostOnly = ep.host.isEmpty() ? "192.168.1.6" : ep.host;
+        return ep.port != AdbTransport.DEFAULT_PORT ? (hostOnly + ":" + ep.port) : hostOnly;
     }
 
     @Override
@@ -120,8 +125,9 @@ final class TvSetupController implements TvSetupWizard.Host {
 
     @Override
     public void startProvision(String tvIp, int port, TvSetupWizard.ProgressSink sink) {
-        final String host = tvIp == null ? "" : tvIp.trim();
-        final int targetPort = port > 0 && port <= 65535 ? port : 5555;
+        AdbTransport.Endpoint ep = AdbTransport.parseEndpoint(tvIp, port);
+        final String host = ep.host;
+        final int targetPort = ep.port;
         activeHost = host;
         activePort = targetPort;
         if (host.isEmpty()) {
@@ -159,10 +165,14 @@ final class TvSetupController implements TvSetupWizard.Host {
                 }
 
                 // If phone is not yet paired with the TV (or token invalid), trigger normal TV prompt cleanly
-                if (res.ok && res.healthOk && api != null) {
-                    api.setHost(host);
-                    prefs.edit().putString("host", host).apply();
-                    ensurePairedIfNeeded(sink);
+                if (res.ok) {
+                    prefs.edit().putString("host", host).putInt("adb_port", targetPort).apply();
+                    if (api != null) {
+                        api.setHost(host);
+                        if (res.healthOk) {
+                            ensurePairedIfNeeded(sink);
+                        }
+                    }
                 }
 
                 List<TvSetupWizard.UiApp> uiApps = new ArrayList<>();
@@ -270,12 +280,13 @@ final class TvSetupController implements TvSetupWizard.Host {
         worker.execute(() -> {
             AdbTransport adb = null;
             try {
-                final int total = 5;
+                final int total = 6;
                 emitApply(sink, 0, total, "Saving rollback snapshot", "Capturing current TV settings for safe Undo…", 10);
 
                 TvProfile profile = lastProfile;
                 TvPersonalizePlan plan = fromUiPlan(approvedUiPlan, profile);
                 lastPlan = plan;
+                TvProvisioner prov = new TvProvisioner(activity.getApplicationContext());
 
                 // Connect fresh ADB session (if available) to snapshot & apply system tweaks
                 adb = AdbTransport.createDefault(activity.getApplicationContext(), activeHost, activePort);
@@ -283,6 +294,7 @@ final class TvSetupController implements TvSetupWizard.Host {
                 try {
                     adb.connect(5000, 20000);
                     adbReady = true;
+                    prefs.edit().putInt("adb_port", activePort).apply();
                     emitLog(sink, "ADB connected to " + activeHost + ":" + activePort);
                 } catch (Exception e) {
                     emitLog(sink, "ADB unavailable during apply (" + safeMsg(e, "connection failed") + ") — will still apply launcher layout via HTTP if paired.");
@@ -304,6 +316,8 @@ final class TvSetupController implements TvSetupWizard.Host {
                 float prevAnimAnimator = 1f;
                 String prevDnsMode = "opportunistic";
                 String prevDnsSpec = "";
+                String prevHomeActivity = "";
+                List<String> prevHomePackages = new ArrayList<>();
                 if (profile != null) {
                     prevAnimWindow = profile.animWindow;
                     prevAnimTransition = profile.animTransition;
@@ -331,6 +345,19 @@ final class TvSetupController implements TvSetupWizard.Host {
                     }
                 }
 
+                if (adbReady) {
+                    try {
+                        TvProvisioner.HomeState homeState = prov.readHomeState(adb);
+                        prevHomeActivity = homeState.resolvedComponent;
+                        prevHomePackages.addAll(homeState.competingPackages);
+                        emitLog(sink, "Captured original HOME: "
+                                + (prevHomeActivity.isEmpty() ? "(none)" : prevHomeActivity)
+                                + " (competing launchers: " + prevHomePackages.size() + ").");
+                    } catch (Exception e) {
+                        emitLog(sink, "Couldn't capture HOME state for rollback: " + safeMsg(e, "read failed"));
+                    }
+                }
+
                 // Build & atomically save rollback snapshot before modifying anything on TV
                 List<String> plannedDisable = new ArrayList<>();
                 for (TvPersonalizePlan.DisableCandidate dc : plan.disableCandidates) {
@@ -341,6 +368,7 @@ final class TvSetupController implements TvSetupWizard.Host {
                 TvBackupStore.RollbackSnapshot snap = new TvBackupStore.RollbackSnapshot(
                         System.currentTimeMillis(),
                         activeHost,
+                        activePort,
                         profile != null ? profile.model : "",
                         prevLauncherCfg,
                         hadPrevOverride,
@@ -351,12 +379,14 @@ final class TvSetupController implements TvSetupWizard.Host {
                         prevDnsSpec,
                         plannedDisable,
                         prefs.getString("quick_input_name", "CCTV Viewer (NVR)"),
-                        prefs.getString("quick_input_label", "CCTV"));
+                        prefs.getString("quick_input_label", "CCTV"),
+                        prevHomeActivity,
+                        prevHomePackages);
                 TvBackupStore.saveSnapshot(activity.getApplicationContext(), snap);
                 emitLog(sink, "Saved rollback snapshot (" + plannedDisable.size() + " reversible app change(s)).");
 
                 // Step 1: Apply TV launcher RuntimeConfig (HTTP live reload + ADB staging fallback)
-                emitApply(sink, 1, total, "Updating TV launcher layout", "Applying dock order, columns, greeting & wallpaper…", 35);
+                emitApply(sink, 1, total, "Updating TV launcher layout", "Applying dock order, columns, greeting & wallpaper…", 30);
                 JSONObject launcherJson = plan.toLauncherConfigJson();
                 boolean configApplied = false;
                 if (api != null && !api.getToken().isEmpty()) {
@@ -369,7 +399,7 @@ final class TvSetupController implements TvSetupWizard.Host {
                     }
                 }
                 if (!configApplied && adbReady) {
-                    new TvProvisioner(activity.getApplicationContext()).pushStagingRuntimeConfig(adb, launcherJson.toString());
+                    prov.pushStagingRuntimeConfig(adb, launcherJson.toString());
                     adb.shell("am start -a android.intent.action.MAIN -c android.intent.category.HOME -p com.rox.controller.tv");
                     configApplied = true;
                     emitLog(sink, "Pushed runtime config via ADB staging file & reloaded Home.");
@@ -385,7 +415,7 @@ final class TvSetupController implements TvSetupWizard.Host {
                 List<String> cmds = TvBackupStore.buildApplyCommands(plan, profile);
                 emitApply(sink, 2, total, "Applying safe optimizations",
                         adbReady ? ("Running " + cmds.size() + " validated TV setting(s)…") : "Skipping ADB system tweaks (no ADB link)",
-                        65);
+                        55);
                 int okCount = 0;
                 if (adbReady) {
                     for (String cmd : cmds) {
@@ -399,8 +429,56 @@ final class TvSetupController implements TvSetupWizard.Host {
                     }
                 }
 
-                // Step 3: Save Quick HDMI toggle preferences locally on this phone
-                emitApply(sink, 3, total, "Syncing remote shortcuts", "Updating Quick HDMI toggle & preferences…", 88);
+                // Step 3: Verified two-stage default HOME launcher activation (when requested)
+                TvProvisioner.DefaultHomeResult homeRes = null;
+                boolean wantDefaultHome = approvedUiPlan == null || approvedUiPlan.setDefaultHome;
+                if (wantDefaultHome && adbReady) {
+                    emitApply(sink, 3, total, "Setting default Home launcher",
+                            "Switching TV Home button to Rox Launcher…", 76);
+                    homeRes = prov.activateDefaultHome(adb, true, new TvProvisioner.ProgressListener() {
+                        @Override
+                        public void onStep(int stepIdx, int totalSteps, String title, String detail, int percent) {
+                        }
+
+                        @Override
+                        public void onLog(String line) {
+                            emitLog(sink, line);
+                        }
+                    });
+                    if (!homeRes.disabledStockPackages.isEmpty()) {
+                        List<String> mergedDisabled = new ArrayList<>(plannedDisable);
+                        for (String pkg : homeRes.disabledStockPackages) {
+                            if (!mergedDisabled.contains(pkg)) mergedDisabled.add(pkg);
+                        }
+                        TvBackupStore.RollbackSnapshot updatedSnap = new TvBackupStore.RollbackSnapshot(
+                                snap.timestampMs,
+                                snap.tvHost,
+                                snap.tvPort,
+                                snap.tvModel,
+                                snap.previousLauncherConfig,
+                                snap.hadPreviousLauncherOverride,
+                                snap.prevAnimWindow,
+                                snap.prevAnimTransition,
+                                snap.prevAnimAnimator,
+                                snap.prevDnsMode,
+                                snap.prevDnsSpecifier,
+                                mergedDisabled,
+                                snap.prevQuickHdmiInput,
+                                snap.prevQuickHdmiName,
+                                snap.prevHomeActivity,
+                                snap.prevHomePackages);
+                        TvBackupStore.saveSnapshot(activity.getApplicationContext(), updatedSnap);
+                        emitLog(sink, "Updated rollback snapshot with "
+                                + homeRes.disabledStockPackages.size() + " disabled stock launcher(s).");
+                    }
+                } else {
+                    emitApply(sink, 3, total, "Default Home unchanged",
+                            wantDefaultHome ? "Reconnect ADB to switch default Home launcher" : "Keeping existing TV launcher as default",
+                            76);
+                }
+
+                // Step 4: Save Quick HDMI toggle preferences locally on this phone
+                emitApply(sink, 4, total, "Syncing remote shortcuts", "Updating Quick HDMI toggle & preferences…", 90);
                 if (plan.quickHdmiInput != null && !plan.quickHdmiInput.isEmpty()
                         && plan.quickHdmiName != null && !plan.quickHdmiName.isEmpty()) {
                     String inName = plan.quickHdmiInput;
@@ -409,11 +487,18 @@ final class TvSetupController implements TvSetupWizard.Host {
                     emitLog(sink, "Quick HDMI toggle synced: " + shortLbl + " -> " + inName);
                 }
 
-                // Step 4: Done!
+                // Step 5: Done!
+                String homeNote = "";
+                if (homeRes != null) {
+                    homeNote = homeRes.ok
+                            ? (homeRes.usedStageB ? ", default Home verified (stock disabled reversibly)" : ", default Home verified")
+                            : ", default Home unchanged (" + homeRes.message + ")";
+                }
                 String summary = "Applied layout (" + plan.dockPackages.size() + " dock apps"
                         + (adbReady ? (", " + okCount + "/" + cmds.size() + " optimizations") : "")
+                        + homeNote
                         + "). Rollback saved for one-tap Undo.";
-                emitApply(sink, 4, total, "All set!", summary, 100);
+                emitApply(sink, 5, total, "All set!", summary, 100);
                 main.post(() -> sink.onDone(true, summary, null));
             } catch (Exception e) {
                 String msg = safeMsg(e, "Failed while applying TV settings.");
@@ -441,11 +526,13 @@ final class TvSetupController implements TvSetupWizard.Host {
                 emitApply(sink, 0, total, "Restoring TV settings", "Loading rollback snapshot from " + snap.tvModel + "…", 20);
 
                 String host = snap.tvHost == null || snap.tvHost.isEmpty() ? activeHost : snap.tvHost;
-                adb = AdbTransport.createDefault(activity.getApplicationContext(), host, activePort);
+                int targetPort = (snap.tvPort >= 1 && snap.tvPort <= 65535) ? snap.tvPort : activePort;
+                adb = AdbTransport.createDefault(activity.getApplicationContext(), host, targetPort);
                 boolean adbReady = false;
                 try {
                     adb.connect(5000, 20000);
                     adbReady = true;
+                    emitLog(sink, "ADB connected to " + host + ":" + targetPort);
                 } catch (Exception e) {
                     emitLog(sink, "ADB unavailable during Undo: " + safeMsg(e, "connection failed"));
                 }
@@ -456,6 +543,17 @@ final class TvSetupController implements TvSetupWizard.Host {
                     for (String cmd : undoCmds) {
                         if (!TvBackupStore.isSafeShellCommand(cmd)) continue;
                         AdbTransport.ShellResult sr = adb.shell(cmd);
+                        if (!sr.isOk() && cmd.startsWith("cmd package set-home-activity ")
+                                && !cmd.startsWith("cmd package set-home-activity --user 0 ")) {
+                            String retryCmd = "cmd package set-home-activity --user 0 "
+                                    + cmd.substring("cmd package set-home-activity ".length());
+                            if (TvBackupStore.isSafeShellCommand(retryCmd)) {
+                                AdbTransport.ShellResult retryRes = adb.shell(retryCmd);
+                                if (retryRes.isOk()) okCount++;
+                                emitLog(sink, (retryRes.isOk() ? "OK " : "WARN ") + retryCmd);
+                                continue;
+                            }
+                        }
                         if (sr.isOk()) okCount++;
                         emitLog(sink, (sr.isOk() ? "OK " : "WARN ") + cmd);
                     }
@@ -470,12 +568,24 @@ final class TvSetupController implements TvSetupWizard.Host {
                         api.resetTvConfig();
                         emitLog(sink, "Reset TV launcher to config.xml defaults via /api/config/reset.");
                     }
-                } else if (adbReady) {
-                    if (snap.hadPreviousLauncherOverride && snap.previousLauncherConfig != null) {
-                        new TvProvisioner(activity.getApplicationContext())
-                                .pushStagingRuntimeConfig(adb, snap.previousLauncherConfig.toString());
+                } else if (adbReady && snap.hadPreviousLauncherOverride && snap.previousLauncherConfig != null) {
+                    new TvProvisioner(activity.getApplicationContext())
+                            .pushStagingRuntimeConfig(adb, snap.previousLauncherConfig.toString());
+                }
+
+                if (adbReady) {
+                    if (!snap.prevHomeActivity.isEmpty()
+                            && !snap.prevHomeActivity.startsWith(TvPersonalizePlan.LAUNCHER_PKG + "/")
+                            && TvPersonalizePlan.isValidComponentName(snap.prevHomeActivity)) {
+                        String launchHome = "am start -a android.intent.action.MAIN -c android.intent.category.HOME -n "
+                                + snap.prevHomeActivity;
+                        if (TvBackupStore.isSafeShellCommand(launchHome)) {
+                            AdbTransport.ShellResult lr = adb.shell(launchHome);
+                            emitLog(sink, (lr.isOk() ? "OK " : "WARN ") + launchHome);
+                        }
+                    } else if (api == null || api.getToken().isEmpty()) {
+                        adb.shell("am start -a android.intent.action.MAIN -c android.intent.category.HOME -p com.rox.controller.tv");
                     }
-                    adb.shell("am start -a android.intent.action.MAIN -c android.intent.category.HOME -p com.rox.controller.tv");
                 }
 
                 if (snap.prevQuickHdmiInput != null && !snap.prevQuickHdmiInput.isEmpty()
@@ -543,9 +653,13 @@ final class TvSetupController implements TvSetupWizard.Host {
     @Override
     public void onWizardFinished(String tvIp, boolean launchSimpleMode) {
         if (tvIp != null && !tvIp.trim().isEmpty()) {
-            activeHost = tvIp.trim();
-            if (api != null) api.setHost(activeHost);
-            prefs.edit().putString("host", activeHost).apply();
+            AdbTransport.Endpoint ep = AdbTransport.parseEndpoint(tvIp, activePort);
+            if (!ep.host.isEmpty()) {
+                activeHost = ep.host;
+                activePort = ep.port;
+                if (api != null) api.setHost(activeHost);
+                prefs.edit().putString("host", activeHost).putInt("adb_port", activePort).apply();
+            }
         }
         prefs.edit().putBoolean("setup_done", true).apply();
         String tok = api != null ? api.getToken() : prefs.getString("token", "");
