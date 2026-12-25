@@ -54,6 +54,7 @@ final class TvSetupController implements TvSetupWizard.Host {
     private volatile TvPersonalizePlan lastPlan;
     private volatile String activeHost;
     private volatile int activePort = AdbTransport.DEFAULT_PORT;
+    private volatile boolean applyOverlayActive;
     private volatile boolean disposed;
 
     TvSetupController(Activity activity, SharedPreferences prefs, TvApi api, Callbacks cb) {
@@ -282,8 +283,12 @@ final class TvSetupController implements TvSetupWizard.Host {
     public void applyPlan(TvSetupWizard.UiPlan approvedUiPlan, TvSetupWizard.ApplySink sink) {
         worker.execute(() -> {
             AdbTransport adb = null;
+            applyOverlayActive = false;
             try {
                 final int total = 7;
+                if (api != null && !api.getToken().isEmpty()) {
+                    applyOverlayActive = true;
+                }
                 emitApply(sink, 0, total, "Saving rollback snapshot", "Capturing current TV settings for safe Undo…", 10);
 
                 TvProfile profile = lastProfile;
@@ -585,6 +590,10 @@ final class TvSetupController implements TvSetupWizard.Host {
                 main.post(() -> sink.onDone(false, msg,
                         "Your previous settings were saved. You can Retry or tap Undo TV Changes."));
             } finally {
+                if (applyOverlayActive && api != null) {
+                    applyOverlayActive = false;
+                    api.clearOverlay();
+                }
                 closeQuietly(adb);
             }
         });
@@ -692,6 +701,10 @@ final class TvSetupController implements TvSetupWizard.Host {
                 String msg = safeMsg(e, "Undo failed.");
                 main.post(() -> sink.onDone(false, msg, "Make sure the TV is awake with ADB enabled and try Undo again."));
             } finally {
+                if (applyOverlayActive && api != null) {
+                    applyOverlayActive = false;
+                    api.clearOverlay();
+                }
                 closeQuietly(adb);
             }
         });
@@ -1043,6 +1056,9 @@ final class TvSetupController implements TvSetupWizard.Host {
     }
 
     private void emitApply(TvSetupWizard.ApplySink sink, int idx, int total, String label, String detail, int pct) {
+        if (applyOverlayActive && api != null && !api.getToken().isEmpty()) {
+            api.showSetupOverlay(label, detail, pct);
+        }
         main.post(() -> sink.onStep(idx, total, label, detail, pct));
     }
 

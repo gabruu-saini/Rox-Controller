@@ -1,7 +1,11 @@
 use std::collections::HashSet;
 use std::fs;
-use std::process::Command;
+use std::io::Read;
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+const UI_DUMP_TIMEOUT: Duration = Duration::from_millis(4000);
 
 const DEFAULT_SCREEN_WIDTH: i32 = 1280;
 const DEFAULT_SCREEN_HEIGHT: i32 = 720;
@@ -109,6 +113,71 @@ pub fn health_json() -> String {
 }
 
 fn df_data_mb() -> (u64, u64) {
+    #[cfg(target_os = "android")]
+    {
+        let path: &[u8] = if std::path::Path::new("/data").exists() {
+            b"/data\0"
+        } else {
+            b"/\0"
+        };
+        if let Some(mb) = statvfs_data_mb(path) {
+            return mb;
+        }
+    }
+    df_data_mb_shell()
+}
+
+#[cfg(target_os = "android")]
+#[repr(C)]
+struct Statvfs {
+    f_bsize: usize,
+    f_frsize: usize,
+    f_blocks: usize,
+    f_bfree: usize,
+    f_bavail: usize,
+    f_files: usize,
+    f_ffree: usize,
+    f_favail: usize,
+    f_fsid: usize,
+    f_flag: usize,
+    f_namemax: usize,
+    #[cfg(target_pointer_width = "64")]
+    _reserved: [u32; 6],
+}
+
+#[cfg(all(target_os = "android", target_pointer_width = "32"))]
+const _: [(); 44] = [(); core::mem::size_of::<Statvfs>()];
+
+#[cfg(all(target_os = "android", target_pointer_width = "64"))]
+const _: [(); 112] = [(); core::mem::size_of::<Statvfs>()];
+
+#[cfg(target_os = "android")]
+extern "C" {
+    fn statvfs(path: *const u8, buf: *mut Statvfs) -> i32;
+}
+
+#[cfg(target_os = "android")]
+fn statvfs_data_mb(c_path: &[u8]) -> Option<(u64, u64)> {
+    let mut buf = core::mem::MaybeUninit::<Statvfs>::zeroed();
+    let rc = unsafe { statvfs(c_path.as_ptr(), buf.as_mut_ptr()) };
+    if rc != 0 {
+        return None;
+    }
+    let st = unsafe { buf.assume_init() };
+    let unit = if st.f_frsize > 0 { st.f_frsize } else { st.f_bsize } as u64;
+    if unit == 0 || st.f_blocks == 0 {
+        return None;
+    }
+    let total_mb = (st.f_blocks as u64).saturating_mul(unit) / (1024 * 1024);
+    let avail_mb = (st.f_bavail as u64).saturating_mul(unit) / (1024 * 1024);
+    if total_mb > 0 {
+        Some((total_mb, avail_mb))
+    } else {
+        None
+    }
+}
+
+fn df_data_mb_shell() -> (u64, u64) {
     let target = if std::path::Path::new("/data").exists() {
         "/data"
     } else {
@@ -232,15 +301,26 @@ pub fn ui_snapshot_json(mock: bool) -> String {
 
     let tmp_xml = "/data/local/tmp/ai_ui.xml";
     let _ = fs::remove_file(tmp_xml);
-    let dump_res = Command::new("uiautomator").args(["dump", tmp_xml]).output();
-    let dump_err = dump_res
-        .as_ref()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains("ERROR:"))
-        .unwrap_or(true);
-    let xml = if dump_err {
-        String::new()
-    } else {
-        fs::read_to_string(tmp_xml).unwrap_or_default()
+    let mut cmd = Command::new("uiautomator");
+    cmd.args(["dump", tmp_xml]);
+    let dump_out = run_cmd_with_timeout(cmd, UI_DUMP_TIMEOUT);
+    let xml = match dump_out {
+        Ok(stdout) => {
+            if stdout.contains("ERROR:") {
+                String::new()
+            } else {
+                fs::read_to_string(tmp_xml).unwrap_or_default()
+            }
+        }
+        Err("timeout") => {
+            return format!(
+                "{{\"ok\":true,\"engine\":\"rust-tvd\",\"secure\":true,\"timeout\":true,\"pkg\":\"{}\",\"width\":{},\"height\":{},\"nodes\":[]}}",
+                json_escape(&pkg),
+                w,
+                h
+            );
+        }
+        Err(_) => String::new(),
     };
     if xml.is_empty() || !xml.contains("<node") {
         return format!(
@@ -259,6 +339,36 @@ pub fn ui_snapshot_json(mock: bool) -> String {
         h,
         nodes
     )
+}
+
+fn run_cmd_with_timeout(mut cmd: Command, timeout: Duration) -> Result<String, &'static str> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = cmd.spawn().map_err(|_| "spawn")?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                let mut buf = Vec::new();
+                if let Some(mut stdout) = child.stdout.take() {
+                    let _ = stdout.read_to_end(&mut buf);
+                }
+                return Ok(String::from_utf8_lossy(&buf).into_owned());
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("timeout");
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("wait");
+            }
+        }
+    }
 }
 
 /// Zero-regex, single-pass XML scanner extracting up to 60 visible/clickable nodes.
@@ -454,5 +564,20 @@ mod tests {
         assert_eq!(parse_focused_pkg(app_only), "com.amazon.amazonvideo.livingroom");
 
         assert_eq!(parse_focused_pkg("  mCurrentFocus=null\n"), "");
+    }
+
+    #[test]
+    fn test_run_cmd_with_timeout_kills_hung_child() {
+        let mut hung = Command::new("sh");
+        hung.args(["-c", "sleep 5"]);
+        let start = Instant::now();
+        let res = run_cmd_with_timeout(hung, Duration::from_millis(150));
+        assert_eq!(res, Err("timeout"));
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        let mut fast = Command::new("sh");
+        fast.args(["-c", "echo hello"]);
+        let ok = run_cmd_with_timeout(fast, Duration::from_secs(2));
+        assert_eq!(ok.unwrap().trim(), "hello");
     }
 }

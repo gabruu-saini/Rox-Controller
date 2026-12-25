@@ -5303,7 +5303,12 @@ public final class MainActivity extends Activity {
         UiKit.haptic(this, hapticsEnabled, true);
         if (aiDialog != null && aiDialog.isShowing()) {
             syncWakeWord();
-            if (launchMicImmediately) startAiMic();
+            if (launchMicImmediately) {
+                if (api != null && !api.getToken().isEmpty()) {
+                    netPool.execute(() -> api.showAiOverlay("Listening…"));
+                }
+                startAiMic();
+            }
             return;
         }
         Dialog d = new Dialog(this, android.R.style.Theme_DeviceDefault_NoActionBar);
@@ -5833,82 +5838,92 @@ public final class MainActivity extends Activity {
         final JSONArray histSnapshot = snapshotAiHistory();
 
         netPool.execute(() -> {
-            String screenObs = null;
-            String actionFeedback = null;
-            boolean uiUnreadable = false;
-            AiAssistant.Plan lastPlan = null;
-            String finalReply = "Done!";
-            String finalLang = AiAssistant.detectLangCode(text);
-            StringBuilder stepsLog = new StringBuilder();
-            StringBuilder fullTrace = new StringBuilder();
+            final boolean overlayReady = api != null && !api.getToken().isEmpty();
+            if (overlayReady) api.showAiOverlay("Thinking…");
+            try {
+                String screenObs = null;
+                String actionFeedback = null;
+                boolean uiUnreadable = false;
+                AiAssistant.Plan lastPlan = null;
+                String finalReply = "Done!";
+                String finalLang = AiAssistant.detectLangCode(text);
+                StringBuilder stepsLog = new StringBuilder();
+                StringBuilder fullTrace = new StringBuilder();
 
-            for (int loop = 0; loop < 3; loop++) {
-                if (loop > 0) refreshLiveStateForAi();
-                boolean fwSnapshot = fastwayActive;
-                String fgSnapshot = currentFgPkg == null ? "" : currentFgPkg;
-                boolean spSnapshot = fgSnapshot.toLowerCase(Locale.US).contains("spotify");
-                String stateSummary = formatLiveStateSummary(fwSnapshot, spSnapshot, fgSnapshot);
-                AiAssistant.TvContext tvCtx = buildTvContext(stateSummary, hasFwInstalled, fwSnapshot, spSnapshot, fgSnapshot, text);
+                for (int loop = 0; loop < 3; loop++) {
+                    if (loop > 0) refreshLiveStateForAi();
+                    boolean fwSnapshot = fastwayActive;
+                    String fgSnapshot = currentFgPkg == null ? "" : currentFgPkg;
+                    boolean spSnapshot = fgSnapshot.toLowerCase(Locale.US).contains("spotify");
+                    String stateSummary = formatLiveStateSummary(fwSnapshot, spSnapshot, fgSnapshot);
+                    AiAssistant.TvContext tvCtx = buildTvContext(stateSummary, hasFwInstalled, fwSnapshot, spSnapshot, fgSnapshot, text);
 
-                AiAssistant.Plan plan = AiAssistant.plan(text, aiCfg, refs, tvCtx, histSnapshot, screenObs, actionFeedback);
-                lastPlan = plan;
-                finalLang = plan.lang;
-                if (plan.fromAi) {
-                    appendStep(stepsLog, plan.modelBadge.isEmpty() ? (plan.usedTier2 ? "Smart AI" : "Fast AI") : plan.modelBadge);
-                    setAiStepStatus(stepsLog.toString());
-                }
-                ExecOutcome out = executeAiActions(plan, stepsLog, aiCfg.isReady() ? "1" : "", uiUnreadable);
-                if (out.screenUnreadable) uiUnreadable = true;
-                if (!out.actionTrace.isEmpty()) {
-                    if (fullTrace.length() > 0) fullTrace.append(", ");
-                    fullTrace.append(out.actionTrace);
-                }
-                finalReply = out.reply;
-                if (loop < 2 && aiCfg.isReady()) {
-                    if (out.nextScreenObs != null) {
-                        screenObs = out.nextScreenObs;
-                        actionFeedback = out.actionTrace.isEmpty() ? null : out.actionTrace;
-                        appendStep(stepsLog, out.screenUnreadable ? "Using playbook…" : "Reading TV screen…");
+                    AiAssistant.Plan plan = AiAssistant.plan(text, aiCfg, refs, tvCtx, histSnapshot, screenObs, actionFeedback);
+                    lastPlan = plan;
+                    finalLang = plan.lang;
+                    if (plan.fromAi) {
+                        appendStep(stepsLog, plan.modelBadge.isEmpty() ? (plan.usedTier2 ? "Smart AI" : "Fast AI") : plan.modelBadge);
                         setAiStepStatus(stepsLog.toString());
-                        continue;
+                        if (overlayReady) api.showAiOverlay(plan.modelBadge.isEmpty() ? "Running…" : plan.modelBadge);
                     }
-                    if (out.hadFailure && !out.actionTrace.isEmpty()) {
-                        screenObs = null;
-                        actionFeedback = out.actionTrace;
-                        appendStep(stepsLog, "Retrying…");
-                        setAiStepStatus(stepsLog.toString());
-                        continue;
+                    ExecOutcome out = executeAiActions(plan, stepsLog, aiCfg.isReady() ? "1" : "", uiUnreadable);
+                    if (out.screenUnreadable) uiUnreadable = true;
+                    if (!out.actionTrace.isEmpty()) {
+                        if (fullTrace.length() > 0) fullTrace.append(", ");
+                        fullTrace.append(out.actionTrace);
                     }
+                    finalReply = out.reply;
+                    if (loop < 2 && aiCfg.isReady()) {
+                        if (out.nextScreenObs != null) {
+                            screenObs = out.nextScreenObs;
+                            actionFeedback = out.actionTrace.isEmpty() ? null : out.actionTrace;
+                            String label = out.screenUnreadable ? "Using playbook…" : "Reading TV screen…";
+                            appendStep(stepsLog, label);
+                            setAiStepStatus(stepsLog.toString());
+                            if (overlayReady) api.showAiOverlay(label);
+                            continue;
+                        }
+                        if (out.hadFailure && !out.actionTrace.isEmpty()) {
+                            screenObs = null;
+                            actionFeedback = out.actionTrace;
+                            appendStep(stepsLog, "Retrying…");
+                            setAiStepStatus(stepsLog.toString());
+                            if (overlayReady) api.showAiOverlay("Retrying…");
+                            continue;
+                        }
+                    }
+                    break;
                 }
-                break;
-            }
-            if (lastPlan != null && lastPlan.error == null) {
-                appendAiHistory(text, finalReply, fullTrace.toString());
-            }
-            final String replyToShow = finalReply;
-            final String langToSpeak = finalLang;
-            main.post(() -> {
-                if (aiOrb != null) aiOrb.setState(VoiceOrbView.DONE);
-                long remBurst = wakeBurstUntilMs - SystemClock.elapsedRealtime();
-                if (aiAura != null) {
-                    if (remBurst > 0L) {
-                        final RoxAuraView auraRef = aiAura;
-                        main.postDelayed(() -> {
-                            if (aiAura == auraRef) auraRef.setState(RoxAuraView.DONE);
-                        }, remBurst);
+                if (lastPlan != null && lastPlan.error == null) {
+                    appendAiHistory(text, finalReply, fullTrace.toString());
+                }
+                final String replyToShow = finalReply;
+                final String langToSpeak = finalLang;
+                main.post(() -> {
+                    if (aiOrb != null) aiOrb.setState(VoiceOrbView.DONE);
+                    long remBurst = wakeBurstUntilMs - SystemClock.elapsedRealtime();
+                    if (aiAura != null) {
+                        if (remBurst > 0L) {
+                            final RoxAuraView auraRef = aiAura;
+                            main.postDelayed(() -> {
+                                if (aiAura == auraRef) auraRef.setState(RoxAuraView.DONE);
+                            }, remBurst);
+                        } else {
+                            aiAura.setState(RoxAuraView.DONE);
+                        }
+                    }
+                    if (aiDialogReply != null) {
+                        aiDialogReply.setText(replyToShow);
+                        UiKit.jellyPop(aiDialogReply, 0.96f, 0.96f, 240);
                     } else {
-                        aiAura.setState(RoxAuraView.DONE);
+                        toast(replyToShow);
                     }
-                }
-                if (aiDialogReply != null) {
-                    aiDialogReply.setText(replyToShow);
-                    UiKit.jellyPop(aiDialogReply, 0.96f, 0.96f, 240);
-                } else {
-                    toast(replyToShow);
-                }
-                speakReply(replyToShow, langToSpeak);
-                UiKit.haptic(this, hapticsEnabled, true);
-            });
+                    speakReply(replyToShow, langToSpeak);
+                    UiKit.haptic(this, hapticsEnabled, true);
+                });
+            } finally {
+                if (overlayReady) api.clearOverlay();
+            }
         });
     }
 

@@ -316,6 +316,27 @@ final class TvApi {
     ApiResponse resetTvConfig() { return postJson("/api/config/reset", null); }
     ApiResponse uiDump() { return getJson("/api/ui", 6000); }
     ApiResponse tapScreen(int x, int y) { return postJson("/api/tap?x=" + x + "&y=" + y, null); }
+    void showSetupOverlay(String title, String detail, int pct) {
+        try {
+            int p = Math.max(0, Math.min(100, pct));
+            requestJson("POST", "/api/overlay?mode=setup&title=" + enc(title == null ? "" : title)
+                    + "&detail=" + enc(detail == null ? "" : detail) + "&pct=" + p, new byte[0], null, 1500);
+        } catch (Throwable ignored) {
+        }
+    }
+    void showAiOverlay(String text) {
+        try {
+            requestJson("POST", "/api/overlay?mode=ai&text=" + enc(text == null ? "" : text),
+                    new byte[0], null, 1500);
+        } catch (Throwable ignored) {
+        }
+    }
+    void clearOverlay() {
+        try {
+            requestJson("POST", "/api/overlay?mode=clear", new byte[0], null, 1500);
+        } catch (Throwable ignored) {
+        }
+    }
     ApiResponse tvSetting(String key, String value) {
         return postJson("/api/settings?key=" + enc(key) + "&value=" + enc(value), null);
     }

@@ -9,6 +9,7 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.util.Log;
 
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -18,7 +19,9 @@ import java.util.concurrent.Executors;
  * Android doesn't kill the launcher process to free memory while you watch something.
  */
 public class PhoneService extends Service {
+    private static final String TAG = "PhoneService";
 
+    private boolean initialized;
     private PhoneServer server;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService history = Executors.newSingleThreadExecutor();
@@ -26,18 +29,34 @@ public class PhoneService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
-        NotificationManager nm = getSystemService(NotificationManager.class);
-        nm.createNotificationChannel(new NotificationChannel("phone", "Phone control", NotificationManager.IMPORTANCE_MIN));
-        Notification n = new Notification.Builder(this, "phone")
-                .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
-                .setContentTitle("Phone control is on")
-                .build();
-        startForeground(1, n);
-        RuntimeConfig.importFromStagingIfPresent(this);
-        server = new PhoneServer(this);
-        server.start();
-        RuntimeConfig.addListener(configListener);
-        updateHistoryPolling(RuntimeConfig.load(this).showRecentlyWatched);
+        ensureStarted();
+    }
+
+    private void ensureStarted() {
+        if (initialized) return;
+        initialized = true;
+        try {
+            NotificationManager nm = getSystemService(NotificationManager.class);
+            if (nm != null) {
+                nm.createNotificationChannel(new NotificationChannel("phone", "Phone control", NotificationManager.IMPORTANCE_MIN));
+            }
+            Notification n = new Notification.Builder(this, "phone")
+                    .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+                    .setContentTitle("Phone control is on")
+                    .build();
+            startForeground(1, n);
+        } catch (Throwable t) {
+            Log.w(TAG, "Foreground promotion skipped: " + t.getClass().getSimpleName());
+        }
+        try {
+            RuntimeConfig.importFromStagingIfPresent(this);
+            server = new PhoneServer(this);
+            server.start();
+            RuntimeConfig.addListener(configListener);
+            updateHistoryPolling(RuntimeConfig.load(this).showRecentlyWatched);
+        } catch (Throwable t) {
+            Log.w(TAG, "PhoneServer start failed: " + t.getClass().getSimpleName());
+        }
     }
 
     private final RuntimeConfig.Listener configListener = cfg -> {
@@ -53,7 +72,8 @@ public class PhoneService extends Service {
     private final Runnable pollHistory = new Runnable() {
         @Override
         public void run() {
-            if (getSystemService(PowerManager.class).isInteractive()) {
+            PowerManager pm = getSystemService(PowerManager.class);
+            if (pm != null && pm.isInteractive()) {
                 history.execute(() -> PlayHistory.poll(PhoneService.this));
             }
             main.postDelayed(this, PlayHistory.POLL_MS);
@@ -62,6 +82,7 @@ public class PhoneService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        ensureStarted();
         return START_STICKY;
     }
 
@@ -70,7 +91,11 @@ public class PhoneService extends Service {
         RuntimeConfig.removeListener(configListener);
         main.removeCallbacks(pollHistory);
         history.shutdownNow();
-        if (server != null) server.stop();
+        if (server != null) {
+            server.stop();
+            server = null;
+        }
+        initialized = false;
         super.onDestroy();
     }
 
