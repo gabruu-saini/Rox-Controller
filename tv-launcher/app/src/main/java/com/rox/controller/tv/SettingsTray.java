@@ -40,6 +40,7 @@ final class SettingsTray {
         void nextWallpaper();
         /** the photo timer changed: reschedule the rotation */
         void wallpaperTimerChanged();
+        default void openQrPair() {}
     }
 
     /** photo timer choices, seconds */
@@ -138,10 +139,12 @@ final class SettingsTray {
         timerSub = sub[0];
         addRow(col, dp(8), dp(48), half, gap, next, timer);
 
-        // history, all settings
+        // history, QR pairing, all settings
         View history = cell(R.drawable.ic_delete, "Clear watch history", sub, false);
         historySub = sub[0];
         addRow(col, dp(10), dp(44), inner, 0, history);
+        View qrPair = cell(R.drawable.ic_wifi, "Pair phone (QR)", null, true);
+        addRow(col, dp(10), dp(44), inner, 0, qrPair);
         View all = cell(R.drawable.ic_settings, "All settings", null, true);
         addRow(col, dp(10), dp(44), inner, 0, all);
     }
@@ -262,7 +265,11 @@ final class SettingsTray {
                 new Thread(() -> PlayHistory.clear(c.getApplicationContext())).start();
                 historySub.setText("Cleared");
                 break;
-            case 8:
+            case 8:   // Pair phone (QR)
+                close();
+                host.openQrPair();
+                break;
+            case 9:
                 close();
                 host.launch(new Intent(Settings.ACTION_SETTINGS));
                 break;

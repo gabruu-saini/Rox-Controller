@@ -158,7 +158,10 @@ final class TvApi {
                        .append("Host: ").append(host).append(':').append(PORT).append("\r\n")
                        .append("User-Agent: ").append(UA).append("\r\n")
                        .append("Connection: keep-alive\r\n");
-                    if (!token.isEmpty()) req.append("X-Token: ").append(token).append("\r\n");
+                    if (!token.isEmpty()) {
+                        req.append("X-Rox-Token: ").append(token).append("\r\n");
+                        req.append("X-Token: ").append(token).append("\r\n");
+                    }
                     int len = body == null ? 0 : body.length;
                     if (len > 0 && contentType != null) req.append("Content-Type: ").append(contentType).append("\r\n");
                     req.append("Content-Length: ").append(len).append("\r\n\r\n");
@@ -245,7 +248,10 @@ final class TvApi {
             conn.setReadTimeout(timeoutMs);
             conn.setUseCaches(false);
             conn.setRequestProperty("User-Agent", UA);
-            if (!token.isEmpty()) conn.setRequestProperty("X-Token", token);
+            if (!token.isEmpty()) {
+                conn.setRequestProperty("X-Rox-Token", token);
+                conn.setRequestProperty("X-Token", token);
+            }
             if (body != null && body.length > 0) {
                 conn.setDoOutput(true);
                 if (contentType != null) conn.setRequestProperty("Content-Type", contentType);
@@ -274,7 +280,10 @@ final class TvApi {
             conn.setReadTimeout(timeoutMs);
             conn.setUseCaches(false);
             conn.setRequestProperty("User-Agent", UA);
-            if (!token.isEmpty()) conn.setRequestProperty("X-Token", token);
+            if (!token.isEmpty()) {
+                conn.setRequestProperty("X-Rox-Token", token);
+                conn.setRequestProperty("X-Token", token);
+            }
             if (conn.getResponseCode() != 200) return null;
             return readAll(conn.getInputStream());
         } catch (Exception e) {
@@ -305,6 +314,14 @@ final class TvApi {
     // Standard endpoints -> separate pool so urgent keys never wait
     ApiResponse pair() { return postJson("/api/pair", null); }
     ApiResponse pairStatus(String id) { return getJson("/api/pair/status?id=" + enc(id)); }
+    ApiResponse pairWithOtp(String otp) {
+        try {
+            JSONObject body = new JSONObject().put("otp", otp == null ? "" : otp.trim());
+            return postJson("/api/pair/otp", body);
+        } catch (Exception e) {
+            return new ApiResponse(0, null, e.getMessage());
+        }
+    }
     ApiResponse unpair() { return postJson("/api/unpair", null); }
     ApiResponse state() { return getJson("/api/state"); }
     ApiResponse remoteStatus() { return getJson("/api/remote"); }

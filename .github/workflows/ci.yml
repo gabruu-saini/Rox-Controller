@@ -26,9 +26,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build release and run selftest
+      - name: Run unit tests, build release, and run selftest
         working-directory: tv-daemon
         run: |
+          cargo test
           cargo build --release
           ./target/release/tvd --selftest
 
