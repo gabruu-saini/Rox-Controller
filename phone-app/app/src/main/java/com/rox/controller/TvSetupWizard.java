@@ -4,8 +4,6 @@ import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.Dialog;
-import android.content.ClipData;
-import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.res.ColorStateList;
 import android.graphics.Canvas;
@@ -3378,14 +3376,10 @@ final class TvSetupWizard {
             final LogDrawerHolder holder = new LogDrawerHolder(card, toggleTv, countTv, copyBtn, scroll, logTv, closedLabel);
             header.setOnClickListener(v -> holder.toggle());
             copyBtn.setOnClickListener(v -> {
-                try {
-                    ClipboardManager cm = (ClipboardManager) activity.getSystemService(Context.CLIPBOARD_SERVICE);
-                    if (cm != null) {
-                        cm.setPrimaryClip(ClipData.newPlainText("Rox Setup Log", holder.fullText()));
-                        Toast.makeText(activity, "Details copied", Toast.LENGTH_SHORT).show();
-                    }
-                } catch (Exception ignored) {
-                }
+                String text = DiagnosticRedactor.redact(holder.fullText());
+                PhoneDiagnostics.preview(activity, "Copy setup log", "Redacted details", text, null)
+                        .setPositiveButton("Copy", (d, w) -> DiagnosticShare.copy(activity, "Rox Setup Log", text))
+                        .show();
             });
             return holder;
         }

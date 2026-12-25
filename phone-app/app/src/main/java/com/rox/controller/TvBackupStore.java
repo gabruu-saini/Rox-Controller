@@ -337,12 +337,12 @@ final class TvBackupStore {
         }
     }
 
-    static File saveProfileExport(Context c, TvProfile profile, TvPersonalizePlan plan) throws IOException {
+    static File saveProfileExport(Context c, String redactedJson) throws IOException {
         if (c == null) throw new IOException("Context is null");
         File dir = ensureBackupDir(c);
         long ts = System.currentTimeMillis();
         File target = new File(dir, "profile_" + ts + ".json");
-        writeFileAtomic(target, exportProfileJson(profile, plan));
+        writeFileAtomic(target, redactedJson);
         return target;
     }
 
@@ -353,9 +353,11 @@ final class TvBackupStore {
             root.put("exported_at_ms", System.currentTimeMillis());
             root.put("profile", profile != null ? profile.toJson() : JSONObject.NULL);
             root.put("plan", plan != null ? plan.toJson() : JSONObject.NULL);
-            return root.toString(2);
+            String safe = DiagnosticRedactor.redact(root.toString(2));
+            new JSONObject(safe); // Never save a broken profile or fall back to raw data.
+            return safe;
         } catch (JSONException e) {
-            return root.toString();
+            throw new IllegalStateException("Cannot prepare redacted profile", e);
         }
     }
 

@@ -1,9 +1,6 @@
 package com.rox.controller;
 
 import android.app.Activity;
-import android.content.ClipData;
-import android.content.ClipboardManager;
-import android.content.Context;
 import android.content.SharedPreferences;
 import android.os.Handler;
 import android.os.Looper;
@@ -735,22 +732,35 @@ final class TvSetupController implements TvSetupWizard.Host {
                 TvProfile profile = lastProfile;
                 TvPersonalizePlan plan = fromUiPlan(uiPlan, profile);
                 String json = TvBackupStore.exportProfileJson(profile, plan);
-                File saved = TvBackupStore.saveProfileExport(activity.getApplicationContext(), profile, plan);
                 main.post(() -> {
-                    try {
-                        ClipboardManager cm = (ClipboardManager) activity.getSystemService(Context.CLIPBOARD_SERVICE);
-                        if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("Rox TV Profile", json));
-                    } catch (Exception ignored) {
-                    }
-                    String msg = "Saved " + saved.getName() + " & copied JSON to clipboard.";
-                    if (onResult != null) onResult.accept(msg);
-                    else cb.onToast(msg);
+                    if (disposed || activity.isFinishing() || activity.isDestroyed()) return;
+                    PhoneDiagnostics.preview(activity, "Export TV profile",
+                            "Includes app lists and personal layout choices. Review before saving and copying.",
+                            json, null)
+                            .setPositiveButton("Save & copy", (d, w) -> saveProfile(json, onResult))
+                            .show();
                 });
             } catch (Exception e) {
                 String msg = "Export failed: " + safeMsg(e, "storage error");
                 main.post(() -> {
                     if (onResult != null) onResult.accept(msg);
                 });
+            }
+        });
+    }
+
+    private void saveProfile(String json, Consumer<String> onResult) {
+        if (disposed) return;
+        worker.execute(() -> {
+            try {
+                File saved = TvBackupStore.saveProfileExport(activity.getApplicationContext(), json);
+                main.post(() -> {
+                    if (disposed || activity.isFinishing() || activity.isDestroyed()) return;
+                    DiagnosticShare.copy(activity, "Rox TV Profile", json);
+                    if (onResult != null) onResult.accept("Saved " + saved.getName());
+                });
+            } catch (Exception e) {
+                main.post(() -> cb.onToast("Could not save TV profile"));
             }
         });
     }

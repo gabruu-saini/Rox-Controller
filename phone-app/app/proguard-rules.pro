@@ -1,5 +1,6 @@
 -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
 -keep public class com.rox.controller.MainActivity { *; }
+-keep public class com.rox.controller.BugReportProvider { *; }
 -keepclassmembers class * {
     @android.webkit.JavascriptInterface <methods>;
 }
