@@ -173,6 +173,13 @@ final class TvAiPlanner {
 
     private TvAiPlanner() {}
 
+    /** Package-private single-source-of-truth lookup into offline known bloatware entries. */
+    static String[] lookupKnownBloat(String pkg) {
+        if (pkg == null) return null;
+        String[] entry = KNOWN_BLOAT_PACKAGES.get(pkg.trim());
+        return entry == null ? null : new String[]{entry[0], entry[1]};
+    }
+
     static TvPersonalizePlan plan(AiAssistant.Config aiCfg, TvProfile profile, UserPrefs prefs) {
         return plan(aiCfg, profile, prefs, AiAssistant::callJsonPrompt);
     }

@@ -1,0 +1,408 @@
+package com.rox.controller;
+
+import android.app.Activity;
+import android.app.Dialog;
+import android.graphics.Color;
+import android.graphics.drawable.ColorDrawable;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowManager;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.Switch;
+import android.widget.TextView;
+
+/**
+ * Focused secondary bottom sheets for the zero-scroll More tab:
+ * - Advanced sheet (Bloatware Scanner, Learned Voice Shortcuts, Update TV Launcher & tvd,
+ *   Undo / Rollback Setup, TV Health & Quick Fixes, About & Open Source, plus clean space for Sub-PR 4)
+ * - Setup & Pairing sheet (Setup Wizard, Change IP, Find TV, Quick HDMI, Simple Mode, Haptics, Unpair)
+ * - Reusable hosted-view sheet (AI Voice Assistant settings & TV Health & Quick Fixes)
+ */
+final class MoreAdvancedSheet {
+
+    interface AdvancedCallbacks {
+        int learnedCount();
+        boolean hasRollback();
+        boolean tvUpdateAvailable();
+        String tvUpdateLabel();
+        void openBloatScanner();
+        void openLearnedShortcuts();
+        void openTvUpdater();
+        void openUndo();
+        void openHealth();
+        void openAbout();
+    }
+
+    interface SetupPairingCallbacks {
+        String connectionSummary();
+        String quickHdmiSummary();
+        boolean simpleMode();
+        boolean hapticsEnabled();
+        void openSetupWizard();
+        void changeIp();
+        void findTv();
+        void editQuickHdmi();
+        void toggleSimpleMode(boolean on);
+        void toggleHaptics(boolean on);
+        void unpair();
+    }
+
+    private MoreAdvancedSheet() {}
+
+    static void showAdvanced(Activity activity, UiKit.Colors colors, AdvancedCallbacks cb) {
+        if (activity == null || activity.isFinishing() || cb == null) return;
+        Dialog d = newSheetDialog(activity);
+        LinearLayout root = sheetRoot(activity, colors, "Advanced", "Power-user tools & TV maintenance", d);
+
+        ScrollView sv = new ScrollView(activity);
+        LinearLayout list = new LinearLayout(activity);
+        list.setOrientation(LinearLayout.VERTICAL);
+
+        // 1. Bloatware Scanner (primary entry point inside Advanced)
+        addRow(activity, colors, list,
+                "Bloatware Scanner",
+                "AI-assisted scan · toggles default OFF · reversible Undo",
+                "Scan", colors.primaryContainer, colors.onPrimaryContainer, 18, 6,
+                () -> { d.dismiss(); cb.openBloatScanner(); });
+
+        // 2. Learned Voice Shortcuts
+        int n = cb.learnedCount();
+        addRow(activity, colors, list,
+                "Learned Voice Shortcuts",
+                n == 0 ? "Auto-learns after 3 verified uses · offline"
+                        : (n + " shortcut" + (n == 1 ? "" : "s") + " saved locally · offline"),
+                "Manage", colors.surfaceHigh, colors.onSurface, 6, 6,
+                () -> { d.dismiss(); cb.openLearnedShortcuts(); });
+
+        // 3. Update TV Launcher & tvd (conditional update-available highlight)
+        boolean upd = cb.tvUpdateAvailable();
+        String updSub = upd ? cb.tvUpdateLabel() : "TV launcher & daemon are up to date";
+        addRow(activity, colors, list,
+                upd ? "Update TV Launcher & tvd  •" : "Update TV Launcher & tvd",
+                updSub,
+                upd ? "Update" : "Check",
+                upd ? colors.primary : colors.surfaceHigh,
+                upd ? colors.onPrimary : colors.onSurface,
+                6, 6,
+                () -> { d.dismiss(); cb.openTvUpdater(); });
+
+        // 4. Undo / Rollback Setup
+        boolean hasUndo = cb.hasRollback();
+        addRow(activity, colors, list,
+                "Undo / Rollback Setup",
+                hasUndo ? "Restore launcher, animations, DNS & disabled apps"
+                        : "No rollback snapshot saved yet",
+                hasUndo ? "Undo" : "None",
+                hasUndo ? colors.errorContainer : colors.surfaceHigh,
+                hasUndo ? colors.error : colors.onSurfaceMuted,
+                6, 6,
+                () -> { d.dismiss(); cb.openUndo(); });
+
+        // 5. TV Health & Quick Fixes
+        addRow(activity, colors, list,
+                "TV Health & Quick Fixes",
+                "RAM, storage, running apps, clear caches & reboot",
+                "Open", colors.secondaryContainer, colors.onSecondaryContainer, 6, 6,
+                () -> { d.dismiss(); cb.openHealth(); });
+
+        // 6. About & Open Source
+        addRow(activity, colors, list,
+                "About & Open Source",
+                "MIT license · Rox Controller v" + BuildConfig.VERSION_NAME,
+                "Open", colors.surfaceHigh, colors.onSurface, 6, 18,
+                () -> { d.dismiss(); cb.openAbout(); });
+
+        // Clean breathing room reserved for Sub-PR 4 diagnostics.
+        View footerSpacer = new View(activity);
+        list.addView(footerSpacer, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(activity, 8)));
+
+        sv.addView(list);
+        root.addView(sv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        presentSheet(activity, d, root, 0.85f);
+    }
+
+    static void showSetupPairing(Activity activity, UiKit.Colors colors, SetupPairingCallbacks cb) {
+        if (activity == null || activity.isFinishing() || cb == null) return;
+        Dialog d = newSheetDialog(activity);
+        LinearLayout root = sheetRoot(activity, colors, "Setup & Pairing", cb.connectionSummary(), d);
+
+        ScrollView sv = new ScrollView(activity);
+        LinearLayout list = new LinearLayout(activity);
+        list.setOrientation(LinearLayout.VERTICAL);
+
+        addRow(activity, colors, list,
+                "Setup Wizard",
+                "One-tap ADB TV install, AI personalization & badges",
+                "Open", colors.primaryContainer, colors.onPrimaryContainer, 18, 6,
+                () -> { d.dismiss(); cb.openSetupWizard(); });
+
+        // IP row
+        LinearLayout ipCard = new LinearLayout(activity);
+        ipCard.setOrientation(LinearLayout.HORIZONTAL);
+        ipCard.setBackground(UiKit.shapeRadii(activity, colors.surfaceLow, 6, 6));
+        ipCard.setPadding(dp(activity, 12), dp(activity, 10), dp(activity, 12), dp(activity, 10));
+        TextView chgBtn = pill(activity, "Change IP", colors.surfaceHigh, colors.onSurface, 13f, 10);
+        chgBtn.setOnClickListener(v -> { d.dismiss(); cb.changeIp(); });
+        TextView findBtn = pill(activity, "Find TV", colors.secondaryContainer, colors.onSecondaryContainer, 13f, 10);
+        findBtn.setOnClickListener(v -> { d.dismiss(); cb.findTv(); });
+        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        cLp.rightMargin = dp(activity, 8);
+        ipCard.addView(chgBtn, cLp);
+        ipCard.addView(findBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams ipcLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        ipcLp.topMargin = dp(activity, 2);
+        list.addView(ipCard, ipcLp);
+
+        addRow(activity, colors, list,
+                "Quick HDMI Toggle",
+                cb.quickHdmiSummary(),
+                "Edit", colors.surfaceHigh, colors.onSurface, 6, 6,
+                () -> { d.dismiss(); cb.editQuickHdmi(); });
+
+        addSwitchRow(activity, colors, list,
+                "Simple mode",
+                "Large labeled buttons for easy daily use",
+                cb.simpleMode(), 6, 6,
+                cb::toggleSimpleMode);
+
+        addSwitchRow(activity, colors, list,
+                "Haptic feedback",
+                "Subtle vibration on remote taps",
+                cb.hapticsEnabled(), 6, 18,
+                cb::toggleHaptics);
+
+        TextView unpairBtn = pill(activity, "Unpair this phone", colors.errorContainer, colors.error, 14f, 12);
+        unpairBtn.setOnClickListener(v -> { d.dismiss(); cb.unpair(); });
+        LinearLayout.LayoutParams upLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        upLp.topMargin = dp(activity, 12);
+        list.addView(unpairBtn, upLp);
+
+        sv.addView(list);
+        root.addView(sv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        presentSheet(activity, d, root, 0.85f);
+    }
+
+    static Dialog showHostedView(Activity activity, UiKit.Colors colors, String title, String subtitle,
+                                 View content, Runnable onOpen) {
+        if (activity == null || activity.isFinishing() || content == null) return null;
+        if (content.getParent() instanceof ViewGroup) {
+            ((ViewGroup) content.getParent()).removeView(content);
+        }
+        Dialog d = newSheetDialog(activity);
+        d.setOnDismissListener(ignored -> {
+            if (content.getParent() instanceof ViewGroup) {
+                ((ViewGroup) content.getParent()).removeView(content);
+            }
+        });
+        LinearLayout root = sheetRoot(activity, colors, title, subtitle, d);
+        ScrollView sv = new ScrollView(activity);
+        sv.addView(content, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        root.addView(sv, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        presentSheet(activity, d, root, 0.88f);
+        if (onOpen != null) onOpen.run();
+        return d;
+    }
+
+    static LinearLayout buildCompactMoreRow(Activity activity, UiKit.Colors colors,
+                                            String title, String subtitle,
+                                            String badgeText, int badgeBg, int badgeFg,
+                                            int topRadius, int bottomRadius,
+                                            Runnable onClick) {
+        LinearLayout row = new LinearLayout(activity);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setBackground(UiKit.rippleRadii(activity, colors.surfaceContainer, topRadius, bottomRadius, 0x1AFFFFFF));
+        row.setPadding(dp(activity, 16), dp(activity, 12), dp(activity, 14), dp(activity, 12));
+
+        LinearLayout txt = new LinearLayout(activity);
+        txt.setOrientation(LinearLayout.VERTICAL);
+        TextView t = new TextView(activity);
+        t.setText(title);
+        t.setTextColor(colors.onSurface);
+        t.setTextSize(15f);
+        t.setTypeface(UiKit.sansMedium());
+        txt.addView(t);
+
+        if (subtitle != null && !subtitle.isEmpty()) {
+            TextView s = new TextView(activity);
+            s.setText(subtitle);
+            s.setTextColor(colors.onSurfaceVariant);
+            s.setTextSize(12f);
+            s.setMaxLines(1);
+            s.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            txt.addView(s);
+        }
+        row.addView(txt, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        if (badgeText != null && !badgeText.isEmpty()) {
+            TextView b = pill(activity, badgeText, badgeBg, badgeFg, 12f, 7);
+            b.setPadding(dp(activity, 12), dp(activity, 6), dp(activity, 12), dp(activity, 6));
+            b.setOnClickListener(v -> { if (onClick != null) onClick.run(); });
+            LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            bLp.leftMargin = dp(activity, 8);
+            row.addView(b, bLp);
+        }
+        row.setOnClickListener(v -> { if (onClick != null) onClick.run(); });
+        return row;
+    }
+
+    private static void addRow(Activity activity, UiKit.Colors colors, LinearLayout list,
+                               String title, String sub, String btnText,
+                               int btnBg, int btnFg, int topR, int botR, Runnable action) {
+        LinearLayout row = new LinearLayout(activity);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setBackground(UiKit.rippleRadii(activity, colors.surfaceLow, topR, botR, 0x1AFFFFFF));
+        row.setPadding(dp(activity, 14), dp(activity, 11), dp(activity, 12), dp(activity, 11));
+
+        LinearLayout txt = new LinearLayout(activity);
+        txt.setOrientation(LinearLayout.VERTICAL);
+        TextView t = new TextView(activity);
+        t.setText(title);
+        t.setTextColor(colors.onSurface);
+        t.setTextSize(14.5f);
+        t.setTypeface(UiKit.sansMedium());
+        txt.addView(t);
+
+        TextView s = new TextView(activity);
+        s.setText(sub);
+        s.setTextColor(colors.onSurfaceVariant);
+        s.setTextSize(11.5f);
+        txt.addView(s);
+        row.addView(txt, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView btn = pill(activity, btnText, btnBg, btnFg, 12f, 7);
+        btn.setPadding(dp(activity, 12), dp(activity, 6), dp(activity, 12), dp(activity, 6));
+        btn.setOnClickListener(v -> action.run());
+        LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        bLp.leftMargin = dp(activity, 8);
+        row.addView(btn, bLp);
+        row.setOnClickListener(v -> action.run());
+
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(activity, 2);
+        list.addView(row, lp);
+    }
+
+    private static void addSwitchRow(Activity activity, UiKit.Colors colors, LinearLayout list,
+                                     String title, String sub, boolean initial,
+                                     int topR, int botR, java.util.function.Consumer<Boolean> onToggle) {
+        LinearLayout row = new LinearLayout(activity);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setBackground(UiKit.shapeRadii(activity, colors.surfaceLow, topR, botR));
+        row.setPadding(dp(activity, 14), dp(activity, 10), dp(activity, 12), dp(activity, 10));
+
+        LinearLayout txt = new LinearLayout(activity);
+        txt.setOrientation(LinearLayout.VERTICAL);
+        TextView t = new TextView(activity);
+        t.setText(title);
+        t.setTextColor(colors.onSurface);
+        t.setTextSize(14.5f);
+        t.setTypeface(UiKit.sansMedium());
+        txt.addView(t);
+        TextView s = new TextView(activity);
+        s.setText(sub);
+        s.setTextColor(colors.onSurfaceVariant);
+        s.setTextSize(11.5f);
+        txt.addView(s);
+        row.addView(txt, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        Switch sw = new Switch(activity);
+        sw.setChecked(initial);
+        sw.setOnCheckedChangeListener((b, c) -> onToggle.accept(c));
+        row.addView(sw);
+
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(activity, 2);
+        list.addView(row, lp);
+    }
+
+    private static Dialog newSheetDialog(Activity activity) {
+        return new Dialog(activity, android.R.style.Theme_DeviceDefault_Dialog_NoActionBar);
+    }
+
+    private static LinearLayout sheetRoot(Activity activity, UiKit.Colors colors,
+                                          String title, String subtitle, Dialog d) {
+        LinearLayout root = new LinearLayout(activity);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackground(UiKit.shapeRadii(activity, colors.surfaceContainer, 24, 0));
+        root.setPadding(dp(activity, 16), dp(activity, 16), dp(activity, 16), dp(activity, 20));
+
+        LinearLayout head = new LinearLayout(activity);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        TextView t = new TextView(activity);
+        t.setText(title);
+        t.setTextColor(colors.onSurface);
+        t.setTextSize(18f);
+        t.setTypeface(UiKit.sansBold());
+        head.addView(t, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView close = new TextView(activity);
+        close.setText("✕");
+        close.setTextColor(colors.onSurfaceVariant);
+        close.setTextSize(16f);
+        close.setGravity(Gravity.CENTER);
+        close.setBackground(UiKit.ripple(activity, colors.surfaceHigh, 99, 0x22FFFFFF));
+        close.setOnClickListener(v -> d.dismiss());
+        head.addView(close, new LinearLayout.LayoutParams(dp(activity, 34), dp(activity, 34)));
+        root.addView(head);
+
+        if (subtitle != null && !subtitle.isEmpty()) {
+            TextView sub = new TextView(activity);
+            sub.setText(subtitle);
+            sub.setTextColor(colors.onSurfaceVariant);
+            sub.setTextSize(12f);
+            sub.setPadding(0, dp(activity, 3), 0, dp(activity, 12));
+            root.addView(sub);
+        }
+        return root;
+    }
+
+    private static void presentSheet(Activity activity, Dialog d, View root, float maxHeightFraction) {
+        d.setContentView(root);
+        Window w = d.getWindow();
+        if (w != null) {
+            w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            w.setGravity(Gravity.BOTTOM);
+            int maxH = (int) (activity.getResources().getDisplayMetrics().heightPixels * maxHeightFraction);
+            w.setLayout(WindowManager.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            WindowManager.LayoutParams lp = w.getAttributes();
+            if (lp != null) {
+                root.measure(
+                        View.MeasureSpec.makeMeasureSpec(activity.getResources().getDisplayMetrics().widthPixels, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+                if (root.getMeasuredHeight() > maxH) {
+                    w.setLayout(WindowManager.LayoutParams.MATCH_PARENT, maxH);
+                }
+            }
+        }
+        d.show();
+    }
+
+    private static TextView pill(Activity activity, String text, int bg, int fg, float textSp, int padV) {
+        TextView tv = new TextView(activity);
+        tv.setText(text);
+        tv.setTextColor(fg);
+        tv.setTextSize(textSp);
+        tv.setTypeface(UiKit.sansBold());
+        tv.setGravity(Gravity.CENTER);
+        tv.setBackground(UiKit.ripple(activity, bg, 99, 0x22FFFFFF));
+        tv.setPadding(dp(activity, 14), dp(activity, padV), dp(activity, 14), dp(activity, padV));
+        return tv;
+    }
+
+    private static int dp(Activity activity, float v) {
+        return Math.round(v * activity.getResources().getDisplayMetrics().density);
+    }
+}

@@ -254,6 +254,7 @@ final class TvSetupWizard {
         default void scanQrToPair(Consumer<Boolean> onDone) {
             if (onDone != null) onDone.accept(false);
         }
+        default void openBloatScanner(String tvIp, int adbPort, Runnable onApplied) {}
         default void startMdnsScan(Consumer<List<AdbMdnsDiscovery.DiscoveredService>> onServices, Consumer<String> onStatus) {}
         default void stopMdnsScan() {}
         default void pairWireless(
@@ -337,6 +338,7 @@ final class TvSetupWizard {
         private boolean launchSimpleMode;
         private boolean hiddenExpanded;
         private boolean rejectedExpanded;
+        private boolean compatShowAllSystem;
 
         private String activeHost = "";
         private int activePort = DEFAULT_ADB_PORT;
@@ -2480,6 +2482,19 @@ final class TvSetupWizard {
                     : "Downloads latest official APK (~5 MB) and sets as default browser. If Play Protect prompts on TV, choose Install anyway.";
             makeSwitchRow(optAppsCard, "Install mrowser — Default TV Browser", mrowserSub,
                     plan.installMrowser, checked -> plan.installMrowser = checked);
+            ChipFlowLayout mrowserChips = new ChipFlowLayout(activity, dp(6), dp(4));
+            String mrowserAiBadge = AppPlaybookStore.badgeFor(activity, TvPersonalizePlan.MROWSER_PKG);
+            boolean mrowserFull = AppPlaybookStore.BADGE_FULL_AI.equals(mrowserAiBadge);
+            mrowserChips.addView(infoChip(mrowserAiBadge,
+                    mrowserFull ? colors.primaryContainer : colors.surfaceHigh,
+                    mrowserFull ? colors.onPrimaryContainer : colors.onSurfaceVariant));
+            if (!plan.mrowserAlreadyInstalled) {
+                mrowserChips.addView(infoChip(TvProvisioner.BADGE_HASH_UNVERIFIED,
+                        colors.warningBg, colors.warningFg));
+            }
+            LinearLayout.LayoutParams mrcLp = matchWrap();
+            mrcLp.bottomMargin = dp(6);
+            optAppsCard.addView(mrowserChips, mrcLp);
 
             String kodiSub;
             if (plan.kodiAlreadyInstalled) {
@@ -2492,7 +2507,95 @@ final class TvSetupWizard {
             }
             makeSwitchRow(optAppsCard, "Install Kodi — Media & File Explorer", kodiSub,
                     plan.installKodi, checked -> plan.installKodi = checked);
+            ChipFlowLayout kodiChips = new ChipFlowLayout(activity, dp(6), dp(4));
+            String kodiAiBadge = AppPlaybookStore.badgeFor(activity, TvPersonalizePlan.KODI_PKG);
+            boolean kodiFull = AppPlaybookStore.BADGE_FULL_AI.equals(kodiAiBadge);
+            kodiChips.addView(infoChip(kodiAiBadge,
+                    kodiFull ? colors.primaryContainer : colors.surfaceHigh,
+                    kodiFull ? colors.onPrimaryContainer : colors.onSurfaceVariant));
+            if (!plan.kodiAlreadyInstalled) {
+                kodiChips.addView(infoChip(TvProvisioner.BADGE_HASH_UNVERIFIED,
+                        colors.warningBg, colors.warningFg));
+            }
+            optAppsCard.addView(kodiChips, matchWrap());
             reviewContent.addView(optAppsCard, cardMargin(12));
+
+            // Detected Pre-installed TV Apps · Rox AI Compatibility Card (zero duplicate package lists)
+            if (lastSummary != null && !lastSummary.installedApps.isEmpty()) {
+                LinearLayout compatCard = makeCard(20, colors.surfaceContainer);
+                LinearLayout compatHead = new LinearLayout(activity);
+                compatHead.setOrientation(LinearLayout.HORIZONTAL);
+                compatHead.setGravity(Gravity.CENTER_VERTICAL);
+                compatHead.addView(makeText("TV Apps · AI Compatibility", 14f, colors.onSurface, true),
+                        new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                int fullCount = 0;
+                for (UiApp app : lastSummary.installedApps) {
+                    if (AppPlaybookStore.BADGE_FULL_AI.equals(AppPlaybookStore.badgeFor(activity, app.pkg))) {
+                        fullCount++;
+                    }
+                }
+                compatHead.addView(infoChip(fullCount + " " + AppPlaybookStore.BADGE_FULL_AI,
+                        colors.primaryContainer, colors.onPrimaryContainer));
+                compatCard.addView(compatHead);
+
+                List<UiApp> displayApps = new ArrayList<>();
+                int hiddenSysCount = 0;
+                for (UiApp app : lastSummary.installedApps) {
+                    boolean hasPb = AppPlaybookStore.hasPlaybook(activity, app.pkg);
+                    if (compatShowAllSystem || !app.isSystem || hasPb) {
+                        displayApps.add(app);
+                    } else {
+                        hiddenSysCount++;
+                    }
+                }
+                Collections.sort(displayApps, (a, b) -> {
+                    boolean af = AppPlaybookStore.BADGE_FULL_AI.equals(AppPlaybookStore.badgeFor(activity, a.pkg));
+                    boolean bf = AppPlaybookStore.BADGE_FULL_AI.equals(AppPlaybookStore.badgeFor(activity, b.pkg));
+                    if (af != bf) return af ? -1 : 1;
+                    if (a.isSystem != b.isSystem) return a.isSystem ? 1 : -1;
+                    return a.label.compareToIgnoreCase(b.label);
+                });
+                LinearLayout compatList = new LinearLayout(activity);
+                compatList.setOrientation(LinearLayout.VERTICAL);
+                compatList.setPadding(0, dp(8), 0, 0);
+                for (UiApp app : displayApps) {
+                    LinearLayout crow = new LinearLayout(activity);
+                    crow.setOrientation(LinearLayout.HORIZONTAL);
+                    crow.setGravity(Gravity.CENTER_VERTICAL);
+                    crow.setBackground(UiKit.shape(activity, colors.surfaceLow, 12));
+                    crow.setPadding(dp(10), dp(7), dp(10), dp(7));
+                    LinearLayout cmeta = new LinearLayout(activity);
+                    cmeta.setOrientation(LinearLayout.VERTICAL);
+                    cmeta.addView(makeText(app.label, 12.5f, colors.onSurface, true));
+                    TextView cp = makeText(app.pkg, 10.5f, colors.onSurfaceMuted, false);
+                    cp.setSingleLine(true);
+                    cp.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+                    cmeta.addView(cp);
+                    crow.addView(cmeta, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                    String ab = AppPlaybookStore.badgeFor(activity, app.pkg);
+                    boolean isFull = AppPlaybookStore.BADGE_FULL_AI.equals(ab);
+                    crow.addView(infoChip(ab,
+                            isFull ? colors.primaryContainer : colors.surfaceHigh,
+                            isFull ? colors.onPrimaryContainer : colors.onSurfaceVariant));
+                    compatList.addView(crow, itemSpacing(5));
+                }
+                compatCard.addView(compatList);
+                if (hiddenSysCount > 0 || compatShowAllSystem) {
+                    TextView toggleSys = pillButton(
+                            compatShowAllSystem ? "Show user & supported apps only"
+                                    : ("Show all " + lastSummary.installedApps.size() + " TV packages"),
+                            colors.surfaceHigh, colors.onSurfaceVariant, 11.5f, 12, 7);
+                    toggleSys.setGravity(Gravity.CENTER);
+                    toggleSys.setOnClickListener(v -> {
+                        compatShowAllSystem = !compatShowAllSystem;
+                        rebuildReviewContent();
+                    });
+                    LinearLayout.LayoutParams tsLp = matchWrap();
+                    tsLp.topMargin = dp(8);
+                    compatCard.addView(toggleSys, tsLp);
+                }
+                reviewContent.addView(compatCard, cardMargin(12));
+            }
 
             // Reversible App Disable List
             LinearLayout disCard = makeCard(20, colors.surfaceContainer);
@@ -2501,8 +2604,14 @@ final class TvSetupWizard {
             disHead.setGravity(Gravity.CENTER_VERTICAL);
             disHead.addView(makeText("Apps to Disable", 14f, colors.onSurface, true),
                     new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            final TextView disCountTv = makeText(countSelectedDisables(plan) + " selected · reversible",
-                    12f, colors.onSurfaceVariant, true);
+            TextView scanBloatBtn = pillButton("Scan Bloatware",
+                    colors.secondaryContainer, colors.onSecondaryContainer, 11.5f, 11, 6);
+            scanBloatBtn.setOnClickListener(v -> host.openBloatScanner(activeHost, activePort, () -> {}));
+            LinearLayout.LayoutParams sbBtnLp = wrapWrap();
+            sbBtnLp.rightMargin = dp(6);
+            disHead.addView(scanBloatBtn, sbBtnLp);
+            final TextView disCountTv = makeText(countSelectedDisables(plan) + " selected",
+                    11.5f, colors.onSurfaceVariant, true);
             disHead.addView(disCountTv);
             disCard.addView(disHead);
 
@@ -2555,6 +2664,15 @@ final class TvSetupWizard {
             pkTv.setEllipsize(TextUtils.TruncateAt.MIDDLE);
             meta.addView(pkTv);
             row.addView(meta, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            String dockBadge = AppPlaybookStore.badgeFor(activity, pkg);
+            boolean dockFull = AppPlaybookStore.BADGE_FULL_AI.equals(dockBadge);
+            TextView badgeTv = infoChip(dockBadge,
+                    dockFull ? colors.primaryContainer : colors.surfaceHigh,
+                    dockFull ? colors.onPrimaryContainer : colors.onSurfaceVariant);
+            LinearLayout.LayoutParams bdLp = wrapWrap();
+            bdLp.rightMargin = dp(4);
+            row.addView(badgeTv, bdLp);
 
             TextView upBtn = miniActionBtn("▲", idx > 0);
             upBtn.setOnClickListener(v -> {
@@ -2648,7 +2766,8 @@ final class TvSetupWizard {
             String[] labels = new String[candidates.size()];
             for (int i = 0; i < candidates.size(); i++) {
                 UiApp app = candidates.get(i);
-                labels[i] = app.label + (app.isSystem ? " (system)" : "");
+                String ab = AppPlaybookStore.badgeFor(activity, app.pkg);
+                labels[i] = app.label + "  [" + ab + "]" + (app.isSystem ? " (system)" : "");
             }
             new AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                     .setTitle(title)
