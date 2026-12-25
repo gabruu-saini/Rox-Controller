@@ -77,6 +77,7 @@ final class PhoneServer {
     private final SecureRandom rnd = new SecureRandom();
     private volatile ServerSocket server;
     private final KeyInjector keys;
+    private final TvSettingsController settingsCtrl;
     private volatile boolean connecting;
     private volatile JSONObject cachedNow;
     private volatile long cachedNowAt;
@@ -117,6 +118,7 @@ final class PhoneServer {
         audio = (AudioManager) this.c.getSystemService(Context.AUDIO_SERVICE);
         keys = new KeyInjector(this.c);
         overlay = new StatusOverlay(this.c);
+        settingsCtrl = new TvSettingsController(new AndroidTvSettingsStore(this.c, audio, keys));
     }
 
     void start() {
@@ -245,6 +247,10 @@ final class PhoneServer {
             "/", "/index.html", "/icon.png", "/favicon.ico", "/api/pair", "/api/pair/status", "/api/pair/otp"));
     private static final int MAX_OPEN_BODY = 4096;
 
+    static boolean isOpenPath(String path) {
+        return path != null && OPEN.contains(path);
+    }
+
     private void handle(Socket s) {
         try (Socket sock = s) {
             sock.setTcpNoDelay(true);
@@ -274,12 +280,12 @@ final class PhoneServer {
                 String connHdr = r.headers.getOrDefault("connection", "").toLowerCase(Locale.US);
                 boolean keepAlive = !"close".equals(connHdr);
                 boolean isAuth = authorised(r);
-                int max = OPEN.contains(r.path) ? MAX_OPEN_BODY
+                int max = isOpenPath(r.path) ? MAX_OPEN_BODY
                         : ("/api/config".equals(r.path) && isAuth) ? RuntimeConfig.MAX_BYTES
                         : isAuth ? MAX_BODY : 0;
                 if (r.length > max) {
-                    json(out, OPEN.contains(r.path) || isAuth ? 413 : 401,
-                            err(isAuth || OPEN.contains(r.path) ? "too large" : "not paired"), false);
+                    json(out, isOpenPath(r.path) || isAuth ? 413 : 401,
+                            err(isAuth || isOpenPath(r.path) ? "too large" : "not paired"), false);
                     return;
                 }
                 if (!readBody(in, r)) return;
@@ -352,7 +358,7 @@ final class PhoneServer {
 
     private static void send(OutputStream out, int code, String type, byte[] body, String extra, boolean keepAlive) throws Exception {
         String status = code == 200 ? "OK" : code == 400 ? "Bad Request" : code == 401 ? "Unauthorized"
-                : code == 404 ? "Not Found" : code == 405 ? "Method Not Allowed"
+                : code == 403 ? "Forbidden" : code == 404 ? "Not Found" : code == 405 ? "Method Not Allowed"
                 : code == 413 ? "Payload Too Large" : code == 429 ? "Too Many Requests"
                 : code == 500 ? "Internal Server Error" : "Error";
         String head = "HTTP/1.1 " + code + " " + status + "\r\n"
@@ -409,6 +415,10 @@ final class PhoneServer {
         }
         if (!authorised(r)) {
             json(out, 401, err("not paired"), ka);
+            return;
+        }
+        if (r.path.startsWith("/api/settings/")) {
+            handleSettingsApi(r, out, ka);
             return;
         }
         switch (r.path) {
@@ -1432,6 +1442,34 @@ final class PhoneServer {
         y = Math.max(0, Math.min(sz[1], y));
         keys.exec("input tap " + x + " " + y);
         return ok().put("x", x).put("y", y);
+    }
+
+    private void handleSettingsApi(Req r, OutputStream out, boolean ka) throws Exception {
+        if (r.body.length > 4096) {
+            json(out, 413, err("settings payload too large"), ka);
+            return;
+        }
+        JSONObject payload;
+        if (r.body.length > 0) {
+            String raw = new String(r.body, StandardCharsets.UTF_8).trim();
+            if (raw.isEmpty()) {
+                payload = new JSONObject();
+            } else {
+                try {
+                    payload = new JSONObject(raw);
+                } catch (Exception e) {
+                    json(out, 400, err("invalid json"), ka);
+                    return;
+                }
+            }
+        } else {
+            payload = new JSONObject();
+            for (Map.Entry<String, String> e : r.query.entrySet()) {
+                payload.put(e.getKey(), e.getValue());
+            }
+        }
+        TvSettingsController.Reply rep = settingsCtrl.handle(r.method, r.path, payload);
+        json(out, rep.httpCode, rep.body, ka);
     }
 
     private JSONObject applyTvSetting(String key, String value) throws Exception {
