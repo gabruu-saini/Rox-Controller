@@ -152,13 +152,24 @@ public class PhoneServerTest {
     public void isSafeWebUrlAllowsOnlyCleanHttpAndHttps() {
         assertTrue(PhoneServer.isSafeWebUrl("https://example.com/article"));
         assertTrue(PhoneServer.isSafeWebUrl("http://docs.example.org/guide"));
+        assertTrue(PhoneServer.isSafeWebUrl("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s"));
+        assertTrue(PhoneServer.isSafeWebUrl("https://example.com/path?a=1&b=2"));
         assertFalse(PhoneServer.isSafeWebUrl("file:///etc/passwd"));
         assertFalse(PhoneServer.isSafeWebUrl("javascript:alert(1)"));
         assertFalse(PhoneServer.isSafeWebUrl("intent://foo"));
         assertFalse(PhoneServer.isSafeWebUrl("content://foo"));
         assertFalse(PhoneServer.isSafeWebUrl("data:text/plain,hi"));
         assertFalse(PhoneServer.isSafeWebUrl("https://example.com/a;id"));
-        assertFalse(PhoneServer.isSafeWebUrl("https://example.com/a&b=1"));
+        assertFalse(PhoneServer.isSafeWebUrl("https://example.com/a&&b"));
+        assertFalse(PhoneServer.isSafeWebUrl("https://example.com/a\\b"));
+        assertFalse(PhoneServer.isSafeWebUrl("https://example.com/a|cat"));
+        assertFalse(PhoneServer.isSafeWebUrl("https://example.com/`id`"));
+        assertFalse(PhoneServer.isSafeWebUrl("https://example.com/$HOME"));
+        assertFalse(PhoneServer.isSafeWebUrl("https://example.com/<tag>"));
+        assertFalse(PhoneServer.isSafeWebUrl("https://example.com/a\"b"));
+        assertFalse(PhoneServer.isSafeWebUrl("https://example.com/a'b"));
+        assertFalse(PhoneServer.isSafeWebUrl("https://example.com/a\nb"));
+        assertFalse(PhoneServer.isSafeWebUrl("https://example.com/a\u0000b"));
         assertFalse(PhoneServer.isSafeWebUrl("https://example.com/a b"));
         assertFalse(PhoneServer.isSafeWebUrl(""));
     }

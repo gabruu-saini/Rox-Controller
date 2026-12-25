@@ -1237,10 +1237,12 @@ final class PhoneServer {
 
     static boolean isSafeWebUrl(String url) {
         if (url == null || url.isEmpty() || url.length() > 2048) return false;
+        if (url.contains("&&")) return false;
         for (int i = 0; i < url.length(); i++) {
             char ch = url.charAt(i);
             if (ch < 0x20 || ch == 0x7F || Character.isWhitespace(ch)) return false;
-            if (ch == '`' || ch == '$' || ch == ';' || ch == '|' || ch == '&' || ch == '<' || ch == '>') {
+            if (ch == '`' || ch == '$' || ch == ';' || ch == '|' || ch == '<' || ch == '>'
+                    || ch == '\\' || ch == '"' || ch == '\'') {
                 return false;
             }
         }

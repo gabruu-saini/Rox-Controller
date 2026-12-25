@@ -33,7 +33,7 @@ final class ShareToTvHelper {
     private static final Pattern HTTP_URL_PAT = Pattern.compile("(?i)https?://[^\\s\"']+");
     private static final Pattern DISALLOWED_SCHEME_PAT = Pattern.compile(
             "(?i)\\b(?:file|javascript|intent|content|data|vbscript|blob):");
-    private static final Pattern SHELL_META_PAT = Pattern.compile("[`$;|&<>]");
+    private static final Pattern SHELL_META_PAT = Pattern.compile("[`$;|<>\\\\\"']");
     private static final Pattern HOST_LABEL_PAT = Pattern.compile("^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$");
 
     static ShareTarget classify(String sharedText) {
@@ -41,7 +41,7 @@ final class ShareToTvHelper {
             return new ShareTarget(Route.REJECTED, "", "No link found in shared text.");
         }
         String raw = sharedText.trim();
-        if (hasControlChars(raw)) {
+        if (hasNonWhitespaceControlChars(raw)) {
             return new ShareTarget(Route.REJECTED, "", "Shared link contains invalid control characters.");
         }
         Matcher m = HTTP_URL_PAT.matcher(raw);
@@ -64,7 +64,7 @@ final class ShareToTvHelper {
     static boolean isSafeHttpUrl(String url) {
         if (url == null || url.isEmpty() || url.length() > MAX_URL_LEN) return false;
         if (hasControlChars(url) || containsWhitespace(url)) return false;
-        if (SHELL_META_PAT.matcher(url).find()) return false;
+        if (url.contains("&&") || SHELL_META_PAT.matcher(url).find()) return false;
         try {
             URI uri = new URI(url);
             String scheme = uri.getScheme();
@@ -111,6 +111,14 @@ final class ShareToTvHelper {
             }
         }
         return s.substring(0, end);
+    }
+
+    private static boolean hasNonWhitespaceControlChars(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            char ch = s.charAt(i);
+            if ((ch < 0x20 && ch != '\n' && ch != '\r' && ch != '\t') || ch == 0x7F) return true;
+        }
+        return false;
     }
 
     private static boolean hasControlChars(String s) {

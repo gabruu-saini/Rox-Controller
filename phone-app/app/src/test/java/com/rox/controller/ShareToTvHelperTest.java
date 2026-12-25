@@ -27,6 +27,21 @@ public class ShareToTvHelperTest {
         ShareToTvHelper.ShareTarget web2 = ShareToTvHelper.classify("http://docs.example.org/guide");
         assertEquals(ShareToTvHelper.Route.WEB, web2.route);
         assertEquals("http://docs.example.org/guide", web2.url);
+
+        ShareToTvHelper.ShareTarget ytMulti = ShareToTvHelper.classify(
+                "Cool Video\nhttps://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s");
+        assertEquals(ShareToTvHelper.Route.YOUTUBE, ytMulti.route);
+        assertEquals("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s", ytMulti.url);
+
+        ShareToTvHelper.ShareTarget ytTab = ShareToTvHelper.classify(
+                "Playlist\thttps://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL123");
+        assertEquals(ShareToTvHelper.Route.YOUTUBE, ytTab.route);
+        assertEquals("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL123", ytTab.url);
+
+        ShareToTvHelper.ShareTarget webMulti = ShareToTvHelper.classify(
+                "Article\r\n\r\nhttps://example.com/path?a=1&b=2");
+        assertEquals(ShareToTvHelper.Route.WEB, webMulti.route);
+        assertEquals("https://example.com/path?a=1&b=2", webMulti.url);
     }
 
     @Test
@@ -43,12 +58,15 @@ public class ShareToTvHelperTest {
                 "data:text/html,<script>alert(1)</script>",
                 "https://example.com/a;id",
                 "https://example.com/a|cat",
-                "https://example.com/a&b=1",
+                "https://example.com/a&&b",
+                "https://example.com/a\\b",
                 "https://example.com/`whoami`",
                 "https://example.com/$HOME",
                 "https://example.com/<tag>",
                 "https://user:pass@example.com/",
-                "https://example.com/\ninjected",
+                "https://example.com/a\u0000b",
+                "https://example.com/a\u0007b",
+                "Title\u0000https://example.com/",
                 "https://localhost/admin"
         };
         for (String raw : rejected) {
@@ -56,5 +74,12 @@ public class ShareToTvHelperTest {
             assertEquals("Expected REJECTED for: " + raw, ShareToTvHelper.Route.REJECTED, res.route);
             assertFalse(res.error.isEmpty());
         }
+        assertFalse(ShareToTvHelper.isSafeHttpUrl("https://example.com/\ninjected"));
+        assertFalse(ShareToTvHelper.isSafeHttpUrl("https://example.com/\rinjected"));
+        assertFalse(ShareToTvHelper.isSafeHttpUrl("https://example.com/\tinjected"));
+        assertFalse(ShareToTvHelper.isSafeHttpUrl("https://example.com/a b"));
+        assertFalse(ShareToTvHelper.isSafeHttpUrl("https://example.com/a\"b"));
+        assertFalse(ShareToTvHelper.isSafeHttpUrl("https://example.com/a'b"));
+        assertFalse(ShareToTvHelper.isSafeHttpUrl("https://example.com/a&&b"));
     }
 }
