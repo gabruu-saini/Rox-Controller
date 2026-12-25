@@ -27,6 +27,13 @@
   <a href="docs/SETUP.md">Full Setup Guide</a>
 </p>
 
+<p align="center">
+  <img src="docs/screenshots/demo.gif" width="760" alt="Rox Controller v0.10.6 demo: Stock TV to Zero-PC Setup to Rox Launcher and One-Tap Undo" />
+</p>
+<p align="center">
+  <sub><em>Stock Android TV → Zero-PC phone setup → Rox Launcher → One-tap Undo (recorded on Android TV &amp; Phone emulators, <code>v0.10.6</code>)</em></sub>
+</p>
+
 ---
 
 ## What Is Rox Controller?
