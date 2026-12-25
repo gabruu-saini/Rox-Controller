@@ -357,6 +357,11 @@ final class TvApi {
     ApiResponse tvSetting(String key, String value) {
         return postJson("/api/settings?key=" + enc(key) + "&value=" + enc(value), null);
     }
+    ApiResponse settingsCapabilities() { return getJson("/api/settings/capabilities", 6000); }
+    ApiResponse settingsState() { return getJson("/api/settings/state", 8000); }
+    ApiResponse postSettings(String section, JSONObject body) {
+        return postJson("/api/settings/" + section, body == null ? new JSONObject() : body);
+    }
     ApiResponse fix(String action, String pkg) {
         return postJson("/api/fix?action=" + enc(action) + (pkg != null ? "&pkg=" + enc(pkg) : ""), null);
     }

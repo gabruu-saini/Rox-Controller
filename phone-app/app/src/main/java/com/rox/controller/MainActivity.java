@@ -2236,7 +2236,7 @@ public final class MainActivity extends Activity {
         LinearLayout hCard = new LinearLayout(this);
         hCard.setOrientation(LinearLayout.HORIZONTAL);
         hCard.setGravity(Gravity.CENTER_VERTICAL);
-        hCard.setBackground(UiKit.shapeRadii(this, colors.surfaceContainer, 6, 22));
+        hCard.setBackground(UiKit.shapeRadii(this, colors.surfaceContainer, 6, 6));
         hCard.setPadding(dp(16), dp(14), dp(16), dp(14));
         TextView hLabel = new TextView(this);
         hLabel.setText("Haptic feedback");
@@ -2256,6 +2256,36 @@ public final class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         hLp.topMargin = dp(2);
         box.addView(hCard, hLp);
+
+        LinearLayout tvSetCard = new LinearLayout(this);
+        tvSetCard.setOrientation(LinearLayout.HORIZONTAL);
+        tvSetCard.setGravity(Gravity.CENTER_VERTICAL);
+        tvSetCard.setBackground(UiKit.rippleRadii(this, colors.surfaceContainer, 6, 6, 0x1AFFFFFF));
+        tvSetCard.setPadding(dp(16), dp(12), dp(16), dp(12));
+        LinearLayout tvSetTxt = new LinearLayout(this);
+        tvSetTxt.setOrientation(LinearLayout.VERTICAL);
+        TextView tvSetLbl = new TextView(this);
+        tvSetLbl.setText("TV Settings");
+        tvSetLbl.setTextColor(colors.onSurface);
+        tvSetLbl.setTextSize(15);
+        tvSetLbl.setTypeface(UiKit.sansMedium());
+        TextView tvSetSub = new TextView(this);
+        tvSetSub.setText("Audio, display, HDMI, Private DNS, power & apps");
+        tvSetSub.setTextColor(colors.onSurfaceVariant);
+        tvSetSub.setTextSize(12);
+        tvSetTxt.addView(tvSetLbl);
+        tvSetTxt.addView(tvSetSub);
+        tvSetCard.addView(tvSetTxt, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView tvSetOpenBtn = pillButton("Open", colors.secondaryContainer, colors.onSecondaryContainer, 13, 8);
+        tvSetOpenBtn.setTextSize(12.5f);
+        Runnable openTvSettings = () -> new TvSettingsDialog(this, colors, api, netPool, hapticsEnabled).show();
+        tvSetOpenBtn.setOnClickListener(v -> openTvSettings.run());
+        tvSetCard.addView(tvSetOpenBtn);
+        tvSetCard.setOnClickListener(v -> openTvSettings.run());
+        LinearLayout.LayoutParams tvSetLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tvSetLp.topMargin = dp(2);
+        box.addView(tvSetCard, tvSetLp);
 
         LinearLayout wizCard = new LinearLayout(this);
         wizCard.setOrientation(LinearLayout.HORIZONTAL);

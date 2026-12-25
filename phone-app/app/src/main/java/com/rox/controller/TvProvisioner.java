@@ -894,7 +894,7 @@ public final class TvProvisioner {
         adb.installApk(apkFile);
         emitLog(listener, "RoxControllerTV installed cleanly.");
 
-        // Non-fatal privileged setup helper (default home handoff happens cleanly in Apply after snapshot).
+        // Non-fatal privileged setup helpers (default home handoff happens cleanly in Apply after snapshot).
         try {
             AdbTransport.ShellResult op = adb.shell(
                     "appops set " + TV_PKG + " SYSTEM_ALERT_WINDOW allow");
@@ -903,6 +903,24 @@ public final class TvProvisioner {
                     : "Overlay permission note: " + op.combined());
         } catch (Exception e) {
             emitLog(listener, "Overlay permission skipped: " + safeMsg(e));
+        }
+        try {
+            AdbTransport.ShellResult wss = adb.shell(
+                    "pm grant " + TV_PKG + " android.permission.WRITE_SECURE_SETTINGS");
+            emitLog(listener, wss.isOk()
+                    ? "Granted WRITE_SECURE_SETTINGS."
+                    : "WRITE_SECURE_SETTINGS note: " + wss.combined());
+        } catch (Exception e) {
+            emitLog(listener, "WRITE_SECURE_SETTINGS skipped: " + safeMsg(e));
+        }
+        try {
+            AdbTransport.ShellResult ws = adb.shell(
+                    "appops set " + TV_PKG + " WRITE_SETTINGS allow");
+            emitLog(listener, ws.isOk()
+                    ? "Granted WRITE_SETTINGS."
+                    : "WRITE_SETTINGS note: " + ws.combined());
+        } catch (Exception e) {
+            emitLog(listener, "WRITE_SETTINGS skipped: " + safeMsg(e));
         }
 
         String ver = fallbackVersion;

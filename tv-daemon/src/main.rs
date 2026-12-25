@@ -911,5 +911,12 @@ mod tests {
 
         assert!(is_open_path("/api/pair/otp"));
         assert!(!is_open_path("/internal/tokens"));
+        assert!(!is_open_path("/api/settings"));
+        assert!(!is_open_path("/api/settings/capabilities"));
+        assert!(!is_open_path("/api/settings/state"));
+        assert!(!is_open_path("/api/settings/display"));
+        assert!(!is_open_path("/api/settings/apps"));
+        assert!(!is_open_path("/api/settings/network"));
+        assert!(!is_open_path("/api/settings/system"));
     }
 }
