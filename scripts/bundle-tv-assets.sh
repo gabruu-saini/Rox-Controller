@@ -8,6 +8,7 @@ ARMV7_PATH="${ROX_TVD_ARMV7:-$ROOT_DIR/tv-daemon/target/armv7-linux-androideabi/
 AARCH64_PATH="${ROX_TVD_AARCH64:-$ROOT_DIR/tv-daemon/target/aarch64-linux-android/release/tvd}"
 OUT_DIR="${ROX_BUNDLE_OUT:-$ROOT_DIR/phone-app/app/src/main/assets/tv-bundle}"
 VERSION="${ROX_BUNDLE_VERSION:-}"
+TVD_VERSION="${ROX_TVD_VERSION:-}"
 DO_BUILD="${ROX_BUILD:-0}"
 
 usage() {
@@ -21,7 +22,8 @@ Options:
   --apk PATH       Path to RoxControllerTV release APK (env: ROX_TV_APK)
   --armv7 PATH     Path to tvd armv7 binary (env: ROX_TVD_ARMV7)
   --aarch64 PATH   Path to tvd aarch64 binary (env: ROX_TVD_AARCH64)
-  --version VER    Manifest version string (env: ROX_BUNDLE_VERSION; default: from build.gradle or 0.9)
+  --version VER    Manifest version string (env: ROX_BUNDLE_VERSION; default: from tv-launcher/app/build.gradle)
+  --tvd-version V  tvd version string (env: ROX_TVD_VERSION; default: from tv-daemon/Cargo.toml)
   --out DIR        Output directory (env: ROX_BUNDLE_OUT)
   --build          Build missing or all default artifacts before bundling (env: ROX_BUILD=1)
   -h, --help       Show this help
@@ -34,6 +36,7 @@ while [[ $# -gt 0 ]]; do
     --armv7) ARMV7_PATH="$2"; shift 2 ;;
     --aarch64) AARCH64_PATH="$2"; shift 2 ;;
     --version) VERSION="$2"; shift 2 ;;
+    --tvd-version) TVD_VERSION="$2"; shift 2 ;;
     --out) OUT_DIR="$2"; shift 2 ;;
     --build) DO_BUILD=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -46,7 +49,18 @@ if [[ -z "$VERSION" ]]; then
   if [[ -f "$GRADLE_FILE" ]]; then
     VERSION="$(grep -E "versionName[[:space:]]+['\"][^'\"]+['\"]" "$GRADLE_FILE" | head -n1 | sed -E "s/.*versionName[[:space:]]+['\"]([^'\"]+)['\"].*/\1/" || true)"
   fi
-  VERSION="${VERSION:-0.9}"
+  if [[ -z "$VERSION" ]]; then
+    echo "Could not derive version from $GRADLE_FILE; pass --version VER or ROX_BUNDLE_VERSION." >&2
+    exit 1
+  fi
+fi
+
+if [[ -z "$TVD_VERSION" ]]; then
+  CARGO_FILE="$ROOT_DIR/tv-daemon/Cargo.toml"
+  if [[ -f "$CARGO_FILE" ]]; then
+    TVD_VERSION="$(grep -E "^version[[:space:]]*=" "$CARGO_FILE" | head -n1 | sed -E "s/.*\"([^\"]+)\".*/\1/" || true)"
+  fi
+  TVD_VERSION="${TVD_VERSION:-$VERSION}"
 fi
 
 if [[ "$DO_BUILD" == "1" ]]; then
@@ -112,10 +126,12 @@ SIZE_ARMV7="$(size_of "$OUT_DIR/tvd-armv7")"
 SHA_AARCH64="$(sha256_of "$OUT_DIR/tvd-aarch64")"
 SIZE_AARCH64="$(size_of "$OUT_DIR/tvd-aarch64")"
 ESC_VER="$(json_escape "$VERSION")"
+ESC_TVD_VER="$(json_escape "$TVD_VERSION")"
 
 cat > "$OUT_DIR/manifest.json" <<EOF
 {
   "version": "$ESC_VER",
+  "tvdVersion": "$ESC_TVD_VER",
   "files": {
     "RoxControllerTV.apk": {
       "sha256": "$SHA_APK",

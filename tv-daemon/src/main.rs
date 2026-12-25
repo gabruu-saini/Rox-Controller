@@ -237,6 +237,17 @@ fn handle_conn(stream: TcpStream, st: &Shared) {
     }
 }
 
+fn build_ping_json(in_ok: bool, m_ok: bool) -> String {
+    format!(
+        "{{\"ok\":true,\"daemon\":\"tvd\",\"version\":\"{}\",\"shellOps\":true,\"pid\":{},\"eventSize\":{},\"inputReady\":{},\"mouseReady\":{}}}",
+        env!("CARGO_PKG_VERSION"),
+        std::process::id(),
+        INPUT_EVENT_SIZE,
+        in_ok,
+        m_ok
+    )
+}
+
 fn handle_internal(req: &Req, st: &Shared, out: &mut TcpStream, ka: bool) {
     match req.path.as_str() {
         "/internal/ping" => {
@@ -244,18 +255,154 @@ fn handle_internal(req: &Req, st: &Shared, out: &mut TcpStream, ka: bool) {
                 let eng = st.input.lock().unwrap();
                 (eng.is_ready(), eng.mouse_ready())
             };
-            let body = format!(
-                "{{\"ok\":true,\"daemon\":\"tvd\",\"pid\":{},\"eventSize\":{},\"inputReady\":{},\"mouseReady\":{}}}",
-                std::process::id(),
-                INPUT_EVENT_SIZE,
-                in_ok,
-                m_ok
-            );
+            let body = build_ping_json(in_ok, m_ok);
             let _ = send_json(out, 200, &body, ka);
         }
         "/internal/reload-tokens" => {
             let _ = refresh_tokens_from_backend(st, true);
             let _ = send_json(out, 200, "{\"ok\":true}", ka);
+        }
+        "/internal/settings" => {
+            if req.method != "POST" {
+                let _ = send_json(out, 405, "{\"ok\":false,\"error\":\"method not allowed\"}", ka);
+                return;
+            }
+            let op = param(req, "op");
+            let ns = param(req, "ns");
+            let key = param(req, "key");
+            let value = param(req, "value");
+            match sys::run_settings_op(&op, &ns, &key, &value, st.cfg.mock) {
+                Ok(()) => {
+                    let _ = send_json(out, 200, "{\"ok\":true}", ka);
+                }
+                Err((code, msg)) => {
+                    let _ = send_json(
+                        out,
+                        code,
+                        &format!("{{\"ok\":false,\"error\":\"{}\"}}", sys::json_escape(&msg)),
+                        ka,
+                    );
+                }
+            }
+        }
+        "/internal/force-stop" => {
+            if req.method != "POST" {
+                let _ = send_json(out, 405, "{\"ok\":false,\"error\":\"method not allowed\"}", ka);
+                return;
+            }
+            let pkg = param(req, "pkg");
+            match sys::force_stop_pkg(&pkg, st.cfg.mock) {
+                Ok(()) => {
+                    let _ = send_json(out, 200, "{\"ok\":true}", ka);
+                }
+                Err((code, msg)) => {
+                    let _ = send_json(
+                        out,
+                        code,
+                        &format!("{{\"ok\":false,\"error\":\"{}\"}}", sys::json_escape(&msg)),
+                        ka,
+                    );
+                }
+            }
+        }
+        "/internal/trim-caches" => {
+            if req.method != "POST" {
+                let _ = send_json(out, 405, "{\"ok\":false,\"error\":\"method not allowed\"}", ka);
+                return;
+            }
+            match sys::trim_caches(st.cfg.mock) {
+                Ok(()) => {
+                    let _ = send_json(out, 200, "{\"ok\":true}", ka);
+                }
+                Err((code, msg)) => {
+                    let _ = send_json(
+                        out,
+                        code,
+                        &format!("{{\"ok\":false,\"error\":\"{}\"}}", sys::json_escape(&msg)),
+                        ka,
+                    );
+                }
+            }
+        }
+        "/internal/uninstall" => {
+            if req.method != "POST" {
+                let _ = send_json(out, 405, "{\"ok\":false,\"error\":\"method not allowed\"}", ka);
+                return;
+            }
+            let pkg = param(req, "pkg");
+            match sys::uninstall_pkg(&pkg, st.cfg.mock) {
+                Ok(_) => {
+                    let _ = send_json(out, 200, "{\"ok\":true,\"output\":\"Success\"}", ka);
+                }
+                Err((code, msg)) => {
+                    let _ = send_json(
+                        out,
+                        code,
+                        &format!("{{\"ok\":false,\"error\":\"{}\"}}", sys::json_escape(&msg)),
+                        ka,
+                    );
+                }
+            }
+        }
+        "/internal/power" => {
+            if req.method != "POST" {
+                let _ = send_json(out, 405, "{\"ok\":false,\"error\":\"method not allowed\"}", ka);
+                return;
+            }
+            let action = param(req, "action");
+            match sys::run_power(&action, st.cfg.mock) {
+                Ok(()) => {
+                    let _ = send_json(out, 200, "{\"ok\":true}", ka);
+                }
+                Err((code, msg)) => {
+                    let _ = send_json(
+                        out,
+                        code,
+                        &format!("{{\"ok\":false,\"error\":\"{}\"}}", sys::json_escape(&msg)),
+                        ka,
+                    );
+                }
+            }
+        }
+        "/internal/bluetooth" => {
+            if req.method != "POST" {
+                let _ = send_json(out, 405, "{\"ok\":false,\"error\":\"method not allowed\"}", ka);
+                return;
+            }
+            let action = param(req, "action");
+            match sys::run_bluetooth(&action, st.cfg.mock) {
+                Ok(()) => {
+                    let _ = send_json(out, 200, "{\"ok\":true}", ka);
+                }
+                Err((code, msg)) => {
+                    let _ = send_json(
+                        out,
+                        code,
+                        &format!("{{\"ok\":false,\"error\":\"{}\"}}", sys::json_escape(&msg)),
+                        ka,
+                    );
+                }
+            }
+        }
+        "/internal/dumpsys" => {
+            if req.method != "POST" {
+                let _ = send_json(out, 405, "{\"ok\":false,\"error\":\"method not allowed\"}", ka);
+                return;
+            }
+            let target = param(req, "target");
+            match sys::run_dumpsys(&target, st.cfg.mock) {
+                Ok(text) => {
+                    let _ = send_raw(out, 200, "text/plain; charset=utf-8", text.as_bytes(), "no-store", ka);
+                }
+                Err((code, msg)) => {
+                    let _ = send_json(
+                        out,
+                        code,
+                        &format!("{{\"ok\":false,\"error\":\"{}\"}}", sys::json_escape(&msg)),
+                        ka,
+                    );
+                }
+            }
         }
         _ => {
             let _ = send_raw(out, 404, "text/plain", b"not found", "no-store", ka);
@@ -796,11 +943,14 @@ fn send_raw(
 ) -> std::io::Result<()> {
     let reason = match code {
         200 => "OK",
+        400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        405 => "Method Not Allowed",
         413 => "Payload Too Large",
         429 => "Too Many Requests",
+        500 => "Internal Server Error",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
         _ => "Error",
@@ -918,5 +1068,36 @@ mod tests {
         assert!(!is_open_path("/api/settings/apps"));
         assert!(!is_open_path("/api/settings/network"));
         assert!(!is_open_path("/api/settings/system"));
+    }
+
+    #[test]
+    fn test_ping_json_and_all_internal_routes_blocked_non_loopback_or_bad_secret() {
+        let ping = build_ping_json(true, false);
+        assert!(ping.contains("\"version\":\"0.13.0\""));
+        assert!(ping.contains("\"shellOps\":true"));
+        assert!(ping.contains("\"inputReady\":true"));
+        assert!(ping.contains("\"mouseReady\":false"));
+
+        for path in [
+            "/internal/ping",
+            "/internal/reload-tokens",
+            "/internal/settings",
+            "/internal/force-stop",
+            "/internal/trim-caches",
+            "/internal/uninstall",
+            "/internal/power",
+            "/internal/bluetooth",
+            "/internal/dumpsys",
+        ] {
+            let r_ext = mk_req(path, &[("x-tvd-secret", "s3cr3t"), ("x-rox-token", "tok")], &[]);
+            assert_eq!(authorize_internal_request(false, path, &r_ext, "s3cr3t"), Some(403), "ext {}", path);
+            let r_bad = mk_req(path, &[("x-tvd-secret", "wrong")], &[]);
+            assert_eq!(authorize_internal_request(true, path, &r_bad, "s3cr3t"), Some(403), "bad {}", path);
+            let r_none = mk_req(path, &[], &[]);
+            assert_eq!(authorize_internal_request(true, path, &r_none, "s3cr3t"), Some(403), "none {}", path);
+            let r_ok = mk_req(path, &[("x-tvd-secret", "s3cr3t")], &[]);
+            assert_eq!(authorize_internal_request(true, path, &r_ok, "s3cr3t"), Some(200), "ok {}", path);
+            assert!(!is_open_path(path));
+        }
     }
 }

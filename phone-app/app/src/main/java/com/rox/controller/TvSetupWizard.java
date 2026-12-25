@@ -229,6 +229,9 @@ final class TvSetupWizard {
         String initialHost();
         boolean hasExistingRollback();
         AiAssistant.Config loadAiConfig(String providerId);
+        default String savedAiProvider() {
+            return AiAssistant.PROV_GEMINI;
+        }
         void saveAiConfig(String providerId, String key, String model, String localUrl);
         void onShowOllamaMeme(Runnable onAccepted);
         void findTv(Consumer<String> onFound, Consumer<String> onError);
@@ -481,8 +484,9 @@ final class TvSetupWizard {
             } catch (Exception ignored) {
             }
 
-            // Initialize AI provider from saved config
-            prefs.aiProvider = AiAssistant.PROV_GEMINI;
+            // Initialize AI provider from saved config without resetting non-default choices
+            String savedProv = safe(host.savedAiProvider()).trim();
+            prefs.aiProvider = savedProv.isEmpty() ? AiAssistant.PROV_GEMINI : savedProv;
             loadProviderIntoPrefs(prefs.aiProvider);
 
             Window w = dialog.getWindow();

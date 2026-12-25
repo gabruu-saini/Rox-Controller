@@ -90,6 +90,12 @@ final class TvSetupController implements TvSetupWizard.Host {
     }
 
     @Override
+    public String savedAiProvider() {
+        String p = prefs.getString("ai_provider", AiAssistant.PROV_GEMINI);
+        return (p == null || p.trim().isEmpty()) ? AiAssistant.PROV_GEMINI : p.trim();
+    }
+
+    @Override
     public AiAssistant.Config loadAiConfig(String providerId) {
         return cb.loadAiConfig(providerId);
     }

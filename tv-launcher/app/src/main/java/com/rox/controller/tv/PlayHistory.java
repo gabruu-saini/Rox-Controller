@@ -68,9 +68,16 @@ final class PlayHistory {
     static void poll(Context c) {
         // the home screen and PhoneService both poll: one at a time, so a picture is fetched once
         synchronized (POLL_LOCK) {
-            String dump;
+            String dump = null;
             try {
-                dump = LocalAdb.shell(c, "dumpsys media_session");
+                TvdClient tvd = TvdClient.shared();
+                if (tvd != null) {
+                    TvdClient.Result res = tvd.dumpsys("media_session");
+                    if (res.handled && res.ok) dump = res.body;
+                }
+                if (dump == null) {
+                    dump = LocalAdb.shell(c, "dumpsys media_session");
+                }
             } catch (Exception e) {
                 return;
             }
