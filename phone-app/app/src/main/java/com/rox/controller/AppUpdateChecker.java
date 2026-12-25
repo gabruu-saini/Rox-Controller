@@ -258,6 +258,21 @@ final class AppUpdateChecker {
         return isNewer(targetTvVersion, tvReportedVersion);
     }
 
+    /** Returns true only when an active TV daemon reports a valid semver strictly older than targetTvdVersion. */
+    static boolean isTvdOutdated(String tvdReportedVersion, String targetTvdVersion) {
+        if (tvdReportedVersion == null || tvdReportedVersion.trim().isEmpty()) return false;
+        if (targetTvdVersion == null || targetTvdVersion.trim().isEmpty()) return false;
+        return isNewer(targetTvdVersion, tvdReportedVersion);
+    }
+
+    /** True if either the TV launcher APK or active TV daemon binary is behind the bundled target. */
+    static boolean isTvOrTvdOutdated(
+            String tvReportedVersion, String targetTvVersion,
+            String tvdReportedVersion, String targetTvdVersion) {
+        return isTvOutdated(tvReportedVersion, targetTvVersion)
+                || isTvdOutdated(tvdReportedVersion, targetTvdVersion);
+    }
+
     /**
      * Builds two-tier release notes:
      * friendly summary from {@code ## What's New} (or top-level bullet fallback) + full technical details.

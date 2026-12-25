@@ -134,14 +134,14 @@ final class TvSettingsDialog {
         content.addView(loading);
         showStatus("", false, false);
 
-        netPool.execute(() -> {
+        safeExec(() -> {
             TvApi.ApiResponse caps = api.settingsCapabilities();
             TvApi.ApiResponse state = caps.code == 404 ? caps : api.settingsState();
             TvSettingsClient.SettingsSnapshot snap = TvSettingsClient.fromResponses(
                     caps.code, caps.json, caps.message(),
                     state.code, state.json, state.message());
             activity.runOnUiThread(() -> {
-                if (dialog == null || !dialog.isShowing()) return;
+                if (activity.isFinishing() || activity.isDestroyed() || dialog == null || !dialog.isShowing()) return;
                 renderSnapshot(snap);
             });
         });
@@ -632,10 +632,10 @@ final class TvSettingsDialog {
         try {
             b.put("action", action).put("pkg", pkg);
         } catch (Exception ignored) {}
-        netPool.execute(() -> {
+        safeExec(() -> {
             TvApi.ApiResponse res = api.postSettings("apps", b);
             activity.runOnUiThread(() -> {
-                if (dialog == null || !dialog.isShowing()) return;
+                if (activity.isFinishing() || activity.isDestroyed() || dialog == null || !dialog.isShowing()) return;
                 if (res.isOk()) {
                     UiKit.haptic(activity, hapticsEnabled, true);
                     showStatus(okMsg, false, true);
@@ -657,10 +657,10 @@ final class TvSettingsDialog {
     }
 
     private void postJson(String section, JSONObject body, String okMsg) {
-        netPool.execute(() -> {
+        safeExec(() -> {
             TvApi.ApiResponse res = api.postSettings(section, body);
             activity.runOnUiThread(() -> {
-                if (dialog == null || !dialog.isShowing()) return;
+                if (activity.isFinishing() || activity.isDestroyed() || dialog == null || !dialog.isShowing()) return;
                 if (res.isOk()) {
                     UiKit.haptic(activity, hapticsEnabled, true);
                     showStatus(okMsg, false, true);
@@ -669,6 +669,14 @@ final class TvSettingsDialog {
                 }
             });
         });
+    }
+
+    private void safeExec(Runnable r) {
+        if (netPool == null || netPool.isShutdown() || activity.isFinishing() || activity.isDestroyed()) return;
+        try {
+            netPool.execute(r);
+        } catch (java.util.concurrent.RejectedExecutionException ignored) {
+        }
     }
 
     private void confirmAction(String title, String message, String confirmLabel, Runnable onConfirm) {

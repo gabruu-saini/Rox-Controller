@@ -77,6 +77,7 @@ final class PhoneServer {
     private final SecureRandom rnd = new SecureRandom();
     private volatile ServerSocket server;
     private final KeyInjector keys;
+    private final TvdClient tvd;
     private final TvSettingsController settingsCtrl;
     private volatile boolean connecting;
     private volatile JSONObject cachedNow;
@@ -118,7 +119,9 @@ final class PhoneServer {
         audio = (AudioManager) this.c.getSystemService(Context.AUDIO_SERVICE);
         keys = new KeyInjector(this.c);
         overlay = new StatusOverlay(this.c);
-        settingsCtrl = new TvSettingsController(new AndroidTvSettingsStore(this.c, audio, keys));
+        tvd = new TvdClient(PORT, tvdSecret);
+        TvdClient.setShared(tvd);
+        settingsCtrl = new TvSettingsController(new AndroidTvSettingsStore(this.c, audio, keys, tvd));
     }
 
     void start() {
@@ -129,6 +132,7 @@ final class PhoneServer {
 
     void stop() {
         stopped = true;
+        if (TvdClient.shared() == tvd) TvdClient.setShared(null);
         if (overlay != null) overlay.clear();
         try {
             if (server != null) server.close();
@@ -480,9 +484,23 @@ final class PhoneServer {
             case "/api/health":
                 json(out, 200, health(), ka);
                 return;
-            case "/api/fix":
-                json(out, 200, applyFix(param(r, "action"), param(r, "pkg")), ka);
+            case "/api/fix": {
+                String act = param(r, "action");
+                String p = param(r, "pkg");
+                if ("kill_one".equals(act)) {
+                    int code = validateKillOnePackage(p);
+                    if (code == 400) {
+                        json(out, 400, err("Invalid package name"), ka);
+                        return;
+                    }
+                    if (code == 403) {
+                        json(out, 403, err("Can't stop protected app"), ka);
+                        return;
+                    }
+                }
+                json(out, 200, applyFix(act, p), ka);
                 return;
+            }
             case "/api/key":
                 try {
                     String k = param(r, "k");
@@ -627,7 +645,8 @@ final class PhoneServer {
         }
         JSONObject out = currentVolJson().put("active", false).put("playing", false);
         try {
-            String dump = keys.exec("dumpsys media_session | grep -E \"package=|state=PlaybackState|metadata:\" | head -n 45");
+            String dump = dumpsysText("media_session",
+                    "dumpsys media_session | grep -E \"package=|state=PlaybackState|metadata:\" | head -n 45");
             String pkg = "", bestPkg = "", title = "", artist = "", bestTitle = "", bestArtist = "";
             int st = 0, bestSt = 0;
             for (String line : dump.split("\n")) {
@@ -684,7 +703,10 @@ final class PhoneServer {
                 .put("foregroundPkg", "")
                 .put("isFastway", false);
         try {
-            String dump = keys.exec("dumpsys window windows | grep mCurrentFocus; echo \"---IME---\"; dumpsys input_method | grep -E \"mShowRequested=|mWindowVisible=|mCurrentTextBoxAttribute:|mInputEditorInfo:|inputType=|hintText=|imeOptions=\"");
+            String winDump = dumpsysText("window_windows", "dumpsys window windows | grep mCurrentFocus");
+            String imePart = dumpsysText("input_method",
+                    "dumpsys input_method | grep -E \"mShowRequested=|mWindowVisible=|mCurrentTextBoxAttribute:|mInputEditorInfo:|inputType=|hintText=|imeOptions=\"");
+            String dump = winDump + "\n---IME---\n" + imePart;
             String fgPkg = "";
             String imeDump = dump;
             int sep = dump.indexOf("---IME---");
@@ -806,29 +828,35 @@ final class PhoneServer {
                 .put("runningApps", running);
     }
 
+    static int validateKillOnePackage(String pkg) {
+        if (TvSettingsController.isProtectedPackage(pkg)) return 403;
+        if (!TvSettingsController.isValidPackageName(pkg)) return 400;
+        return 0;
+    }
+
     private JSONObject applyFix(String action, String pkg) throws Exception {
         switch (action) {
             case "caches":
-                keys.exec("pm trim-caches 999G");
+                trimCachesWithFallback();
                 return ok().put("message", "Cleared app caches");
             case "kill":
                 int killed = 0;
                 for (String p : new String[]{"com.netflix.ninja", "com.amazon.amazonvideo.livingroom", "in.startv.hotstar",
                         "com.google.android.youtube.tv", "com.spotify.tv.android", "com.vzy.one.atv",
                         "com.fastway.fastwaylivetv", "com.nk.live_tv", "org.videolan.vlc"}) {
-                    keys.exec("am force-stop " + p);
+                    forceStopWithFallback(p);
                     killed++;
                 }
                 cachedNowAt = 0;
                 return ok().put("message", "Closed " + killed + " background apps");
-            case "kill_one":
-                if (pkg.isEmpty() || pkg.equals("com.rox.controller.tv")
-                        || pkg.startsWith("com.android.") || pkg.startsWith("com.google.android.gms")) {
-                    return err("Can't stop protected app");
-                }
-                keys.exec("am force-stop " + pkg.replaceAll("[^A-Za-z0-9._]", ""));
+            case "kill_one": {
+                int code = validateKillOnePackage(pkg);
+                if (code == 400) return err("Invalid package name");
+                if (code == 403) return err("Can't stop protected app");
+                if (!forceStopWithFallback(pkg)) return err("Can't stop app");
                 cachedNowAt = 0;
                 return ok().put("message", "Closed " + pkg);
+            }
             case "restart_launcher":
                 runOnMain(() -> {
                     Intent i = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
@@ -837,11 +865,66 @@ final class PhoneServer {
                 });
                 return ok().put("message", "Restarted TV Home");
             case "reboot":
-                keys.exec("svc power reboot");
+                powerWithFallback("reboot", "svc power reboot");
                 return ok().put("message", "Rebooting TV…");
             default:
                 return err("Unknown action");
         }
+    }
+
+    private String dumpsysText(String target, String adbFallback) throws Exception {
+        if (tvd != null) {
+            TvdClient.Result res = tvd.dumpsys(target);
+            if (res.handled && res.ok) return res.body;
+        }
+        return keys.exec(adbFallback);
+    }
+
+    private boolean trimCachesWithFallback() throws Exception {
+        if (tvd != null) {
+            TvdClient.Result res = tvd.trimCaches();
+            if (res.handled) return res.ok;
+        }
+        keys.exec("pm trim-caches 999G");
+        return true;
+    }
+
+    private boolean forceStopWithFallback(String pkg) throws Exception {
+        if (tvd != null) {
+            TvdClient.Result res = tvd.forceStop(pkg);
+            if (res.handled) return res.ok;
+        }
+        keys.exec("am force-stop " + pkg);
+        return true;
+    }
+
+    private boolean powerWithFallback(String action, String adbFallback) throws Exception {
+        if (tvd != null) {
+            TvdClient.Result res = tvd.power(action);
+            if (res.handled) return res.ok;
+        }
+        keys.exec(adbFallback);
+        return true;
+    }
+
+    private boolean bluetoothWithFallback(boolean on) throws Exception {
+        String action = on ? "enable" : "disable";
+        if (tvd != null) {
+            TvdClient.Result res = tvd.bluetooth(action);
+            if (res.handled) return res.ok;
+        }
+        keys.exec("svc bluetooth " + action);
+        return true;
+    }
+
+    private boolean brightnessWithFallback(int b) throws Exception {
+        String val = String.valueOf(b);
+        if (tvd != null) {
+            TvdClient.Result res = tvd.settingsOp("put", "system", "screen_brightness", val);
+            if (res.handled) return res.ok;
+        }
+        keys.exec("settings put system screen_brightness " + val);
+        return true;
     }
 
     private static String param(Req r, String name) {
@@ -1102,6 +1185,8 @@ final class PhoneServer {
             if (vn != null && !vn.isEmpty()) o.put("version", vn);
         } catch (Exception ignored) {
         }
+        String tvdVer = tvdActive && tvd != null ? tvd.tvdVersion() : "";
+        o.put("tvdVersion", tvdVer);
         return o;
     }
 
@@ -1490,27 +1575,27 @@ final class PhoneServer {
                 }
                 final int m = mins;
                 sleepTimerTask = () -> pool.execute(() -> {
-                    try { keys.exec("input keyevent KEYCODE_SLEEP"); } catch (Exception ignored) {}
+                    try { powerWithFallback("sleep", "input keyevent KEYCODE_SLEEP"); } catch (Exception ignored) {}
                 });
                 main.postDelayed(sleepTimerTask, mins * 60_000L);
                 return ok().put("message", "TV will sleep in " + m + " min");
             }
             case "sleep_now":
-                keys.exec("input keyevent KEYCODE_SLEEP");
+                powerWithFallback("sleep", "input keyevent KEYCODE_SLEEP");
                 return ok().put("message", "Putting TV to sleep");
             case "wake":
-                keys.exec("input keyevent KEYCODE_WAKEUP");
+                powerWithFallback("wake", "input keyevent KEYCODE_WAKEUP");
                 return ok().put("message", "Waking TV");
             case "bluetooth": {
                 boolean on = "1".equals(value) || "true".equalsIgnoreCase(value) || "on".equalsIgnoreCase(value);
-                keys.exec("svc bluetooth " + (on ? "enable" : "disable"));
+                bluetoothWithFallback(on);
                 return ok().put("message", "Bluetooth " + (on ? "enabled" : "disabled"));
             }
             case "brightness": {
                 int b = 128;
                 try { b = Integer.parseInt(value); } catch (Exception ignored) {}
                 b = Math.max(10, Math.min(255, b));
-                keys.exec("settings put system screen_brightness " + b);
+                brightnessWithFallback(b);
                 return ok().put("message", "Brightness set to " + Math.round(b * 100f / 255f) + "%");
             }
             case "wifi_settings":
@@ -1588,25 +1673,8 @@ final class PhoneServer {
     }
 
     private int pingTvdStatus() {
-        Socket s = null;
-        try {
-            s = new Socket();
-            s.connect(new InetSocketAddress("127.0.0.1", PORT), 300);
-            s.setSoTimeout(500);
-            String req = "GET /internal/ping HTTP/1.1\r\nHost: 127.0.0.1:" + PORT
-                    + "\r\nX-Tvd-Secret: " + tvdSecret + "\r\nConnection: close\r\n\r\n";
-            OutputStream os = s.getOutputStream();
-            os.write(req.getBytes(StandardCharsets.US_ASCII));
-            os.flush();
-            String line = readLine(new BufferedInputStream(s.getInputStream()));
-            if (line == null) return 0;
-            String[] p = line.split(" ");
-            return p.length >= 2 ? Integer.parseInt(p[1]) : 0;
-        } catch (Exception e) {
-            return 0;
-        } finally {
-            try { if (s != null) s.close(); } catch (Exception ignored) {}
-        }
+        TvdClient.PingInfo info = tvd.probe(true);
+        return info.status;
     }
 
     private void notifyTvdReload() {

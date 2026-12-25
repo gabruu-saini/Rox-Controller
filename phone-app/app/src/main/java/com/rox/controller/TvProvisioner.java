@@ -61,7 +61,7 @@ public final class TvProvisioner {
     private static final long MAX_TVD_BYTES = 16L * 1024L * 1024L;
     private static final int MAX_TEXT_BYTES = 64 * 1024;
     private static final int MAX_REDIRECTS = 5;
-    private static final String USER_AGENT = "RoxController/0.10.7 (Android)";
+    private static final String USER_AGENT = "RoxController/" + BuildConfig.VERSION_NAME + " (Android)";
 
     private static final Pattern HEX64 = Pattern.compile("(?i)\\b([0-9a-f]{64})\\b");
     private static final Pattern SHA_LINE = Pattern.compile("(?i)^([0-9a-f]{64})\\s+\\*?([^\\s]+)$");
@@ -266,7 +266,7 @@ public final class TvProvisioner {
         }
     }
 
-    private static final class ArtifactBundle {
+    static final class ArtifactBundle {
         final File apkFile;
         final File tvdFile;
         final String source; // "github", "bundled", or "mixed"
@@ -539,7 +539,7 @@ public final class TvProvisioner {
 
     // ------------------------------------------------------------ hybrid artifact resolution
 
-    private ArtifactBundle resolveArtifacts(Context ctx, String tvdAssetName, ProgressListener listener)
+    ArtifactBundle resolveArtifacts(Context ctx, String tvdAssetName, ProgressListener listener)
             throws IOException, CancelledException {
         File cacheDir = new File(ctx.getFilesDir(), "tv_cache");
         if (!cacheDir.isDirectory() && !cacheDir.mkdirs()) {
@@ -852,7 +852,7 @@ public final class TvProvisioner {
 
     // ------------------------------------------------------------ deployment steps
 
-    private void deployTvd(AdbTransport adb, File tvdFile, ProgressListener listener) throws IOException {
+    void deployTvd(AdbTransport adb, File tvdFile, ProgressListener listener) throws IOException {
         try {
             // Stage to .new then atomic mv to avoid ETXTBSY if an older tvd is running.
             adb.push(tvdFile, REMOTE_TVD_NEW_PATH);
@@ -889,7 +889,7 @@ public final class TvProvisioner {
         }
     }
 
-    private String installLauncher(AdbTransport adb, File apkFile, String fallbackVersion, ProgressListener listener)
+    String installLauncher(AdbTransport adb, File apkFile, String fallbackVersion, ProgressListener listener)
             throws IOException {
         adb.installApk(apkFile);
         emitLog(listener, "RoxControllerTV installed cleanly.");
@@ -936,7 +936,7 @@ public final class TvProvisioner {
         return safe(ver);
     }
 
-    private void amStartLauncher(AdbTransport adb, ProgressListener listener) {
+    void amStartLauncher(AdbTransport adb, ProgressListener listener) {
         try {
             AdbTransport.ShellResult r = adb.shell(
                     "am force-stop " + TV_PKG
@@ -2153,5 +2153,5 @@ public final class TvProvisioner {
         return (m == null || m.trim().isEmpty()) ? t.getClass().getSimpleName() : m.trim();
     }
 
-    private static final class CancelledException extends Exception {}
+    static final class CancelledException extends Exception {}
 }

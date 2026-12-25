@@ -341,7 +341,268 @@ pub fn ui_snapshot_json(mock: bool) -> String {
     )
 }
 
-fn run_cmd_with_timeout(mut cmd: Command, timeout: Duration) -> Result<String, &'static str> {
+const MAX_DUMPSYS_BYTES: usize = 128 * 1024;
+const SHELL_CMD_TIMEOUT: Duration = Duration::from_millis(4000);
+
+const PROTECTED_PACKAGES: &[&str] = &[
+    "com.rox.controller.tv",
+    "com.rox.controller",
+    "android",
+    "com.android.systemui",
+    "com.android.settings",
+    "com.android.tv.settings",
+    "com.android.providers.settings",
+    "com.android.packageinstaller",
+    "com.google.android.packageinstaller",
+    "com.google.android.gms",
+    "com.google.android.gsf",
+    "com.android.vending",
+];
+
+pub fn is_valid_pkg_name(pkg: &str) -> bool {
+    if pkg.len() < 3 || pkg.len() > 128 {
+        return false;
+    }
+    let mut parts = pkg.split('.');
+    let mut count = 0usize;
+    for part in &mut parts {
+        if part.is_empty() {
+            return false;
+        }
+        let mut chars = part.bytes();
+        let first = chars.next().unwrap();
+        if count == 0 && !first.is_ascii_alphabetic() {
+            return false;
+        }
+        if count > 0 && !(first.is_ascii_alphanumeric() || first == b'_') {
+            return false;
+        }
+        if !chars.all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 2
+}
+
+pub fn is_protected_pkg(pkg: &str) -> bool {
+    PROTECTED_PACKAGES.contains(&pkg)
+}
+
+pub fn is_allowed_setting(ns: &str, key: &str) -> bool {
+    match ns {
+        "global" => matches!(
+            key,
+            "stay_on_while_plugged_in"
+                | "window_animation_scale"
+                | "transition_animation_scale"
+                | "animator_duration_scale"
+                | "hdmi_control_enabled"
+                | "hdmi_control_auto_device_off_enabled"
+                | "hdmi_control_auto_wakeup_enabled"
+                | "private_dns_mode"
+                | "private_dns_specifier"
+                | "auto_time"
+                | "device_name"
+        ),
+        "secure" => matches!(
+            key,
+            "accessibility_captioning_enabled" | "screensaver_enabled"
+        ),
+        "system" => matches!(
+            key,
+            "sound_effects_enabled"
+                | "screen_brightness"
+                | "screen_off_timeout"
+                | "font_scale"
+                | "time_12_24"
+        ),
+        _ => false,
+    }
+}
+
+pub fn is_safe_setting_value(val: &str) -> bool {
+    val.len() <= 128 && !val.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n')
+}
+
+pub fn settings_cmd_args(
+    op: &str,
+    ns: &str,
+    key: &str,
+    value: &str,
+) -> Result<Vec<String>, (u16, &'static str)> {
+    if !is_allowed_setting(ns, key) {
+        return Err((403, "setting namespace/key not allowed"));
+    }
+    match op {
+        "delete" => Ok(vec!["delete".to_string(), ns.to_string(), key.to_string()]),
+        "put" => {
+            if value.is_empty() {
+                return Ok(vec!["delete".to_string(), ns.to_string(), key.to_string()]);
+            }
+            if !is_safe_setting_value(value) {
+                return Err((400, "invalid setting value"));
+            }
+            Ok(vec![
+                "put".to_string(),
+                ns.to_string(),
+                key.to_string(),
+                value.to_string(),
+            ])
+        }
+        _ => Err((400, "invalid settings op")),
+    }
+}
+
+pub fn run_settings_op(
+    op: &str,
+    ns: &str,
+    key: &str,
+    value: &str,
+    mock: bool,
+) -> Result<(), (u16, String)> {
+    let args = settings_cmd_args(op, ns, key, value).map_err(|(c, m)| (c, m.to_string()))?;
+    if mock {
+        return Ok(());
+    }
+    let mut cmd = Command::new("settings");
+    cmd.args(&args);
+    run_cmd_with_timeout_capped(cmd, SHELL_CMD_TIMEOUT, 4096)
+        .map(|_| ())
+        .map_err(|e| (500, format!("settings failed: {}", e)))
+}
+
+pub fn force_stop_pkg(pkg: &str, mock: bool) -> Result<(), (u16, String)> {
+    if is_protected_pkg(pkg) {
+        return Err((403, "protected package cannot be force-stopped".to_string()));
+    }
+    if !is_valid_pkg_name(pkg) {
+        return Err((400, "invalid package name".to_string()));
+    }
+    if mock {
+        return Ok(());
+    }
+    let mut cmd = Command::new("am");
+    cmd.args(["force-stop", pkg]);
+    run_cmd_with_timeout_capped(cmd, SHELL_CMD_TIMEOUT, 4096)
+        .map(|_| ())
+        .map_err(|e| (500, format!("force-stop failed: {}", e)))
+}
+
+pub fn trim_caches(mock: bool) -> Result<(), (u16, String)> {
+    if mock {
+        return Ok(());
+    }
+    let mut cmd = Command::new("pm");
+    cmd.args(["trim-caches", "999G"]);
+    run_cmd_with_timeout_capped(cmd, Duration::from_millis(8000), 4096)
+        .map(|_| ())
+        .map_err(|e| (500, format!("trim-caches failed: {}", e)))
+}
+
+pub fn uninstall_pkg(pkg: &str, mock: bool) -> Result<String, (u16, String)> {
+    if is_protected_pkg(pkg) {
+        return Err((403, "protected package cannot be uninstalled".to_string()));
+    }
+    if !is_valid_pkg_name(pkg) {
+        return Err((400, "invalid package name".to_string()));
+    }
+    if mock {
+        return Ok("Success\n".to_string());
+    }
+    let mut cmd = Command::new("pm");
+    cmd.args(["uninstall", "--user", "0", pkg]);
+    let out = run_cmd_with_timeout_capped(cmd, Duration::from_millis(8000), 4096)
+        .map_err(|e| (500, format!("uninstall failed: {}", e)))?;
+    if out.contains("Success") {
+        Ok(out)
+    } else {
+        Err((500, out.trim().to_string()))
+    }
+}
+
+pub fn power_cmd_args(action: &str) -> Option<(&'static str, &'static [&'static str])> {
+    match action {
+        "sleep" => Some(("input", &["keyevent", "KEYCODE_SLEEP"])),
+        "wake" => Some(("input", &["keyevent", "KEYCODE_WAKEUP"])),
+        "reboot" => Some(("svc", &["power", "reboot"])),
+        _ => None,
+    }
+}
+
+pub fn run_power(action: &str, mock: bool) -> Result<(), (u16, String)> {
+    let Some((bin, args)) = power_cmd_args(action) else {
+        return Err((400, "unsupported power action".to_string()));
+    };
+    if mock {
+        return Ok(());
+    }
+    let mut cmd = Command::new(bin);
+    cmd.args(args);
+    if action == "reboot" {
+        cmd.spawn()
+            .map(|_| ())
+            .map_err(|e| (500, format!("reboot failed: {}", e)))
+    } else {
+        run_cmd_with_timeout_capped(cmd, SHELL_CMD_TIMEOUT, 4096)
+            .map(|_| ())
+            .map_err(|e| (500, format!("power action failed: {}", e)))
+    }
+}
+
+pub fn bluetooth_cmd_args(action: &str) -> Option<(&'static str, &'static [&'static str])> {
+    match action {
+        "enable" => Some(("svc", &["bluetooth", "enable"])),
+        "disable" => Some(("svc", &["bluetooth", "disable"])),
+        _ => None,
+    }
+}
+
+pub fn run_bluetooth(action: &str, mock: bool) -> Result<(), (u16, String)> {
+    let Some((bin, args)) = bluetooth_cmd_args(action) else {
+        return Err((400, "unsupported bluetooth action".to_string()));
+    };
+    if mock {
+        return Ok(());
+    }
+    let mut cmd = Command::new(bin);
+    cmd.args(args);
+    run_cmd_with_timeout_capped(cmd, SHELL_CMD_TIMEOUT, 4096)
+        .map(|_| ())
+        .map_err(|e| (500, format!("bluetooth action failed: {}", e)))
+}
+
+pub fn dumpsys_target_args(target: &str) -> Option<&'static [&'static str]> {
+    match target {
+        "media_session" => Some(&["media_session"]),
+        "window_windows" => Some(&["window", "windows"]),
+        "input_method" => Some(&["input_method"]),
+        _ => None,
+    }
+}
+
+pub fn run_dumpsys(target: &str, mock: bool) -> Result<String, (u16, String)> {
+    let Some(args) = dumpsys_target_args(target) else {
+        return Err((403, "dumpsys target not allowed".to_string()));
+    };
+    if mock {
+        return Ok(format!("mock dumpsys {}\n", target));
+    }
+    let mut cmd = Command::new("dumpsys");
+    cmd.args(args);
+    run_cmd_with_timeout_capped(cmd, SHELL_CMD_TIMEOUT, MAX_DUMPSYS_BYTES)
+        .map_err(|e| (500, format!("dumpsys failed: {}", e)))
+}
+
+fn run_cmd_with_timeout(cmd: Command, timeout: Duration) -> Result<String, &'static str> {
+    run_cmd_with_timeout_capped(cmd, timeout, MAX_DUMPSYS_BYTES)
+}
+
+fn run_cmd_with_timeout_capped(
+    mut cmd: Command,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<String, &'static str> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::null());
     let mut child = cmd.spawn().map_err(|_| "spawn")?;
     let deadline = Instant::now() + timeout;
@@ -349,8 +610,8 @@ fn run_cmd_with_timeout(mut cmd: Command, timeout: Duration) -> Result<String, &
         match child.try_wait() {
             Ok(Some(_)) => {
                 let mut buf = Vec::new();
-                if let Some(mut stdout) = child.stdout.take() {
-                    let _ = stdout.read_to_end(&mut buf);
+                if let Some(stdout) = child.stdout.take() {
+                    let _ = stdout.take(max_bytes as u64).read_to_end(&mut buf);
                 }
                 return Ok(String::from_utf8_lossy(&buf).into_owned());
             }
@@ -579,5 +840,56 @@ mod tests {
         fast.args(["-c", "echo hello"]);
         let ok = run_cmd_with_timeout(fast, Duration::from_secs(2));
         assert_eq!(ok.unwrap().trim(), "hello");
+    }
+
+    #[test]
+    fn test_internal_shell_validators_and_allowlists() {
+        assert!(is_valid_pkg_name("com.netflix.ninja"));
+        assert!(is_valid_pkg_name("in.startv.hotstar"));
+        assert!(!is_valid_pkg_name("android"));
+        assert!(!is_valid_pkg_name("com.bad;rm -rf /"));
+        assert!(!is_valid_pkg_name("123.bad.pkg"));
+
+        assert!(is_protected_pkg("com.rox.controller.tv"));
+        assert!(is_protected_pkg("com.rox.controller"));
+        assert!(is_protected_pkg("android"));
+        assert!(is_protected_pkg("com.android.systemui"));
+        assert!(!is_protected_pkg("com.netflix.ninja"));
+
+        assert_eq!(force_stop_pkg("android", true).unwrap_err().0, 403);
+        assert_eq!(force_stop_pkg("com.rox.controller.tv", true).unwrap_err().0, 403);
+        assert_eq!(force_stop_pkg("com.rox.controller", true).unwrap_err().0, 403);
+        assert_eq!(force_stop_pkg("bad pkg!", true).unwrap_err().0, 400);
+        assert!(force_stop_pkg("com.netflix.ninja", true).is_ok());
+
+        assert_eq!(uninstall_pkg("com.rox.controller.tv", true).unwrap_err().0, 403);
+        assert_eq!(uninstall_pkg("bad;id", true).unwrap_err().0, 400);
+        assert!(uninstall_pkg("com.example.userapp", true).is_ok());
+
+        assert!(settings_cmd_args("put", "global", "private_dns_mode", "opportunistic").is_ok());
+        assert!(settings_cmd_args("delete", "global", "private_dns_specifier", "").is_ok());
+        assert_eq!(settings_cmd_args("put", "global", "adb_enabled", "0").unwrap_err().0, 403);
+        assert_eq!(settings_cmd_args("put", "unknown", "font_scale", "1.0").unwrap_err().0, 403);
+        assert_eq!(settings_cmd_args("put", "system", "screen_brightness", "128\nrm").unwrap_err().0, 400);
+        assert_eq!(settings_cmd_args("drop", "system", "screen_brightness", "128").unwrap_err().0, 400);
+
+        assert_eq!(power_cmd_args("sleep"), Some(("input", &["keyevent", "KEYCODE_SLEEP"][..])));
+        assert_eq!(power_cmd_args("wake"), Some(("input", &["keyevent", "KEYCODE_WAKEUP"][..])));
+        assert_eq!(power_cmd_args("reboot"), Some(("svc", &["power", "reboot"][..])));
+        assert_eq!(power_cmd_args("wipe"), None);
+        assert_eq!(run_power("wipe", true).unwrap_err().0, 400);
+
+        assert_eq!(bluetooth_cmd_args("enable"), Some(("svc", &["bluetooth", "enable"][..])));
+        assert_eq!(bluetooth_cmd_args("disable"), Some(("svc", &["bluetooth", "disable"][..])));
+        assert_eq!(bluetooth_cmd_args("reset"), None);
+        assert_eq!(run_bluetooth("reset", true).unwrap_err().0, 400);
+
+        assert_eq!(dumpsys_target_args("media_session"), Some(&["media_session"][..]));
+        assert_eq!(dumpsys_target_args("window_windows"), Some(&["window", "windows"][..]));
+        assert_eq!(dumpsys_target_args("input_method"), Some(&["input_method"][..]));
+        assert_eq!(dumpsys_target_args("activity"), None);
+        assert_eq!(run_dumpsys("activity", true).unwrap_err().0, 403);
+        assert!(run_dumpsys("media_session", true).is_ok());
+        assert!(trim_caches(true).is_ok());
     }
 }

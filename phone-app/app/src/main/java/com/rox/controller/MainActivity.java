@@ -106,6 +106,23 @@ public final class MainActivity extends Activity {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService netPool = Executors.newFixedThreadPool(4);
     private final ExecutorService fastPool = Executors.newSingleThreadExecutor();
+    private volatile boolean destroyed;
+
+    private void safeNetExec(Runnable task) {
+        if (destroyed || netPool.isShutdown()) return;
+        try {
+            netPool.execute(task);
+        } catch (java.util.concurrent.RejectedExecutionException ignored) {
+        }
+    }
+
+    private void safeFastExec(Runnable task) {
+        if (destroyed || fastPool.isShutdown()) return;
+        try {
+            fastPool.execute(task);
+        } catch (java.util.concurrent.RejectedExecutionException ignored) {
+        }
+    }
     private final LruCache<String, Bitmap> bannerCache = new LruCache<>(40);
 
     private boolean hapticsEnabled = true;
@@ -157,7 +174,9 @@ public final class MainActivity extends Activity {
     private JSONArray cachedPhotos = new JSONArray();
     private AppUpdateChecker updateChecker;
     private String connectedTvVersion = "";
+    private String connectedTvdVersion = "";
     private String bundledTvVersion = "";
+    private String bundledTvdVersion = "";
     private LinearLayout tvUpdateCardView;
     private TextView tvUpdateSubView;
 
@@ -372,6 +391,8 @@ public final class MainActivity extends Activity {
         String token = SecureKeyStore.getSecret(prefs, "token");
         api = new TvApi(ip, token);
         bundledTvVersion = readBundledTvVersion();
+        bundledTvdVersion = readBundledTvdVersion();
+        safeNetExec(() -> ApkUpdateInstaller.cleanupStaleUpdates(getApplicationContext()));
         updateChecker = new AppUpdateChecker(new AppUpdateChecker.Prefs() {
             @Override public long getLong(String k, long def) { return prefs.getLong(k, def); }
             @Override public void putLong(String k, long v) { prefs.edit().putLong(k, v).apply(); }
@@ -389,7 +410,7 @@ public final class MainActivity extends Activity {
         w.setStatusBarColor(Color.TRANSPARENT);
 
         setContentView(buildRoot());
-        netPool.execute(this::ensureChannelsLoaded);
+        safeNetExec(this::ensureChannelsLoaded);
         wakeEngine = new WakeWordEngine(this, trailing -> main.post(() -> {
             UiKit.haptic(this, hapticsEnabled, true);
             main.postDelayed(() -> UiKit.haptic(this, hapticsEnabled, false), 95L);
@@ -436,7 +457,7 @@ public final class MainActivity extends Activity {
             }
             showAppShell();
             selectTab(currentTab);
-            fastPool.execute(api::warmFast);
+            safeFastExec(api::warmFast);
             loadState();
             if (simpleMode || TAB_REMOTE.equals(currentTab)) loadNowPlaying();
             if (!simpleMode && TAB_MORE.equals(currentTab)) loadHealth();
@@ -460,7 +481,7 @@ public final class MainActivity extends Activity {
         activityResumed = true;
         refreshUndoCardVisibility();
         if (!api.getToken().isEmpty()) {
-            fastPool.execute(api::warmFast);
+            safeFastExec(api::warmFast);
             loadState();
             if (simpleMode) {
                 loadNowPlaying();
@@ -490,11 +511,15 @@ public final class MainActivity extends Activity {
         main.removeCallbacks(nowPoll);
         main.removeCallbacks(imePoll);
         main.removeCallbacks(volFlushRunnable);
-        fastPool.execute(api::closeFast);
+        safeFastExec(api::closeFast);
     }
 
     @Override
     protected void onDestroy() {
+        destroyed = true;
+        if (isFinishing()) {
+            ApkUpdateInstaller.cancelActiveSession();
+        }
         super.onDestroy();
         activityResumed = false;
         if (wakeEngine != null) wakeEngine.stop();
@@ -715,7 +740,7 @@ public final class MainActivity extends Activity {
         powerWrap.setOnClickListener(v -> {
             UiKit.haptic(this, hapticsEnabled, true);
             UiKit.jellyPop(powerWrap, 0.84f, 0.84f, 260);
-            fastPool.execute(() -> {
+            safeFastExec(() -> {
                 TvApi.ApiResponse r = api.key("power", 1);
                 if (!r.isOk()) {
                     r = api.tvSetting("sleep_now", "1");
@@ -975,7 +1000,7 @@ public final class MainActivity extends Activity {
 
     private void openQuickApp(String query, String label) {
         UiKit.haptic(this, hapticsEnabled, true);
-        netPool.execute(() -> {
+        safeNetExec(() -> {
             TvApi.ApiResponse r = api.openApp(query);
             main.post(() -> toast(r.isOk() ? "Opening " + r.json.optString("opened", label) : r.message()));
         });
@@ -2432,7 +2457,7 @@ public final class MainActivity extends Activity {
         tvUpdCard.addView(tvUpdTxt, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         TextView tvUpdBtn = pillButton("Update TV Launcher", colors.primary, colors.onPrimary, 12, 8);
         tvUpdBtn.setTextSize(11.5f);
-        tvUpdBtn.setOnClickListener(v -> openSetupWizard());
+        tvUpdBtn.setOnClickListener(v -> openTvQuickUpdater());
         tvUpdCard.addView(tvUpdBtn);
         tvUpdateCardView = tvUpdCard;
         refreshTvUpdateCard();
@@ -2624,7 +2649,7 @@ public final class MainActivity extends Activity {
         button.setEnabled(false);
         button.setText("Scanning…");
         String pref = TvApi.cleanHost(target.getText().toString());
-        netPool.execute(() -> {
+        safeNetExec(() -> {
             String found = TvApi.discoverTv(this, pref);
             main.post(() -> {
                 button.setEnabled(true);
@@ -2642,7 +2667,7 @@ public final class MainActivity extends Activity {
     private void autoDiscoverSettings(TextView button) {
         button.setEnabled(false);
         button.setText("Scanning…");
-        netPool.execute(() -> {
+        safeNetExec(() -> {
             String found = TvApi.discoverTv(this, api.getHost());
             main.post(() -> {
                 button.setEnabled(true);
@@ -2663,7 +2688,7 @@ public final class MainActivity extends Activity {
         prefs.edit().putString("tv_ip", clean).apply();
         connIpText.setText("Living Room TV · " + clean + ":" + TvApi.PORT);
         bannerCache.evictAll();
-        fastPool.execute(api::warmFast);
+        safeFastExec(api::warmFast);
         loadState();
     }
 
@@ -2691,7 +2716,7 @@ public final class MainActivity extends Activity {
         pairBtn.setAlpha(0.6f);
         pairWaitText.setVisibility(View.VISIBLE);
 
-        netPool.execute(() -> {
+        safeNetExec(() -> {
             TvApi.ApiResponse r = api.pair();
             if (!r.isOk()) {
                 main.post(() -> finishPairingError(r.message()));
@@ -2715,7 +2740,7 @@ public final class MainActivity extends Activity {
                         pairWaitText.setVisibility(View.GONE);
                         api.setToken(tok);
                         SecureKeyStore.putSecret(prefs, "token", tok);
-                        fastPool.execute(api::warmFast);
+                        safeFastExec(api::warmFast);
                         UiKit.haptic(this, hapticsEnabled, true);
                         toast("Paired with TV");
                         showAppShell();
@@ -2762,7 +2787,7 @@ public final class MainActivity extends Activity {
         applyPadMode();
         applySimplePadMode();
         api.setToken("");
-        fastPool.execute(api::closeFast);
+        safeFastExec(api::closeFast);
         SecureKeyStore.removeSecret(prefs, "token");
         bannerCache.evictAll();
         synchronized (this) {
@@ -2774,7 +2799,7 @@ public final class MainActivity extends Activity {
     }
 
     private void doUnpair() {
-        netPool.execute(() -> {
+        safeNetExec(() -> {
             api.unpair();
             main.post(() -> {
                 toast("Unpaired");
@@ -3031,7 +3056,7 @@ public final class MainActivity extends Activity {
         UiKit.haptic(this, hapticsEnabled, true);
         final String targetInput = quickInputName;
         final String targetLabel = quickInputLabel;
-        netPool.execute(() -> {
+        safeNetExec(() -> {
             TvApi.ApiResponse r = api.openInput(targetInput);
             if (!r.isOk() && "CCTV Viewer (NVR)".equalsIgnoreCase(targetInput)) {
                 r = api.openInput("HDMI 3");
@@ -3042,9 +3067,10 @@ public final class MainActivity extends Activity {
     }
 
     private void loadState() {
-        netPool.execute(() -> {
+        safeNetExec(() -> {
             TvApi.ApiResponse r = api.state();
             main.post(() -> {
+                if (destroyed || isFinishing() || isDestroyed()) return;
                 if (r.isUnauth()) {
                     forgetLocal();
                     return;
@@ -3074,6 +3100,7 @@ public final class MainActivity extends Activity {
                 renderPhotos();
                 connIpText.setText("Living Room TV · " + api.getHost() + ":" + TvApi.PORT);
                 connectedTvVersion = r.json.optString("version", "");
+                connectedTvdVersion = r.json.optString("tvdVersion", "");
                 refreshTvUpdateCard();
             });
         });
@@ -3110,7 +3137,7 @@ public final class MainActivity extends Activity {
             chip.addView(tv);
             chip.setOnClickListener(v -> {
                 UiKit.haptic(this, hapticsEnabled, true);
-                netPool.execute(() -> {
+                safeNetExec(() -> {
                     TvApi.ApiResponse r = api.openInput(rawLabel);
                     main.post(() -> toast(r.isOk() ? "Switching to " + displayLabel : r.message()));
                 });
@@ -3158,7 +3185,7 @@ public final class MainActivity extends Activity {
 
             card.setOnClickListener(v -> {
                 UiKit.haptic(this, hapticsEnabled, true);
-                netPool.execute(() -> {
+                safeNetExec(() -> {
                     TvApi.ApiResponse r = api.openApp(pkg);
                     main.post(() -> toast(r.isOk() ? "Opening " + label : r.message()));
                 });
@@ -3182,13 +3209,14 @@ public final class MainActivity extends Activity {
             return;
         }
         target.setTag(pkg);
-        netPool.execute(() -> {
+        safeNetExec(() -> {
             byte[] data = api.getBytes("/api/banner?pkg=" + TvApi.enc(pkg), 8000);
             if (data == null) return;
             Bitmap bmp = BitmapFactory.decodeByteArray(data, 0, data.length);
             if (bmp == null) return;
             bannerCache.put(pkg, bmp);
             main.post(() -> {
+                if (destroyed || isFinishing() || isDestroyed()) return;
                 if (pkg.equals(target.getTag())) target.setImageBitmap(bmp);
             });
         });
@@ -3228,7 +3256,7 @@ public final class MainActivity extends Activity {
     private void loadPhotoThumb(String id, ImageView target, boolean orig) {
         String key = id + ":" + photoVersion + ":" + orig;
         target.setTag(key);
-        netPool.execute(() -> {
+        safeNetExec(() -> {
             String path = "/api/photo?id=" + TvApi.enc(id) + (orig ? "&orig=1" : "") + "&v=" + photoVersion;
             byte[] data = api.getBytes(path, 12000);
             if (data == null) return;
@@ -3237,6 +3265,7 @@ public final class MainActivity extends Activity {
             Bitmap bmp = BitmapFactory.decodeByteArray(data, 0, data.length, opt);
             if (bmp == null) return;
             main.post(() -> {
+                if (destroyed || isFinishing() || isDestroyed()) return;
                 if (key.equals(target.getTag())) target.setImageBitmap(bmp);
             });
         });
@@ -3247,7 +3276,7 @@ public final class MainActivity extends Activity {
     private void loadImeState() {
         main.removeCallbacks(imePoll);
         if (api.getToken().isEmpty()) return;
-        netPool.execute(() -> {
+        safeNetExec(() -> {
             TvApi.ApiResponse r = api.imeState();
             main.post(() -> {
                 if (r.isUnauth()) {
@@ -4139,7 +4168,7 @@ public final class MainActivity extends Activity {
     private void loadNowPlaying() {
         main.removeCallbacks(nowPoll);
         if (api.getToken().isEmpty() || (!simpleMode && !TAB_REMOTE.equals(currentTab))) return;
-        netPool.execute(() -> {
+        safeNetExec(() -> {
             TvApi.ApiResponse r = api.nowPlaying();
             main.post(() -> {
                 if (r.isUnauth()) {
@@ -4208,7 +4237,7 @@ public final class MainActivity extends Activity {
         pendingVol = -1;
         volPumping = true;
         lastVolSendAt = SystemClock.uptimeMillis();
-        fastPool.execute(() -> {
+        safeFastExec(() -> {
             TvApi.ApiResponse r = api.volumeSet(target);
             main.post(() -> {
                 volPumping = false;
@@ -4227,7 +4256,7 @@ public final class MainActivity extends Activity {
     private void loadHealth() {
         if (api.getToken().isEmpty() || healthRamText == null) return;
         if (healthRefreshBtn != null) healthRefreshBtn.setText("…");
-        netPool.execute(() -> {
+        safeNetExec(() -> {
             TvApi.ApiResponse r = api.health();
             main.post(() -> {
                 if (healthRefreshBtn != null) healthRefreshBtn.setText("Refresh");
@@ -4304,7 +4333,7 @@ public final class MainActivity extends Activity {
     private void applyHealthFix(String action, String pkg, String msg) {
         UiKit.haptic(this, hapticsEnabled, true);
         toast(msg);
-        netPool.execute(() -> {
+        safeNetExec(() -> {
             TvApi.ApiResponse r = api.fix(action, pkg);
             main.post(() -> {
                 if (r.isUnauth()) {
@@ -4336,7 +4365,7 @@ public final class MainActivity extends Activity {
     // ------------------------------------------------------------ remote keys (fast path)
 
     private void checkRemote() {
-        netPool.execute(() -> {
+        safeNetExec(() -> {
             TvApi.ApiResponse r = api.remoteStatus();
             main.post(() -> updateRemoteState(r.isOk() ? r.json : null, r.isUnauth()));
         });
@@ -4364,7 +4393,7 @@ public final class MainActivity extends Activity {
 
     private void goHome() {
         UiKit.haptic(this, hapticsEnabled, true);
-        fastPool.execute(() -> {
+        safeFastExec(() -> {
             TvApi.ApiResponse r = api.home();
             if (r.isUnauth()) main.post(this::forgetLocal);
         });
@@ -4391,7 +4420,7 @@ public final class MainActivity extends Activity {
             if (mousePumping) return;
             mousePumping = true;
         }
-        fastPool.execute(() -> {
+        safeFastExec(() -> {
             while (true) {
                 int dx = 0, dy = 0, w = 0, click = 0;
                 synchronized (this) {
@@ -4461,7 +4490,7 @@ public final class MainActivity extends Activity {
             if (pumping) return;
             pumping = true;
         }
-        fastPool.execute(() -> {
+        safeFastExec(() -> {
             while (true) {
                 KeyJob job;
                 synchronized (this) {
@@ -4525,7 +4554,7 @@ public final class MainActivity extends Activity {
 
         group.addView(sheetAction("Show on TV now", colors.primary, true, () -> {
             d.dismiss();
-            netPool.execute(() -> {
+            safeNetExec(() -> {
                 TvApi.ApiResponse r = api.showPhoto(id);
                 main.post(() -> toast(r.isOk() ? "Showing on the TV" : r.message()));
             });
@@ -4551,7 +4580,7 @@ public final class MainActivity extends Activity {
             new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                     .setTitle("Remove this photo?")
                     .setNegativeButton("Cancel", null)
-                    .setPositiveButton("Remove", (dlg, which) -> netPool.execute(() -> {
+                    .setPositiveButton("Remove", (dlg, which) -> safeNetExec(() -> {
                         TvApi.ApiResponse r = api.deletePhoto(id);
                         main.post(() -> {
                             toast(r.isOk() ? "Removed" : r.message());
@@ -4623,7 +4652,7 @@ public final class MainActivity extends Activity {
             ArrayList<String> res = data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
             if (res != null && !res.isEmpty() && res.get(0) != null && !res.get(0).trim().isEmpty()) {
                 String spoken = res.get(0).trim();
-                fastPool.execute(api::warmFast);
+                safeFastExec(api::warmFast);
                 enqueueText(spoken);
                 suppressKbWatcher = true;
                 kbPrev = kbPrev + spoken;
@@ -4683,7 +4712,7 @@ public final class MainActivity extends Activity {
             return;
         }
         String counter = photoQueueTotal > 1 ? (photoQueueTotal - photoQueue.size()) + " of " + photoQueueTotal : "";
-        netPool.execute(() -> {
+        safeNetExec(() -> {
             Bitmap bmp = job.uri != null ? decodeLocalBitmap(job.uri) : decodeRemoteOriginal(job.photoId);
             main.post(() -> {
                 if (bmp == null) {
@@ -4709,7 +4738,7 @@ public final class MainActivity extends Activity {
 
     private void uploadPhoto(PhotoJob job, byte[] crop, byte[] orig) {
         toast("Sending photo to TV…");
-        netPool.execute(() -> {
+        safeNetExec(() -> {
             TvApi.ApiResponse r = job.replaceId != null
                     ? api.replacePhoto(job.replaceId, crop)
                     : api.addPhoto(crop);
@@ -4783,7 +4812,7 @@ public final class MainActivity extends Activity {
                 } else if ("cctv".equals(target)) {
                     openCctv();
                 } else {
-                    netPool.execute(() -> {
+                    safeNetExec(() -> {
                         TvApi.ApiResponse r = api.openApp(target);
                         main.post(() -> toast(r.isOk() ? "Opening " + r.json.optString("opened", "app") : r.message()));
                     });
@@ -4807,7 +4836,7 @@ public final class MainActivity extends Activity {
             return;
         }
         UiKit.haptic(this, hapticsEnabled, true);
-        netPool.execute(() -> {
+        safeNetExec(() -> {
             TvApi.ApiResponse r = api.youtube(url);
             main.post(() -> {
                 toast(r.isOk() ? "Playing on TV" : r.message());
@@ -5096,7 +5125,7 @@ public final class MainActivity extends Activity {
             toast("Pairing with " + pair.host + "…");
             api.setHost(pair.host);
             if (pairIpInput != null) pairIpInput.setText(pair.host);
-            netPool.execute(() -> {
+            safeNetExec(() -> {
                 TvApi.ApiResponse res = api.pairWithOtp(pair.otp);
                 if (res.isOk() && res.json != null && !res.json.optString("token", "").isEmpty()) {
                     String tok = res.json.optString("token");
@@ -5108,7 +5137,7 @@ public final class MainActivity extends Activity {
                                 .putString("host", pair.host)
                                 .putBoolean("setup_done", true)
                                 .apply();
-                        fastPool.execute(api::warmFast);
+                        safeFastExec(api::warmFast);
                         UiKit.haptic(this, hapticsEnabled, true);
                         toast("Paired with TV via QR");
                         if (onPaired != null) onPaired.accept(true);
@@ -5150,45 +5179,78 @@ public final class MainActivity extends Activity {
         return BuildConfig.VERSION_NAME;
     }
 
+    private String readBundledTvdVersion() {
+        try (java.io.InputStream in = getAssets().open("tv-bundle/manifest.json")) {
+            byte[] buf = new byte[4096];
+            java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+            int n;
+            while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
+            JSONObject obj = new JSONObject(new String(bo.toByteArray(), java.nio.charset.StandardCharsets.UTF_8));
+            String v = obj.optString("tvdVersion", "").trim();
+            if (!v.isEmpty()) return v;
+        } catch (Exception ignored) {
+        }
+        return "";
+    }
+
     private void refreshTvUpdateCard() {
         if (tvUpdateCardView == null || tvUpdateSubView == null) return;
-        boolean outdated = AppUpdateChecker.isTvOutdated(connectedTvVersion, bundledTvVersion);
+        boolean apkOutdated = AppUpdateChecker.isTvOutdated(connectedTvVersion, bundledTvVersion);
+        boolean tvdOutdated = AppUpdateChecker.isTvdOutdated(connectedTvdVersion, bundledTvdVersion);
+        boolean outdated = apkOutdated || tvdOutdated;
         tvUpdateCardView.setVisibility(outdated ? View.VISIBLE : View.GONE);
         if (outdated) {
-            tvUpdateSubView.setText("TV is on v" + connectedTvVersion + " · update to v" + bundledTvVersion);
+            if (apkOutdated) {
+                tvUpdateSubView.setText("TV is on v" + connectedTvVersion + " · update to v" + bundledTvVersion);
+            } else {
+                tvUpdateSubView.setText("TV daemon is on v" + connectedTvdVersion + " · update to v" + bundledTvdVersion);
+            }
         }
     }
 
     private void checkForAppUpdates(boolean manual) {
         if (updateChecker == null) return;
         if (!manual && updateChecker.isIgnoredForever()) return;
-        netPool.execute(() -> {
+        safeNetExec(() -> {
             AppUpdateChecker.CheckResult res = updateChecker.checkForUpdate(BuildConfig.VERSION_NAME, manual);
             main.post(() -> {
-                if (isFinishing() || isDestroyed()) return;
-                String tvOutdated = AppUpdateChecker.isTvOutdated(connectedTvVersion, bundledTvVersion)
-                        ? connectedTvVersion : "";
+                if (destroyed || isFinishing() || isDestroyed()) return;
+                boolean tvBehind = AppUpdateChecker.isTvOrTvdOutdated(
+                        connectedTvVersion, bundledTvVersion,
+                        connectedTvdVersion, bundledTvdVersion);
+                String tvOutdated = tvBehind
+                        ? (AppUpdateChecker.isTvOutdated(connectedTvVersion, bundledTvVersion)
+                                ? connectedTvVersion : connectedTvdVersion)
+                        : "";
                 if (res.status == AppUpdateChecker.Status.UPDATE_AVAILABLE && res.release != null) {
                     AppUpdateDialog.showUpdateAvailable(
                             this, colors, updateChecker, netPool, hapticsEnabled,
-                            res.release, tvOutdated, bundledTvVersion, this::openSetupWizard);
+                            res.release, tvOutdated, bundledTvVersion, this::openTvQuickUpdater);
                 } else if (manual) {
                     if (res.status == AppUpdateChecker.Status.ERROR) {
                         AppUpdateDialog.showStatusDialog(
                                 this, colors, updateChecker,
                                 "Couldn't check for updates",
                                 "GitHub Releases couldn't be reached: " + res.error,
-                                tvOutdated, bundledTvVersion, this::openSetupWizard);
+                                tvOutdated, bundledTvVersion, this::openTvQuickUpdater);
                     } else {
                         AppUpdateDialog.showStatusDialog(
                                 this, colors, updateChecker,
                                 "You're up to date",
                                 "Rox Controller v" + BuildConfig.VERSION_NAME + " is the latest stable release.",
-                                tvOutdated, bundledTvVersion, this::openSetupWizard);
+                                tvOutdated, bundledTvVersion, this::openTvQuickUpdater);
                     }
                 }
             });
         });
+    }
+
+    private void openTvQuickUpdater() {
+        if (destroyed || isFinishing() || isDestroyed()) return;
+        TvQuickUpdater.show(
+                this, colors, prefs, netPool,
+                bundledTvVersion, bundledTvdVersion,
+                this::loadState);
     }
 
     private void openSetupWizard() {
@@ -5251,7 +5313,7 @@ public final class MainActivity extends Activity {
             aiTestStatusText.setTextColor(colors.onSurfaceVariant);
             aiTestStatusText.setVisibility(View.VISIBLE);
         }
-        netPool.execute(() -> {
+        safeNetExec(() -> {
             final AiAssistant.TestResult res = AiAssistant.testConnection(cfg);
             main.post(() -> {
                 if (aiTestKeyBtn != null) {
@@ -5525,7 +5587,7 @@ public final class MainActivity extends Activity {
             syncWakeWord();
             if (launchMicImmediately) {
                 if (api != null && !api.getToken().isEmpty()) {
-                    netPool.execute(() -> api.showAiOverlay("Listening…"));
+                    safeNetExec(() -> api.showAiOverlay("Listening…"));
                 }
                 startAiMic();
             }
@@ -6057,7 +6119,7 @@ public final class MainActivity extends Activity {
         final AiAssistant.Config aiCfg = currentAiConfig();
         final JSONArray histSnapshot = snapshotAiHistory();
 
-        netPool.execute(() -> {
+        safeNetExec(() -> {
             final boolean overlayReady = api != null && !api.getToken().isEmpty();
             if (overlayReady) api.showAiOverlay("Thinking…");
             try {
@@ -6357,7 +6419,7 @@ public final class MainActivity extends Activity {
         String nextScreenObs = null;
         boolean needRebootConfirm = false;
         long fastwayOpenedAtMs = 0L;
-        fastPool.execute(api::warmFast);
+        safeFastExec(api::warmFast);
         JSONArray safeActions = AiAssistant.validateActions(plan.actions);
         for (int i = 0; i < safeActions.length(); i++) {
             JSONObject a = safeActions.optJSONObject(i);

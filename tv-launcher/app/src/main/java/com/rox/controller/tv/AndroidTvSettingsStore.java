@@ -21,12 +21,18 @@ final class AndroidTvSettingsStore implements TvSettingsStore {
     private final Context c;
     private final AudioManager audio;
     private final KeyInjector keys;
+    private final TvdClient tvd;
     private final PackageManager pm;
 
     AndroidTvSettingsStore(Context c, AudioManager audio, KeyInjector keys) {
+        this(c, audio, keys, null);
+    }
+
+    AndroidTvSettingsStore(Context c, AudioManager audio, KeyInjector keys, TvdClient tvd) {
         this.c = c.getApplicationContext();
         this.audio = audio;
         this.keys = keys;
+        this.tvd = tvd;
         this.pm = this.c.getPackageManager();
     }
 
@@ -54,10 +60,16 @@ final class AndroidTvSettingsStore implements TvSettingsStore {
         }
     }
 
+    static boolean computeHasLocalAdb(boolean tvdShellOps, boolean keysConnected) {
+        return tvdShellOps || keysConnected;
+    }
+
     @Override
     public boolean hasLocalAdb() {
         try {
-            return keys != null && keys.isConnected();
+            return computeHasLocalAdb(
+                    tvd != null && tvd.hasShellOps(),
+                    keys != null && keys.isConnected());
         } catch (Throwable ignored) {
             return false;
         }
@@ -163,13 +175,17 @@ final class AndroidTvSettingsStore implements TvSettingsStore {
     }
 
     private boolean putViaAdb(String ns, String key, String value) {
-        if (!hasLocalAdb()) return false;
-        // Double-check key/value safety before invoking ADB settings put
+        // Double-check key/value safety before invoking tvd or ADB settings put
         if (!key.matches("[a-z0-9_]+")) return false;
         if (value == null || value.contains("\n") || value.contains("\r")
                 || value.contains("'") || value.contains(";") || value.contains("`") || value.contains("$")) {
             return false;
         }
+        if (tvd != null) {
+            TvdClient.Result res = tvd.settingsOp(value.isEmpty() ? "delete" : "put", ns, key, value);
+            if (res.handled) return res.ok;
+        }
+        if (keys == null || !keys.isConnected()) return false;
         try {
             if (value.isEmpty()) {
                 keys.exec("settings delete " + ns + " " + key);
@@ -307,7 +323,12 @@ final class AndroidTvSettingsStore implements TvSettingsStore {
 
     @Override
     public boolean forceStopApp(String pkg) {
-        if (!hasLocalAdb() || !TvSettingsController.isValidPackageName(pkg)) return false;
+        if (!TvSettingsController.isValidPackageName(pkg)) return false;
+        if (tvd != null) {
+            TvdClient.Result res = tvd.forceStop(pkg);
+            if (res.handled) return res.ok;
+        }
+        if (keys == null || !keys.isConnected()) return false;
         try {
             keys.exec("am force-stop " + pkg);
             return true;
@@ -318,7 +339,11 @@ final class AndroidTvSettingsStore implements TvSettingsStore {
 
     @Override
     public boolean clearCaches() {
-        if (!hasLocalAdb()) return false;
+        if (tvd != null) {
+            TvdClient.Result res = tvd.trimCaches();
+            if (res.handled) return res.ok;
+        }
+        if (keys == null || !keys.isConnected()) return false;
         try {
             keys.exec("pm trim-caches 999G");
             return true;
@@ -329,9 +354,14 @@ final class AndroidTvSettingsStore implements TvSettingsStore {
 
     @Override
     public boolean uninstallUserApp(String pkg) {
-        if (!hasLocalAdb() || !TvSettingsController.isValidPackageName(pkg) || isSystemApp(pkg)) {
+        if (!TvSettingsController.isValidPackageName(pkg) || isSystemApp(pkg)) {
             return false;
         }
+        if (tvd != null) {
+            TvdClient.Result res = tvd.uninstall(pkg);
+            if (res.handled) return res.ok;
+        }
+        if (keys == null || !keys.isConnected()) return false;
         try {
             String out = keys.exec("pm uninstall " + pkg);
             return out != null && out.contains("Success");
@@ -342,7 +372,11 @@ final class AndroidTvSettingsStore implements TvSettingsStore {
 
     @Override
     public boolean sleepNow() {
-        if (!hasLocalAdb()) return false;
+        if (tvd != null) {
+            TvdClient.Result res = tvd.power("sleep");
+            if (res.handled) return res.ok;
+        }
+        if (keys == null || !keys.isConnected()) return false;
         try {
             keys.exec("input keyevent KEYCODE_SLEEP");
             return true;
@@ -353,7 +387,11 @@ final class AndroidTvSettingsStore implements TvSettingsStore {
 
     @Override
     public boolean reboot() {
-        if (!hasLocalAdb()) return false;
+        if (tvd != null) {
+            TvdClient.Result res = tvd.power("reboot");
+            if (res.handled) return res.ok;
+        }
+        if (keys == null || !keys.isConnected()) return false;
         try {
             keys.exec("svc power reboot");
             return true;

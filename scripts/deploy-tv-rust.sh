@@ -19,10 +19,12 @@ echo "Pushing $(basename "$BIN") -> /data/local/tmp/tvd ..."
 adb -s "$TV" push "$BIN" /data/local/tmp/tvd
 adb -s "$TV" shell "chmod 755 /data/local/tmp/tvd && /data/local/tmp/tvd --selftest && pkill -x tvd 2>/dev/null || true"
 
-if [ -f "$DIR/RoxControllerTV-v0.10.5.apk" ]; then
-  APK="$DIR/RoxControllerTV-v0.10.5.apk"
-else
-  echo "Missing RoxControllerTV-v0.10.5.apk in $DIR"; exit 1
+APK="${2:-}"
+if [ -z "$APK" ]; then
+  APK="$(ls -1t "$DIR"/RoxControllerTV-v*.apk "$DIR"/../tv-launcher/app/build/outputs/apk/release/app-release.apk 2>/dev/null | head -n1 || true)"
+fi
+if [ -z "$APK" ] || [ ! -f "$APK" ]; then
+  echo "Missing RoxControllerTV APK (pass path as 2nd arg or place RoxControllerTV-v*.apk in $DIR)"; exit 1
 fi
 echo "Installing $(basename "$APK") ..."
 adb -s "$TV" install -r "$APK"

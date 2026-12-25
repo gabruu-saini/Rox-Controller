@@ -15,6 +15,7 @@ import android.widget.TextView;
 
 import java.io.File;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 
 /**
  * Friendly two-tier update dialog: clean "What's New" summary by default,
@@ -214,6 +215,12 @@ final class AppUpdateDialog {
                 ApkUpdateInstaller.openInstallPermissionSettings(activity);
                 return;
             }
+            if (netPool.isShutdown()) {
+                progressWrap.setVisibility(View.VISIBLE);
+                progLabel.setText("Unable to start update right now. Reopen app and try again.");
+                progLabel.setTextColor(colors.error);
+                return;
+            }
             installBtn.setEnabled(false);
             installBtn.setAlpha(0.6f);
             notNowBtn.setEnabled(false);
@@ -222,44 +229,50 @@ final class AppUpdateDialog {
             progLabel.setText("Preparing verified download…");
             progBar.setProgress(0);
 
-            netPool.execute(() -> {
-                try {
-                    File apk = ApkUpdateInstaller.downloadAndVerify(activity, release, (lbl, pct) ->
-                            activity.runOnUiThread(() -> {
-                                if (!d.isShowing()) return;
-                                progLabel.setText(lbl);
-                                progBar.setProgress(pct);
-                            }));
-                    activity.runOnUiThread(() -> {
-                        if (!d.isShowing()) {
-                            ApkUpdateInstaller.safeDelete(apk);
-                            return;
-                        }
-                        progLabel.setText("Verified ✓ Opening Android installer…");
-                        progBar.setProgress(100);
-                        ApkUpdateInstaller.installViaSession(activity, apk, (ok, msg) ->
+            try {
+                netPool.execute(() -> {
+                    try {
+                        File apk = ApkUpdateInstaller.downloadAndVerify(activity, release, (lbl, pct) ->
                                 activity.runOnUiThread(() -> {
-                                    if (!d.isShowing()) return;
-                                    progLabel.setText(msg);
-                                    progLabel.setTextColor(ok ? colors.green : colors.error);
-                                    installBtn.setEnabled(!ok);
-                                    installBtn.setAlpha(ok ? 0.6f : 1f);
-                                    notNowBtn.setEnabled(true);
-                                    if (ok) d.dismiss();
+                                    if (activity.isFinishing() || activity.isDestroyed() || !d.isShowing()) return;
+                                    progLabel.setText(lbl);
+                                    progBar.setProgress(pct);
                                 }));
-                    });
-                } catch (Exception e) {
-                    String msg = e.getMessage() == null ? "Update download failed." : e.getMessage();
-                    activity.runOnUiThread(() -> {
-                        if (!d.isShowing()) return;
-                        progLabel.setText(msg);
-                        progLabel.setTextColor(colors.error);
-                        installBtn.setEnabled(true);
-                        installBtn.setAlpha(1f);
-                        notNowBtn.setEnabled(true);
-                    });
-                }
-            });
+                        activity.runOnUiThread(() -> {
+                            if (activity.isFinishing() || activity.isDestroyed() || !d.isShowing()) {
+                                ApkUpdateInstaller.safeDelete(apk);
+                                return;
+                            }
+                            progLabel.setText("Verified ✓ Opening Android installer…");
+                            progBar.setProgress(100);
+                            ApkUpdateInstaller.installViaSession(activity, apk, (ok, msg) ->
+                                    activity.runOnUiThread(() -> {
+                                        if (activity.isFinishing() || activity.isDestroyed() || !d.isShowing()) return;
+                                        progLabel.setText(msg);
+                                        progLabel.setTextColor(ok ? colors.green : colors.error);
+                                        installBtn.setEnabled(!ok);
+                                        installBtn.setAlpha(ok ? 0.6f : 1f);
+                                        notNowBtn.setEnabled(true);
+                                        if (ok) d.dismiss();
+                                    }));
+                        });
+                    } catch (Exception e) {
+                        String msg = e.getMessage() == null ? "Update download failed." : e.getMessage();
+                        activity.runOnUiThread(() -> {
+                            if (activity.isFinishing() || activity.isDestroyed() || !d.isShowing()) return;
+                            progLabel.setText(msg);
+                            progLabel.setTextColor(colors.error);
+                            installBtn.setEnabled(true);
+                            installBtn.setAlpha(1f);
+                            notNowBtn.setEnabled(true);
+                        });
+                    }
+                });
+            } catch (RejectedExecutionException ignored) {
+                installBtn.setEnabled(true);
+                installBtn.setAlpha(1f);
+                notNowBtn.setEnabled(true);
+            }
         });
 
         LinearLayout.LayoutParams b1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);

@@ -237,10 +237,15 @@ final class SettingsTray {
                 close();
                 host.openInputs();
                 break;
-            case 3:   // Turn off: the screen sleeps like the remote's power key (needs the TV's ADB)
+            case 3:   // Turn off: the screen sleeps like the remote's power key (prefers tvd, falls back to ADB)
                 close();
                 new Thread(() -> {
                     try {
+                        TvdClient tvd = TvdClient.shared();
+                        if (tvd != null) {
+                            TvdClient.Result res = tvd.power("sleep");
+                            if (res.handled) return;
+                        }
                         LocalAdb.shell(c, "input keyevent KEYCODE_SLEEP");
                     } catch (Exception ignored) {
                     }
