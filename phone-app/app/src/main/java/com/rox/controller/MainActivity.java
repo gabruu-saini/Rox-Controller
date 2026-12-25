@@ -336,7 +336,8 @@ public final class MainActivity extends Activity {
     private Switch simpleSwitch;
     private View undoCardView;
 
-    private EditText ytInput;
+    private TextView learnedSubView;
+    private LearnedPlaybookStore learnedStore;
     private TextView connIpText;
 
     private final List<TabButton> tabButtons = new ArrayList<>();
@@ -392,6 +393,7 @@ public final class MainActivity extends Activity {
         api = new TvApi(ip, token);
         bundledTvVersion = readBundledTvVersion();
         bundledTvdVersion = readBundledTvdVersion();
+        learnedStore = new LearnedPlaybookStore(this);
         safeNetExec(() -> ApkUpdateInstaller.cleanupStaleUpdates(getApplicationContext()));
         updateChecker = new AppUpdateChecker(new AppUpdateChecker.Prefs() {
             @Override public long getLong(String k, long def) { return prefs.getLong(k, def); }
@@ -1785,45 +1787,11 @@ public final class MainActivity extends Activity {
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(16), dp(8), dp(16), dp(28));
 
-        // YouTube Cast card
-        box.addView(sectionLabel("CAST YOUTUBE LINK"));
-        LinearLayout ytCard = new LinearLayout(this);
-        ytCard.setOrientation(LinearLayout.VERTICAL);
-        ytCard.setBackground(UiKit.shape(this, colors.surfaceContainer, 24));
-        ytCard.setPadding(dp(16), dp(16), dp(16), dp(16));
-
-        TextView ytHint = new TextView(this);
-        ytHint.setText("Paste any YouTube URL — or tap Share → TV Remote inside YouTube.");
-        ytHint.setTextColor(colors.onSurfaceVariant);
-        ytHint.setTextSize(13);
-        ytHint.setPadding(0, 0, 0, dp(10));
-        ytCard.addView(ytHint);
-
-        LinearLayout ytRow = new LinearLayout(this);
-        ytRow.setOrientation(LinearLayout.HORIZONTAL);
-        ytInput = new EditText(this);
-        ytInput.setHint("https://youtu.be/…");
-        ytInput.setHintTextColor(colors.onSurfaceMuted);
-        ytInput.setTextColor(colors.onSurface);
-        ytInput.setTextSize(14);
-        ytInput.setSingleLine(true);
-        ytInput.setBackground(UiKit.outlined(this, colors.surfaceLow, 99, colors.outlineVariant, 1));
-        ytInput.setPadding(dp(16), dp(10), dp(16), dp(10));
-        ytRow.addView(ytInput, new LinearLayout.LayoutParams(0, dp(44), 1f));
-        View ys = new View(this);
-        ytRow.addView(ys, new LinearLayout.LayoutParams(dp(8), 1));
-        TextView playYt = pillButton("Play", colors.primary, colors.onPrimary, 18, 10);
-        playYt.setGravity(Gravity.CENTER);
-        playYt.setOnClickListener(v -> sendYouTube(ytInput.getText().toString().trim()));
-        ytRow.addView(playYt, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)));
-        ytCard.addView(ytRow);
-        box.addView(ytCard);
-
         // TV Health & Quick Fixes
         LinearLayout healthHead = new LinearLayout(this);
         healthHead.setOrientation(LinearLayout.HORIZONTAL);
         healthHead.setGravity(Gravity.CENTER_VERTICAL);
-        healthHead.setPadding(0, dp(22), 0, dp(10));
+        healthHead.setPadding(0, dp(8), 0, dp(10));
         TextView hTitle = sectionLabel("TV HEALTH & QUICK FIXES");
         hTitle.setPadding(dp(4), 0, 0, 0);
         healthHead.addView(hTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -2158,6 +2126,37 @@ public final class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         wkLp.topMargin = dp(2);
         box.addView(wakeCard, wkLp);
+
+        LinearLayout learnedCard = new LinearLayout(this);
+        learnedCard.setOrientation(LinearLayout.HORIZONTAL);
+        learnedCard.setGravity(Gravity.CENTER_VERTICAL);
+        learnedCard.setBackground(UiKit.shapeRadii(this, colors.surfaceContainer, 6, 6));
+        learnedCard.setPadding(dp(16), dp(12), dp(16), dp(12));
+        LinearLayout learnedTxt = new LinearLayout(this);
+        learnedTxt.setOrientation(LinearLayout.VERTICAL);
+        TextView learnedLbl = new TextView(this);
+        learnedLbl.setText("Learned Voice Shortcuts");
+        learnedLbl.setTextColor(colors.onSurface);
+        learnedLbl.setTextSize(15);
+        learnedLbl.setTypeface(UiKit.sansMedium());
+        learnedSubView = new TextView(this);
+        learnedSubView.setTextColor(colors.onSurfaceVariant);
+        learnedSubView.setTextSize(12);
+        refreshLearnedCardSub();
+        learnedTxt.addView(learnedLbl);
+        learnedTxt.addView(learnedSubView);
+        learnedCard.addView(learnedTxt, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView learnedBtn = pillButton("Manage", colors.surfaceHigh, colors.onSurface, 13, 8);
+        learnedBtn.setTextSize(12.5f);
+        Runnable openLearned = () -> LearnedPlaybooksDialog.show(
+                this, colors, learnedStore, this::refreshLearnedCardSub);
+        learnedBtn.setOnClickListener(v -> openLearned.run());
+        learnedCard.setOnClickListener(v -> openLearned.run());
+        learnedCard.addView(learnedBtn);
+        LinearLayout.LayoutParams lrnLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lrnLp.topMargin = dp(2);
+        box.addView(learnedCard, lrnLp);
 
         LinearLayout ttsCard = new LinearLayout(this);
         ttsCard.setOrientation(LinearLayout.HORIZONTAL);
@@ -2777,6 +2776,8 @@ public final class MainActivity extends Activity {
         fastwayForceDpad = false;
         simpleForceDpad = false;
         while (aiHistory.length() > 0) aiHistory.remove(0);
+        if (learnedStore != null) learnedStore.pruneTvSpecific();
+        refreshLearnedCardSub();
         if (wakeEngine != null) wakeEngine.stop();
         if (rootAura != null) rootAura.setState(RoxAuraView.HIDDEN);
         if (fullNowCard != null) fullNowCard.pauseAnimations();
@@ -4824,24 +4825,50 @@ public final class MainActivity extends Activity {
         String shared = intent.getStringExtra(Intent.EXTRA_TEXT);
         if (shared == null || shared.trim().isEmpty()) return;
         if (!api.getToken().isEmpty()) {
-            sendYouTube(shared.trim());
+            sendSharedToTv(shared.trim());
         } else {
-            toast("Pair with your TV first to send YouTube links");
+            toast("Pair with your TV first to open links on TV");
         }
     }
 
-    private void sendYouTube(String url) {
-        if (url.isEmpty()) {
-            toast("Paste a YouTube link first");
+    private void sendSharedToTv(String sharedText) {
+        ShareToTvHelper.ShareTarget target = ShareToTvHelper.classify(sharedText);
+        if (target.route == ShareToTvHelper.Route.REJECTED) {
+            toast(target.error);
             return;
         }
         UiKit.haptic(this, hapticsEnabled, true);
         safeNetExec(() -> {
-            TvApi.ApiResponse r = api.youtube(url);
-            main.post(() -> {
-                toast(r.isOk() ? "Playing on TV" : r.message());
-                if (r.isOk() && ytInput != null) ytInput.setText("");
-            });
+            if (target.route == ShareToTvHelper.Route.YOUTUBE) {
+                TvApi.ApiResponse r = api.youtube(target.url);
+                if (!r.isOk()) {
+                    // Non-video YouTube link (channel/playlist/home): try general browser route
+                    TvApi.ApiResponse wr = api.openUrl(target.url);
+                    main.post(() -> {
+                        if (destroyed || isFinishing() || isDestroyed()) return;
+                        toast(wr.isOk() ? "Opening on TV" : (wr.code == 404
+                                ? "Update TV Launcher to open web links" : wr.message()));
+                    });
+                    return;
+                }
+                main.post(() -> {
+                    if (destroyed || isFinishing() || isDestroyed()) return;
+                    toast("Playing on TV");
+                });
+            } else {
+                TvApi.ApiResponse r = api.openUrl(target.url);
+                main.post(() -> {
+                    if (destroyed || isFinishing() || isDestroyed()) return;
+                    if (r.isOk()) {
+                        String br = r.json == null ? "" : r.json.optString("browser", "");
+                        toast("net.mrowser".equals(br) ? "Opening in mrowser on TV" : "Opening on TV");
+                    } else if (r.code == 404) {
+                        toast("Update TV Launcher to open web links");
+                    } else {
+                        toast(r.message());
+                    }
+                });
+            }
         });
     }
 
@@ -5650,6 +5677,8 @@ public final class MainActivity extends Activity {
         clearBtn.setTextSize(11.5f);
         clearBtn.setOnClickListener(v -> {
             while (aiHistory.length() > 0) aiHistory.remove(0);
+        if (learnedStore != null) learnedStore.pruneTvSpecific();
+        refreshLearnedCardSub();
             if (aiDialogUser != null) aiDialogUser.setText("Say \"Hey Rox\" or tap the orb to speak");
             if (aiDialogReply != null) aiDialogReply.setText(!currentAiConfig().isReady()
                     ? "Offline mode ready." : "Memory cleared. Ready for Punjabi, Hindi, Hinglish or English.");
@@ -5847,7 +5876,45 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void refreshLearnedCardSub() {
+        if (learnedSubView == null) return;
+        int n = learnedStore == null ? 0 : learnedStore.entryCount();
+        learnedSubView.setText(n == 0
+                ? "Auto-learns after 3 verified uses · offline"
+                : n + " saved · instant offline replay (no cloud)");
+    }
+
+    private Set<String> cachedAppPkgSet() {
+        Set<String> out = new HashSet<>();
+        if (cachedApps != null) {
+            for (int i = 0; i < cachedApps.length(); i++) {
+                JSONObject o = cachedApps.optJSONObject(i);
+                if (o == null) continue;
+                String pkg = o.optString("pkg", "").trim();
+                if (!pkg.isEmpty()) out.add(pkg);
+            }
+        }
+        return out;
+    }
+
+    private Set<String> cachedInputNameSet() {
+        Set<String> out = new HashSet<>();
+        if (cachedInputs != null) {
+            for (int i = 0; i < cachedInputs.length(); i++) {
+                JSONObject o = cachedInputs.optJSONObject(i);
+                if (o == null) continue;
+                String label = o.optString("label", "").trim();
+                if (!label.isEmpty()) out.add(label);
+            }
+        }
+        return out;
+    }
+
     private void startAiMic() {
+        startAiMic(true);
+    }
+
+    private void startAiMic(boolean preferOffline) {
         UiKit.haptic(this, hapticsEnabled, true);
         if (tts != null) try { tts.stop(); ttsSpeaking = false; } catch (Exception ignored) {}
         if (wakeEngine != null) wakeEngine.setPaused(true);
@@ -5858,7 +5925,7 @@ public final class MainActivity extends Activity {
             if (aiOrb != null) aiOrb.setState(VoiceOrbView.LISTENING);
             if (aiAura != null) aiAura.setState(RoxAuraView.LISTENING);
             if (aiMicLabel != null) aiMicLabel.setText("Listening…");
-            if (aiDialogUser != null) aiDialogUser.setText("Listening…");
+            if (aiDialogUser != null) aiDialogUser.setText(preferOffline ? "Listening (offline)…" : "Listening…");
             try {
                 inlineSr = SpeechRecognizer.createSpeechRecognizer(this);
                 inlineSr.setRecognitionListener(new RecognitionListener() {
@@ -5875,6 +5942,12 @@ public final class MainActivity extends Activity {
                     }
                     @Override public void onError(int error) {
                         stopInlineMic();
+                        if (preferOffline && (error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED
+                                || error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE)) {
+                            // Graceful fallback if offline speech pack is not downloaded yet
+                            startAiMic(false);
+                            return;
+                        }
                         if (aiMicLabel != null) aiMicLabel.setText("Speak command");
                         if (aiOrb != null) aiOrb.setState(VoiceOrbView.IDLE);
                         if (aiAura != null) aiAura.setState(RoxAuraView.HIDDEN);
@@ -5903,7 +5976,7 @@ public final class MainActivity extends Activity {
                         if (aiMicLabel != null) aiMicLabel.setText("Speak command");
                         ArrayList<String> list = results == null ? null : results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
                         if (list != null && !list.isEmpty() && list.get(0) != null && !list.get(0).trim().isEmpty()) {
-                            runAiCommand(list.get(0).trim());
+                            runAiCommandCandidates(list);
                         } else if (aiOrb != null) {
                             aiOrb.setState(VoiceOrbView.IDLE);
                         }
@@ -5915,7 +5988,10 @@ public final class MainActivity extends Activity {
                 String voiceLocale = AiAssistant.speechLocaleForVoiceLang(prefs.getString("voice_lang", "en"));
                 intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, voiceLocale);
                 intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
-                intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
+                intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, LearnedPlaybookStore.MAX_BEST_RESULTS);
+                if (preferOffline) {
+                    intent.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true);
+                }
                 inlineSr.startListening(intent);
                 return;
             } catch (Exception e) {
@@ -5926,6 +6002,10 @@ public final class MainActivity extends Activity {
             Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
             i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
             i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, AiAssistant.speechLocaleForVoiceLang(prefs.getString("voice_lang", "en")));
+            i.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, LearnedPlaybookStore.MAX_BEST_RESULTS);
+            if (preferOffline) {
+                i.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true);
+            }
             i.putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak a TV command (English / हिंदी / ਪੰਜਾਬੀ)");
             startActivityForResult(i, REQ_VOICE_AI);
         } catch (Exception e) {
@@ -6086,12 +6166,19 @@ public final class MainActivity extends Activity {
     }
 
     private void runAiCommand(String text) {
+        runAiCommandCandidates(Collections.singletonList(text));
+    }
+
+    private void runAiCommandCandidates(List<String> candidates) {
+        if (candidates == null || candidates.isEmpty()) return;
+        final String primaryText = candidates.get(0) == null ? "" : candidates.get(0).trim();
+        if (primaryText.isEmpty()) return;
         stopInlineMic();
         if (aiMicLabel != null) aiMicLabel.setText("Speak command");
         if (aiDialog == null || !aiDialog.isShowing()) {
             openAiVoice(false);
         }
-        if (aiDialogUser != null) aiDialogUser.setText("You: \"" + text + "\"");
+        if (aiDialogUser != null) aiDialogUser.setText("You: \"" + primaryText + "\"");
         if (aiDialogReply != null) aiDialogReply.setText("Thinking…");
         if (aiOrb != null) aiOrb.setState(VoiceOrbView.THINKING);
         if (aiAura != null) {
@@ -6118,6 +6205,8 @@ public final class MainActivity extends Activity {
         }
         final AiAssistant.Config aiCfg = currentAiConfig();
         final JSONArray histSnapshot = snapshotAiHistory();
+        final Set<String> appPkgs = cachedAppPkgSet();
+        final Set<String> inputNames = cachedInputNameSet();
 
         safeNetExec(() -> {
             final boolean overlayReady = api != null && !api.getToken().isEmpty();
@@ -6127,61 +6216,134 @@ public final class MainActivity extends Activity {
                 String actionFeedback = null;
                 boolean uiUnreadable = false;
                 AiAssistant.Plan lastPlan = null;
+                boolean lastHadFailure = false;
+                boolean completedOnLoop0 = false;
+                String effectiveText = primaryText;
                 String finalReply = "Done!";
-                String finalLang = AiAssistant.detectLangCode(text);
+                String finalLang = AiAssistant.detectLangCode(primaryText);
                 StringBuilder stepsLog = new StringBuilder();
                 StringBuilder fullTrace = new StringBuilder();
 
-                for (int loop = 0; loop < 3; loop++) {
-                    if (loop > 0) refreshLiveStateForAi();
-                    boolean fwSnapshot = fastwayActive;
-                    String fgSnapshot = currentFgPkg == null ? "" : currentFgPkg;
-                    boolean spSnapshot = fgSnapshot.toLowerCase(Locale.US).contains("spotify");
-                    String stateSummary = formatLiveStateSummary(fwSnapshot, spSnapshot, fgSnapshot);
-                    AiAssistant.TvContext tvCtx = buildTvContext(stateSummary, hasFwInstalled, fwSnapshot, spSnapshot, fgSnapshot, text);
+                // N-best offline evaluation: hardcoded tryLocal() ALWAYS wins over LearnedPlaybookStore
+                boolean fwInit = fastwayActive;
+                String fgInit = currentFgPkg == null ? "" : currentFgPkg;
+                boolean spInit = fgInit.toLowerCase(Locale.US).contains("spotify");
+                LearnedPlaybookStore.NBestDecision nbest = learnedStore == null
+                        ? new LearnedPlaybookStore.NBestDecision(
+                                LearnedPlaybookStore.NBestSource.AI_FALLBACK, primaryText, null, null)
+                        : learnedStore.resolveNBest(candidates, appPkgs,
+                                cand -> AiAssistant.tryLocal(cand, refs, fwInit, spInit));
+                effectiveText = nbest.utterance.isEmpty() ? primaryText : nbest.utterance;
+                boolean skipLlm = false;
 
-                    AiAssistant.Plan plan = AiAssistant.plan(text, aiCfg, refs, tvCtx, histSnapshot, screenObs, actionFeedback);
-                    lastPlan = plan;
-                    finalLang = plan.lang;
-                    if (plan.fromAi) {
-                        appendStep(stepsLog, plan.modelBadge.isEmpty() ? (plan.usedTier2 ? "Smart AI" : "Fast AI") : plan.modelBadge);
-                        setAiStepStatus(stepsLog.toString());
-                        if (overlayReady) api.showAiOverlay(plan.modelBadge.isEmpty() ? "Running…" : plan.modelBadge);
-                    }
-                    ExecOutcome out = executeAiActions(plan, stepsLog, aiCfg.isReady() ? "1" : "", uiUnreadable);
-                    if (out.screenUnreadable) uiUnreadable = true;
-                    if (!out.actionTrace.isEmpty()) {
-                        if (fullTrace.length() > 0) fullTrace.append(", ");
-                        fullTrace.append(out.actionTrace);
-                    }
+                if (nbest.source == LearnedPlaybookStore.NBestSource.TIER0_LOCAL && nbest.plan != null) {
+                    lastPlan = nbest.plan;
+                    finalLang = nbest.plan.lang;
+                    ExecOutcome out = executeAiActions(nbest.plan, stepsLog, aiCfg.isReady() ? "1" : "", false);
                     finalReply = out.reply;
-                    if (loop < 2 && aiCfg.isReady()) {
-                        if (out.nextScreenObs != null) {
-                            screenObs = out.nextScreenObs;
-                            actionFeedback = out.actionTrace.isEmpty() ? null : out.actionTrace;
-                            String label = out.screenUnreadable ? "Using playbook…" : "Reading TV screen…";
-                            appendStep(stepsLog, label);
+                    fullTrace.append(out.actionTrace);
+                    lastHadFailure = out.hadFailure;
+                    skipLlm = true;
+                } else if (nbest.source == LearnedPlaybookStore.NBestSource.LEARNED
+                        && nbest.plan != null && nbest.learnedEntry != null) {
+                    appendStep(stepsLog, "⚡ Instant · Learned");
+                    setAiStepStatus("⚡ Instant · Learned");
+                    if (overlayReady) api.showAiOverlay("⚡ Instant · Learned");
+                    ExecOutcome out = executeAiActions(nbest.plan, stepsLog, aiCfg.isReady() ? "1" : "", false);
+                    if (!out.hadFailure && !out.actionTrace.contains("-> err")) {
+                        lastPlan = nbest.plan;
+                        finalLang = nbest.plan.lang;
+                        finalReply = out.reply;
+                        fullTrace.append(out.actionTrace);
+                        skipLlm = true;
+                    } else {
+                        // Self-heal: remove broken learned shortcut and fall through once to LLM
+                        learnedStore.recordFailure(nbest.learnedEntry.key);
+                        main.post(this::refreshLearnedCardSub);
+                        appendStep(stepsLog, "Shortcut expired · Asking AI…");
+                        setAiStepStatus(stepsLog.toString());
+                    }
+                }
+
+                if (!skipLlm) {
+                    for (int loop = 0; loop < 3; loop++) {
+                        if (loop > 0) refreshLiveStateForAi();
+                        boolean fwSnapshot = fastwayActive;
+                        String fgSnapshot = currentFgPkg == null ? "" : currentFgPkg;
+                        boolean spSnapshot = fgSnapshot.toLowerCase(Locale.US).contains("spotify");
+                        String stateSummary = formatLiveStateSummary(fwSnapshot, spSnapshot, fgSnapshot);
+                        AiAssistant.TvContext tvCtx = buildTvContext(stateSummary, hasFwInstalled, fwSnapshot, spSnapshot, fgSnapshot, effectiveText);
+
+                        AiAssistant.Plan plan = AiAssistant.plan(effectiveText, aiCfg, refs, tvCtx, histSnapshot, screenObs, actionFeedback);
+                        lastPlan = plan;
+                        finalLang = plan.lang;
+                        if (plan.fromAi) {
+                            appendStep(stepsLog, plan.modelBadge.isEmpty() ? (plan.usedTier2 ? "Smart AI" : "Fast AI") : plan.modelBadge);
                             setAiStepStatus(stepsLog.toString());
-                            if (overlayReady) api.showAiOverlay(label);
-                            continue;
+                            if (overlayReady) api.showAiOverlay(plan.modelBadge.isEmpty() ? "Running…" : plan.modelBadge);
                         }
-                        if (out.hadFailure && !out.actionTrace.isEmpty()) {
-                            screenObs = null;
-                            actionFeedback = out.actionTrace;
-                            appendStep(stepsLog, "Retrying…");
-                            setAiStepStatus(stepsLog.toString());
-                            if (overlayReady) api.showAiOverlay("Retrying…");
-                            continue;
+                        ExecOutcome out = executeAiActions(plan, stepsLog, aiCfg.isReady() ? "1" : "", uiUnreadable);
+                        lastHadFailure = out.hadFailure;
+                        if (out.screenUnreadable) uiUnreadable = true;
+                        if (!out.actionTrace.isEmpty()) {
+                            if (fullTrace.length() > 0) fullTrace.append(", ");
+                            fullTrace.append(out.actionTrace);
+                        }
+                        finalReply = out.reply;
+                        if (loop < 2 && aiCfg.isReady()) {
+                            if (out.nextScreenObs != null) {
+                                screenObs = out.nextScreenObs;
+                                actionFeedback = out.actionTrace.isEmpty() ? null : out.actionTrace;
+                                String label = out.screenUnreadable ? "Using playbook…" : "Reading TV screen…";
+                                appendStep(stepsLog, label);
+                                setAiStepStatus(stepsLog.toString());
+                                if (overlayReady) api.showAiOverlay(label);
+                                continue;
+                            }
+                            if (out.hadFailure && !out.actionTrace.isEmpty()) {
+                                screenObs = null;
+                                actionFeedback = out.actionTrace;
+                                appendStep(stepsLog, "Retrying…");
+                                setAiStepStatus(stepsLog.toString());
+                                if (overlayReady) api.showAiOverlay("Retrying…");
+                                continue;
+                            }
+                        }
+                        completedOnLoop0 = (loop == 0);
+                        break;
+                    }
+
+                    // Candidate recording / 3-hit promotion (single-turn verified AI success only)
+                    if (learnedStore != null && completedOnLoop0 && lastPlan != null
+                            && lastPlan.fromAi && lastPlan.error == null
+                            && !lastHadFailure && !fullTrace.toString().contains("-> err")) {
+                        boolean openAppOk = true;
+                        if (lastPlan.actions != null && lastPlan.actions.length() == 1) {
+                            JSONObject a0 = lastPlan.actions.optJSONObject(0);
+                            if (a0 != null && "open_app".equals(a0.optString("type", ""))) {
+                                String targetPkg = a0.optString("app", "").trim();
+                                try { Thread.sleep(400); } catch (InterruptedException ignored) {}
+                                refreshLiveStateForAi();
+                                openAppOk = (!targetPkg.isEmpty()
+                                        && (targetPkg.equalsIgnoreCase(currentFgPkg) || isAppRunningOnTv(targetPkg)));
+                            }
+                        }
+                        boolean promoted = learnedStore.observeVerifiedSuccess(
+                                effectiveText, 0, lastPlan, false, fullTrace.toString(),
+                                finalReply, appPkgs, inputNames, hasFwInstalled, openAppOk);
+                        if (promoted) {
+                            main.post(this::refreshLearnedCardSub);
                         }
                     }
-                    break;
                 }
+
                 if (lastPlan != null && lastPlan.error == null) {
-                    appendAiHistory(text, finalReply, fullTrace.toString());
+                    appendAiHistory(effectiveText, finalReply, fullTrace.toString());
                 }
                 final String replyToShow = finalReply;
                 final String langToSpeak = finalLang;
                 main.post(() -> {
+                    if (destroyed || isFinishing() || isDestroyed()) return;
                     if (aiOrb != null) aiOrb.setState(VoiceOrbView.DONE);
                     long remBurst = wakeBurstUntilMs - SystemClock.elapsedRealtime();
                     if (aiAura != null) {

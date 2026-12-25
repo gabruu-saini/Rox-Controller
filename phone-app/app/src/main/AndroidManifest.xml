@@ -41,8 +41,8 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-            <!-- Share YouTube links directly from YouTube / browser onto the TV -->
-            <intent-filter>
+            <!-- Share YouTube & web links directly from any app onto the TV -->
+            <intent-filter android:label="Open on TV (Rox)">
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="text/plain" />

@@ -27,10 +27,23 @@ final class WakeWordEngine {
     }
 
     private static final String TAG = "RoxWake";
-    private static final Pattern WAKE_PATTERN = Pattern.compile(
-            "\\b(?:(?:hey|oye|oy|hi|ok|okay|aye|oi|hei|oh|eh|hello|hay|ae|he)\\s+(?:rox|rocks|roks|roxy|roxie|roxx|rax|rux|brox|roksie|rock|rocs|rochs|roxz|roxas|racks|roxs|roxen|roxin)|heyrox|oyerox|hirox|oyrox|herox|arox)\\b[,\\s]*(.*)$",
+    private static final String WAKE_ALTERNATION =
+            "(?:(?:hey|oye|oy|hi|ok|okay|aye|oi|hei|oh|eh|hello|hay|ae|he)\\s+"
+                    + "(?:rox|rocks|roks|roxy|roxie|roxx|rax|rux|brox|roksie|rock|rocs|rochs|roxz|roxas|racks|roxs|roxen|roxin)"
+                    + "|heyrox|oyerox|hirox|oyrox|herox|arox)";
+    static final Pattern WAKE_PATTERN = Pattern.compile(
+            "\\b" + WAKE_ALTERNATION + "\\b[,\\s]*(.*)$",
             Pattern.CASE_INSENSITIVE
     );
+    static final Pattern LEADING_WAKE_PATTERN = Pattern.compile(
+            "^\\s*" + WAKE_ALTERNATION + "\\b[,\\s]*",
+            Pattern.CASE_INSENSITIVE
+    );
+
+    static String stripLeadingWakeWord(String raw) {
+        if (raw == null) return "";
+        return LEADING_WAKE_PATTERN.matcher(raw).replaceFirst("").trim();
+    }
 
     private final Context ctx;
     private final Listener listener;
