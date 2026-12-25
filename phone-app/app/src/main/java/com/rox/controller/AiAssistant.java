@@ -200,6 +200,20 @@ final class AiAssistant {
         }
     }
 
+    static final class TestResult {
+        final boolean ok;
+        final long latencyMs;
+        final String model;
+        final String error;
+
+        TestResult(boolean ok, long latencyMs, String model, String error) {
+            this.ok = ok;
+            this.latencyMs = Math.max(0L, latencyMs);
+            this.model = model == null ? "" : model;
+            this.error = error == null ? "" : error;
+        }
+    }
+
     static final class RawResult {
         final boolean ok;
         final String text;
@@ -340,6 +354,70 @@ final class AiAssistant {
             default:
                 return callGemini(cfg.apiKey, cfg.customModel, systemPrompt, history, userMsg, smart);
         }
+    }
+
+    static TestResult testConnection(Config cfg) {
+        if (cfg == null || PROV_NONE.equals(cfg.provider)) {
+            return new TestResult(false, 0L, "", "No AI provider selected (Offline mode).");
+        }
+        ProviderMeta meta = metaFor(cfg.provider);
+        if (meta.needsKey && cfg.apiKey.isEmpty()) {
+            return new TestResult(false, 0L, "", "Add an API key for " + meta.label + " first.");
+        }
+        if (meta.isLocal) {
+            String u = cfg.localUrl == null ? "" : cfg.localUrl.trim().toLowerCase(Locale.US);
+            if (!u.startsWith("http://") && !u.startsWith("https://")) {
+                return new TestResult(false, 0L, "", "Local AI URL must start with http:// or https://");
+            }
+        }
+        String sys = "Reply with OK only.";
+        String usr = "Reply OK";
+        int maxTokens = 16;
+        int timeoutMs = 8000;
+        String usedModel = pickModel(cfg.customModel, meta.defaultModelFast);
+        long t0 = System.nanoTime();
+        RawResult res;
+        switch (cfg.provider) {
+            case PROV_OPENAI:
+                res = callOpenAiCompatRaw("https://api.openai.com/v1/chat/completions",
+                        cfg.apiKey, usedModel, sys, null, usr, meta.shortLabel,
+                        false, false, false, maxTokens, timeoutMs);
+                break;
+            case PROV_GROQ:
+                res = callOpenAiCompatRaw("https://api.groq.com/openai/v1/chat/completions",
+                        cfg.apiKey, usedModel, sys, null, usr, meta.shortLabel,
+                        false, false, false, maxTokens, timeoutMs);
+                break;
+            case PROV_OPENROUTER:
+                res = callOpenAiCompatRaw("https://openrouter.ai/api/v1/chat/completions",
+                        cfg.apiKey, usedModel, sys, null, usr, meta.shortLabel,
+                        true, false, false, maxTokens, timeoutMs);
+                break;
+            case PROV_OLLAMA:
+                res = callOpenAiCompatRaw(normalizeLocalEndpoint(cfg.localUrl),
+                        cfg.apiKey, usedModel, sys, null, usr, "Local AI",
+                        false, false, false, maxTokens, timeoutMs);
+                break;
+            case PROV_ANTHROPIC:
+                res = callAnthropicRaw(cfg.apiKey, usedModel, sys, null, usr, false, maxTokens, timeoutMs, false);
+                break;
+            case PROV_GEMINI:
+            default: {
+                String[] chain = geminiModelChain(cfg.customModel, false);
+                usedModel = chain[0];
+                res = callGeminiPlainText(cfg.apiKey, cfg.customModel, sys, usr, maxTokens, timeoutMs);
+                if (res.ok && res.providerBadge != null && !res.providerBadge.isEmpty()) {
+                    usedModel = res.providerBadge;
+                }
+                break;
+            }
+        }
+        long elapsedMs = Math.max(0L, (System.nanoTime() - t0) / 1_000_000L);
+        if (res.ok && !res.text.trim().isEmpty()) {
+            return new TestResult(true, elapsedMs, usedModel, "");
+        }
+        String err = (res.error != null && !res.error.trim().isEmpty()) ? res.error.trim() : "Empty response";
+        return new TestResult(false, elapsedMs, usedModel, err);
     }
 
     static RawResult callJsonPrompt(Config cfg, String systemPrompt, String userPrompt,
@@ -1034,8 +1112,32 @@ final class AiAssistant {
         }
     }
 
+    private static RawResult callGeminiPlainText(String apiKey, String customModel, String systemPrompt,
+                                                 String userMsg, int maxTokens, int readTimeoutMs) {
+        byte[] body = buildGeminiBody(systemPrompt, null, userMsg, maxTokens, false, false);
+        if (body == null) {
+            return new RawResult(false, "", "", "build_error");
+        }
+        String[] chain = geminiModelChain(customModel, false);
+        String lastErr = "AI unavailable";
+        for (String model : chain) {
+            RawResult res = postGeminiOnce(apiKey, model, body, model, readTimeoutMs);
+            if (res.ok && !res.text.trim().isEmpty()) return res;
+            lastErr = res.error != null ? res.error : lastErr;
+            if ("HTTP 400".equals(res.error) || "HTTP 401".equals(res.error) || "HTTP 403".equals(res.error)) {
+                return new RawResult(false, "", model, lastErr);
+            }
+        }
+        return new RawResult(false, "", chain[0], lastErr);
+    }
+
     private static byte[] buildGeminiBody(String systemPrompt, JSONArray history, String userMsg,
                                           int maxTokens, boolean withSchema) {
+        return buildGeminiBody(systemPrompt, history, userMsg, maxTokens, withSchema, true);
+    }
+
+    private static byte[] buildGeminiBody(String systemPrompt, JSONArray history, String userMsg,
+                                          int maxTokens, boolean withSchema, boolean jsonMode) {
         try {
             JSONArray contents = new JSONArray();
             if (history != null) {
@@ -1045,12 +1147,14 @@ final class AiAssistant {
             contents.put(new JSONObject().put("role", "user")
                     .put("parts", new JSONArray().put(new JSONObject().put("text", userMsg))));
             JSONObject genCfg = new JSONObject()
-                    .put("responseMimeType", "application/json")
                     .put("temperature", 0.15)
                     .put("maxOutputTokens", maxTokens);
-            if (withSchema) {
-                JSONObject schema = buildGeminiActionSchema();
-                if (schema != null) genCfg.put("responseSchema", schema);
+            if (jsonMode) {
+                genCfg.put("responseMimeType", "application/json");
+                if (withSchema) {
+                    JSONObject schema = buildGeminiActionSchema();
+                    if (schema != null) genCfg.put("responseSchema", schema);
+                }
             }
             JSONObject payload = new JSONObject();
             payload.put("systemInstruction", new JSONObject().put("parts",

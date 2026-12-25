@@ -1629,7 +1629,7 @@ public final class TvProvisioner {
                     File apk = downloadLatestMrowserApk(dlDir, listener);
                     try {
                         emitLog(listener, "Installing mrowser on TV…");
-                        adb.installApk(apk);
+                        installApkWithReconnectCheck(adb, TvPersonalizePlan.MROWSER_PKG, apk, listener);
                         newlyInstalled.add(TvPersonalizePlan.MROWSER_PKG);
                         installed = true;
                         emitLog(listener, "Installed net.mrowser.");
@@ -1670,7 +1670,7 @@ public final class TvProvisioner {
                             MAX_OPTIONAL_APK_BYTES, "Kodi", false, listener);
                     try {
                         emitLog(listener, "Installing Kodi on TV (this may take a minute)…");
-                        adb.installApk(apk);
+                        installApkWithReconnectCheck(adb, TvPersonalizePlan.KODI_PKG, apk, listener);
                         newlyInstalled.add(TvPersonalizePlan.KODI_PKG);
                         installed = true;
                         emitLog(listener, "Installed org.xbmc.kodi.");
@@ -1833,6 +1833,51 @@ public final class TvProvisioner {
         emitLog(listener, allFiles
                 ? "Granted Kodi file/storage access (MANAGE_EXTERNAL_STORAGE)."
                 : "Granted best-effort Kodi storage permissions.");
+    }
+
+    static boolean isRecoverableInstallDrop(Throwable e) {
+        Throwable cur = e;
+        int depth = 0;
+        while (cur != null && depth < 6) {
+            if (cur instanceof java.io.EOFException || cur instanceof java.net.SocketTimeoutException) {
+                return true;
+            }
+            String msg = cur.getMessage();
+            if (msg != null) {
+                String lower = msg.toLowerCase(Locale.US);
+                if (lower.contains("eof") || lower.contains("timeout") || lower.contains("timed out")
+                        || lower.contains("connection dropped") || lower.contains("connection reset")
+                        || lower.contains("broken pipe") || lower.contains("closed")) {
+                    return true;
+                }
+            }
+            cur = cur.getCause();
+            depth++;
+        }
+        return false;
+    }
+
+    private void installApkWithReconnectCheck(AdbTransport adb, String pkg, File apk, ProgressListener listener)
+            throws IOException {
+        try {
+            adb.installApk(apk);
+        } catch (IOException e) {
+            if (!isRecoverableInstallDrop(e)) {
+                throw e;
+            }
+            emitLog(listener, "ADB connection interrupted during " + pkg
+                    + " install (e.g. Play Protect prompt) — reconnecting to check status…");
+            try {
+                adb.connect(5_000, 15_000);
+                if (isPackageInstalled(adb, pkg)) {
+                    emitLog(listener, "Recovered after reconnect — " + pkg + " is installed.");
+                    return;
+                }
+            } catch (Exception reconErr) {
+                emitLog(listener, "Reconnect check failed: " + safeMsg(reconErr));
+            }
+            throw e;
+        }
     }
 
     private static boolean grantBestEffort(AdbTransport adb, String cmd) {

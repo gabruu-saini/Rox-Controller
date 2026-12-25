@@ -342,4 +342,74 @@ public class AiAssistantTest {
         assertEquals(AppPlaybookStore.MAX_HINT_CHARS,
                 AppPlaybookStore.hintFor("com.example.big", "hi", bigMap).length());
     }
+
+    @Test
+    public void testDynamicQuickChipsAndNoHardcodedPersonalStrings() throws Exception {
+        JSONArray richApps = new JSONArray()
+                .put(new JSONObject().put("pkg", "com.google.android.youtube.tv").put("label", "YouTube"))
+                .put(new JSONObject().put("pkg", "com.spotify.tv.android").put("label", "Spotify"))
+                .put(new JSONObject().put("pkg", "net.mrowser").put("label", "mrowser"))
+                .put(new JSONObject().put("pkg", "org.xbmc.kodi").put("label", "Kodi"));
+        List<String> richChips = MainActivity.buildQuickChips(richApps, true, true);
+        assertTrue(richChips.contains("Open YouTube"));
+        assertTrue(richChips.contains("Open Spotify"));
+        assertTrue(richChips.contains("Open browser"));
+        assertTrue(richChips.contains("Open file explorer"));
+        assertTrue(richChips.contains("Check TV RAM"));
+        assertTrue(richChips.size() <= 7);
+
+        // Minimal stock TV: falls back to universal commands with zero personal artist/channel strings
+        List<String> minChips = MainActivity.buildQuickChips(new JSONArray(), false, false);
+        assertTrue(minChips.contains("Check TV RAM"));
+        assertTrue(minChips.contains("Turn volume up"));
+        assertTrue(minChips.contains("Movie mode"));
+        assertTrue(minChips.contains("Sleep in 30 min"));
+        for (List<String> list : Arrays.asList(richChips, minChips)) {
+            for (String chip : list) {
+                String lower = chip.toLowerCase(java.util.Locale.US);
+                assertFalse(lower.contains("cheema"));
+                assertFalse(lower.contains("tutor"));
+                assertFalse(lower.contains("punjabi 101"));
+                assertFalse(lower.contains("pogo"));
+            }
+        }
+    }
+
+    @Test
+    public void testConnectionValidationRejectsEmptyOrInvalidConfigs() {
+        AiAssistant.TestResult rNull = AiAssistant.testConnection(null);
+        assertFalse(rNull.ok);
+        assertFalse(rNull.error.isEmpty());
+
+        AiAssistant.TestResult rNone = AiAssistant.testConnection(
+                new AiAssistant.Config(AiAssistant.PROV_NONE, "", "", ""));
+        assertFalse(rNone.ok);
+        assertTrue(rNone.error.toLowerCase(java.util.Locale.US).contains("offline"));
+
+        AiAssistant.TestResult rEmptyKey = AiAssistant.testConnection(
+                new AiAssistant.Config(AiAssistant.PROV_GEMINI, "", "", ""));
+        assertFalse(rEmptyKey.ok);
+        assertTrue(rEmptyKey.error.toLowerCase(java.util.Locale.US).contains("api key"));
+
+        AiAssistant.TestResult rBadUrl = AiAssistant.testConnection(
+                new AiAssistant.Config(AiAssistant.PROV_OLLAMA, "", "", "ftp://127.0.0.1:9"));
+        assertFalse(rBadUrl.ok);
+        assertTrue(rBadUrl.error.contains("http"));
+
+        // Unreachable local server fails cleanly with non-empty error
+        AiAssistant.TestResult rDeadLocal = AiAssistant.testConnection(
+                new AiAssistant.Config(AiAssistant.PROV_OLLAMA, "", "qwen2.5:7b", "http://127.0.0.1:1/v1/chat/completions"));
+        assertFalse(rDeadLocal.ok);
+        assertFalse(rDeadLocal.error.isEmpty());
+    }
+
+    @Test
+    public void testRecoverableInstallDropDetection() {
+        assertTrue(TvProvisioner.isRecoverableInstallDrop(new java.io.EOFException("eof")));
+        assertTrue(TvProvisioner.isRecoverableInstallDrop(new java.net.SocketTimeoutException("timeout")));
+        assertTrue(TvProvisioner.isRecoverableInstallDrop(
+                new java.io.IOException("ADB connection dropped during APK install")));
+        assertFalse(TvProvisioner.isRecoverableInstallDrop(
+                new java.io.IOException("INSTALL_FAILED_INSUFFICIENT_STORAGE")));
+    }
 }

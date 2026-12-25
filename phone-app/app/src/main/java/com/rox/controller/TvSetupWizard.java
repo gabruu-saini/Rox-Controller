@@ -2076,7 +2076,7 @@ final class TvSetupWizard {
 
             String mrowserSub = plan.mrowserAlreadyInstalled
                     ? "Already installed — will configure as default browser"
-                    : "Downloads latest official APK (~5 MB) and sets as default browser";
+                    : "Downloads latest official APK (~5 MB) and sets as default browser. If Play Protect prompts on TV, choose Install anyway.";
             makeSwitchRow(optAppsCard, "Install mrowser — Default TV Browser", mrowserSub,
                     plan.installMrowser, checked -> plan.installMrowser = checked);
 

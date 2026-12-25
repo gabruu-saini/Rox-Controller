@@ -181,6 +181,9 @@ public final class MainActivity extends Activity {
     private SpeechRecognizer inlineSr;
     private final JSONArray aiHistory = new JSONArray();
     private TextView aiStatusText;
+    private TextView aiTestStatusText;
+    private TextView aiTestKeyBtn;
+    private TextView aiClearKeyBtn;
     private TextView aiProviderBtn;
     private EditText aiKeyInput;
     private EditText aiLocalUrlInput;
@@ -1975,12 +1978,12 @@ public final class MainActivity extends Activity {
             AiAssistant.ProviderMeta meta = AiAssistant.metaFor(aiProvider);
             SharedPreferences.Editor ed = prefs.edit();
             String k = aiKeyInput.getText().toString().trim();
-            if (!AiAssistant.PROV_NONE.equals(aiProvider)) {
-                if (k.isEmpty()) ed.remove("ai_key_" + aiProvider);
-                else ed.putString("ai_key_" + aiProvider, k);
+            boolean hadSavedKey = !prefs.getString("ai_key_" + aiProvider, "").isEmpty()
+                    || (AiAssistant.PROV_GEMINI.equals(aiProvider) && !prefs.getString("gemini_key", "").isEmpty());
+            if (!AiAssistant.PROV_NONE.equals(aiProvider) && !k.isEmpty()) {
+                ed.putString("ai_key_" + aiProvider, k);
                 if (AiAssistant.PROV_GEMINI.equals(aiProvider)) {
-                    if (k.isEmpty()) ed.remove("gemini_key");
-                    else ed.putString("gemini_key", k);
+                    ed.putString("gemini_key", k);
                 }
             }
             String m = aiModelInput.getText().toString().trim();
@@ -1993,14 +1996,43 @@ public final class MainActivity extends Activity {
             }
             ed.apply();
             aiKeyInput.setText("");
+            if (aiTestStatusText != null) aiTestStatusText.setVisibility(View.GONE);
             refreshAiSettingsUi();
             UiKit.haptic(this, hapticsEnabled, true);
-            toast(meta.label + " settings saved");
+            toast(k.isEmpty() && hadSavedKey
+                    ? (meta.label + " settings saved (existing key kept)")
+                    : (meta.label + " settings saved"));
         });
         LinearLayout.LayoutParams skLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(42));
         skLp.leftMargin = dp(8);
         keyRow.addView(saveKey, skLp);
         aiCard.addView(keyRow);
+
+        // Test Key / Clear Key action row
+        LinearLayout aiKeyActionRow = new LinearLayout(this);
+        aiKeyActionRow.setOrientation(LinearLayout.HORIZONTAL);
+        aiKeyActionRow.setPadding(0, dp(8), 0, 0);
+
+        aiTestKeyBtn = pillButton("Test Key", colors.surfaceHigh, colors.onSurface, 13, 8);
+        aiTestKeyBtn.setGravity(Gravity.CENTER);
+        aiTestKeyBtn.setOnClickListener(v -> runAiKeyTest());
+        LinearLayout.LayoutParams tkLp = new LinearLayout.LayoutParams(0, dp(38), 1f);
+        aiKeyActionRow.addView(aiTestKeyBtn, tkLp);
+
+        aiClearKeyBtn = pillButton("Clear Key", colors.errorContainer, colors.error, 13, 8);
+        aiClearKeyBtn.setGravity(Gravity.CENTER);
+        aiClearKeyBtn.setOnClickListener(v -> confirmClearAiKey());
+        LinearLayout.LayoutParams ckLp = new LinearLayout.LayoutParams(0, dp(38), 1f);
+        ckLp.leftMargin = dp(8);
+        aiKeyActionRow.addView(aiClearKeyBtn, ckLp);
+        aiCard.addView(aiKeyActionRow);
+
+        aiTestStatusText = new TextView(this);
+        aiTestStatusText.setTextSize(12f);
+        aiTestStatusText.setTypeface(UiKit.sansMedium());
+        aiTestStatusText.setPadding(dp(4), dp(6), dp(4), 0);
+        aiTestStatusText.setVisibility(View.GONE);
+        aiCard.addView(aiTestStatusText);
 
         refreshAiSettingsUi();
 
@@ -4974,9 +5006,76 @@ public final class MainActivity extends Activity {
         if (aiKeyInput != null) {
             boolean showKey = !AiAssistant.PROV_NONE.equals(aiProvider);
             ((View) aiKeyInput.getParent()).setVisibility(showKey ? View.VISIBLE : View.GONE);
-            aiKeyInput.setHint(cfg.apiKey.isEmpty() ? meta.keyHint : "Key saved (paste to replace)");
+            aiKeyInput.setHint(cfg.apiKey.isEmpty() ? meta.keyHint : "Key saved (leave blank to keep)");
+        }
+        if (aiTestKeyBtn != null) {
+            boolean showTest = !AiAssistant.PROV_NONE.equals(aiProvider);
+            ((View) aiTestKeyBtn.getParent()).setVisibility(showTest ? View.VISIBLE : View.GONE);
+            aiTestKeyBtn.setEnabled(cfg.isReady());
+            aiTestKeyBtn.setAlpha(cfg.isReady() ? 1f : 0.45f);
+        }
+        if (aiClearKeyBtn != null) {
+            boolean hasStoredKey = !cfg.apiKey.isEmpty();
+            aiClearKeyBtn.setVisibility(meta.needsKey ? View.VISIBLE : View.GONE);
+            aiClearKeyBtn.setEnabled(hasStoredKey);
+            aiClearKeyBtn.setAlpha(hasStoredKey ? 1f : 0.45f);
         }
         updateAiStatusLabel();
+    }
+
+    private void runAiKeyTest() {
+        final AiAssistant.Config cfg = currentAiConfig();
+        if (aiTestKeyBtn != null) {
+            aiTestKeyBtn.setEnabled(false);
+            aiTestKeyBtn.setText("Testing…");
+        }
+        if (aiTestStatusText != null) {
+            aiTestStatusText.setText("Checking " + AiAssistant.metaFor(cfg.provider).label + "…");
+            aiTestStatusText.setTextColor(colors.onSurfaceVariant);
+            aiTestStatusText.setVisibility(View.VISIBLE);
+        }
+        netPool.execute(() -> {
+            final AiAssistant.TestResult res = AiAssistant.testConnection(cfg);
+            main.post(() -> {
+                if (aiTestKeyBtn != null) {
+                    aiTestKeyBtn.setText("Test Key");
+                    aiTestKeyBtn.setEnabled(currentAiConfig().isReady());
+                }
+                if (aiTestStatusText != null) {
+                    if (res.ok) {
+                        String modelLbl = res.model.isEmpty() ? AiAssistant.metaFor(cfg.provider).shortLabel : res.model;
+                        aiTestStatusText.setText("Connected ✓ · " + modelLbl + " (" + res.latencyMs + " ms)");
+                        aiTestStatusText.setTextColor(colors.green);
+                    } else {
+                        aiTestStatusText.setText("Test failed · " + res.error);
+                        aiTestStatusText.setTextColor(colors.error);
+                    }
+                    aiTestStatusText.setVisibility(View.VISIBLE);
+                }
+            });
+        });
+    }
+
+    private void confirmClearAiKey() {
+        final AiAssistant.ProviderMeta meta = AiAssistant.metaFor(aiProvider);
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Clear " + meta.label + " key?")
+                .setMessage("Removes the stored API key for " + meta.label + " from this phone.")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Clear Key", (d, w) -> {
+                    SharedPreferences.Editor ed = prefs.edit().remove("ai_key_" + aiProvider);
+                    if (AiAssistant.PROV_GEMINI.equals(aiProvider)) {
+                        ed.remove("gemini_key");
+                    }
+                    ed.apply();
+                    if (aiKeyInput != null) aiKeyInput.setText("");
+                    if (aiTestStatusText != null) {
+                        aiTestStatusText.setVisibility(View.GONE);
+                    }
+                    refreshAiSettingsUi();
+                    toast(meta.label + " key cleared");
+                })
+                .show();
     }
 
     private void showAiProviderDialog() {
@@ -5340,7 +5439,7 @@ public final class MainActivity extends Activity {
         hsv.setHorizontalScrollBarEnabled(false);
         LinearLayout chips = new LinearLayout(this);
         chips.setOrientation(LinearLayout.HORIZONTAL);
-        for (String ex : new String[]{"Play Tutor by Cheema Y on Spotify", "Play Punjabi 101 playlist", "Next song", "Play Pogo on Fastway", "Movie mode", "Sleep in 30 min", "CCTV"}) {
+        for (String ex : buildQuickChips(cachedApps, hasFastwayInstalled(), hasCctvInput())) {
             TextView tv = pillButton(ex, colors.surfaceHigh, colors.onSurface, 13, 8);
             tv.setTextSize(12.5f);
             tv.setOnClickListener(v -> runAiCommand(ex));
@@ -5591,6 +5690,50 @@ public final class MainActivity extends Activity {
         String hint = AppPlaybookStore.hintFor(this, fgPkg, userText);
         return new AiAssistant.TvContext(apps, inputs, hasFastway, fwOpen, spOpen,
                 stateSummary, tvScreenWidth, tvScreenHeight, hint);
+    }
+
+    private boolean hasCctvInput() {
+        if (cachedInputs == null) return false;
+        for (int i = 0; i < cachedInputs.length(); i++) {
+            JSONObject o = cachedInputs.optJSONObject(i);
+            if (o == null) continue;
+            String lbl = o.optString("label", "").toLowerCase(Locale.US);
+            if (lbl.contains("cctv") || lbl.contains("nvr") || lbl.contains("camera")) return true;
+        }
+        return false;
+    }
+
+    static List<String> buildQuickChips(JSONArray apps, boolean hasFastway, boolean hasCctv) {
+        List<String> chips = new ArrayList<>();
+        boolean hasYt = false, hasSpotify = false, hasPrime = false, hasPlex = false, hasBrowser = false, hasKodi = false;
+        if (apps != null) {
+            for (int i = 0; i < apps.length(); i++) {
+                JSONObject o = apps.optJSONObject(i);
+                if (o == null) continue;
+                String pkg = o.optString("pkg", "").toLowerCase(Locale.US);
+                String lbl = o.optString("label", "").toLowerCase(Locale.US);
+                if ("com.google.android.youtube.tv".equals(pkg) || lbl.equals("youtube")) hasYt = true;
+                if ("com.spotify.tv.android".equals(pkg) || lbl.contains("spotify")) hasSpotify = true;
+                if ("com.amazon.amazonvideo.livingroom".equals(pkg) || lbl.contains("prime")) hasPrime = true;
+                if ("com.plexapp.android".equals(pkg) || lbl.equals("plex")) hasPlex = true;
+                if ("net.mrowser".equals(pkg) || lbl.contains("mrowser") || lbl.contains("browser")) hasBrowser = true;
+                if ("org.xbmc.kodi".equals(pkg) || lbl.equals("kodi")) hasKodi = true;
+            }
+        }
+        if (hasYt) chips.add("Open YouTube");
+        if (hasSpotify) chips.add("Open Spotify");
+        if (hasPrime) chips.add("Open Prime Video");
+        if (hasPlex) chips.add("Open Plex");
+        if (hasBrowser) chips.add("Open browser");
+        if (hasKodi) chips.add("Open file explorer");
+        if (hasFastway && chips.size() < 6) chips.add("Next channel");
+        if (hasCctv && chips.size() < 6) chips.add("CCTV");
+        String[] fallbacks = {"Check TV RAM", "Turn volume up", "Movie mode", "Sleep in 30 min"};
+        for (String fb : fallbacks) {
+            if (chips.size() >= 7) break;
+            if (!chips.contains(fb)) chips.add(fb);
+        }
+        return chips.size() > 7 ? chips.subList(0, 7) : chips;
     }
 
     private boolean hasFastwayInstalled() {
