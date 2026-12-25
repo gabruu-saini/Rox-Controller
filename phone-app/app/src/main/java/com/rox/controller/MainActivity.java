@@ -219,6 +219,8 @@ public final class MainActivity extends Activity {
     private String lastNowApp = "";
     private boolean nowBuffering;
     private long sleepTimerEndMs;
+    private int tvScreenWidth = 1280;
+    private int tvScreenHeight = 720;
 
     private TrackpadView trackpadView;
     private DpadView dpadView;
@@ -5563,7 +5565,8 @@ public final class MainActivity extends Activity {
         AiAssistant.appendHistoryEntry(aiHistory, userText, replyText, actionTrace);
     }
 
-    private AiAssistant.TvContext buildTvContext(String stateSummary, boolean hasFastway, boolean fwOpen, boolean spOpen) {
+    private AiAssistant.TvContext buildTvContext(String stateSummary, boolean hasFastway, boolean fwOpen,
+                                                 boolean spOpen, String fgPkg, String userText) {
         List<AiAssistant.AppRef> apps = new ArrayList<>();
         if (cachedApps != null) {
             for (int i = 0; i < cachedApps.length() && apps.size() < 30; i++) {
@@ -5585,7 +5588,9 @@ public final class MainActivity extends Activity {
                 if (!label.isEmpty()) inputs.add(label);
             }
         }
-        return new AiAssistant.TvContext(apps, inputs, hasFastway, fwOpen, spOpen, stateSummary);
+        String hint = AppPlaybookStore.hintFor(this, fgPkg, userText);
+        return new AiAssistant.TvContext(apps, inputs, hasFastway, fwOpen, spOpen,
+                stateSummary, tvScreenWidth, tvScreenHeight, hint);
     }
 
     private boolean hasFastwayInstalled() {
@@ -5701,7 +5706,7 @@ public final class MainActivity extends Activity {
                 String fgSnapshot = currentFgPkg == null ? "" : currentFgPkg;
                 boolean spSnapshot = fgSnapshot.toLowerCase(Locale.US).contains("spotify");
                 String stateSummary = formatLiveStateSummary(fwSnapshot, spSnapshot, fgSnapshot);
-                AiAssistant.TvContext tvCtx = buildTvContext(stateSummary, hasFwInstalled, fwSnapshot, spSnapshot);
+                AiAssistant.TvContext tvCtx = buildTvContext(stateSummary, hasFwInstalled, fwSnapshot, spSnapshot, fgSnapshot, text);
 
                 AiAssistant.Plan plan = AiAssistant.plan(text, aiCfg, refs, tvCtx, histSnapshot, screenObs, actionFeedback);
                 lastPlan = plan;
@@ -5799,21 +5804,63 @@ public final class MainActivity extends Activity {
         trace.append(']');
     }
 
-    private static String compactUiObs(JSONObject json) {
+    static String compactUiObs(JSONObject json) {
         if (json == null) return "{\"secure\":true,\"nodes\":[]}";
+        int w = json.optInt("width", 0);
+        int h = json.optInt("height", 0);
         if (json.optBoolean("secure", false)) {
-            return "{\"pkg\":\"" + json.optString("pkg") + "\",\"secure\":true,\"nodes\":[]}";
+            try {
+                JSONObject out = new JSONObject()
+                        .put("pkg", json.optString("pkg"))
+                        .put("secure", true)
+                        .put("nodes", new JSONArray());
+                if (w > 0 && h > 0) out.put("width", w).put("height", h);
+                return out.toString();
+            } catch (Exception e) {
+                return "{\"pkg\":\"" + json.optString("pkg") + "\",\"secure\":true,\"nodes\":[]}";
+            }
         }
         JSONArray src = json.optJSONArray("nodes");
         JSONArray slim = new JSONArray();
         if (src != null) {
-            for (int i = 0; i < Math.min(35, src.length()); i++) slim.put(src.optJSONObject(i));
+            for (int i = 0; i < Math.min(45, src.length()); i++) {
+                JSONObject n = src.optJSONObject(i);
+                if (n == null) continue;
+                try {
+                    JSONObject item = new JSONObject();
+                    String t = n.optString("t", "");
+                    String d = n.optString("d", "");
+                    String id = n.optString("id", "");
+                    if (!t.isEmpty()) item.put("t", t);
+                    if (!d.isEmpty()) item.put("d", d);
+                    if (!id.isEmpty()) item.put("id", id);
+                    item.put("x", n.optInt("x", 0)).put("y", n.optInt("y", 0));
+                    if (n.optBoolean("c", false)) item.put("c", true);
+                    if (n.optBoolean("f", false)) item.put("f", true);
+                    slim.put(item);
+                } catch (Exception ignored) {
+                }
+            }
         }
         try {
-            return new JSONObject().put("pkg", json.optString("pkg")).put("nodes", slim).toString();
+            JSONObject out = new JSONObject().put("pkg", json.optString("pkg")).put("nodes", slim);
+            if (w > 0 && h > 0) out.put("width", w).put("height", h);
+            return out.toString();
         } catch (Exception e) {
             return "{\"nodes\":[]}";
         }
+    }
+
+    private void cacheTvScreenSize(JSONObject uiJson) {
+        if (uiJson == null) return;
+        int w = uiJson.optInt("width", 0);
+        int h = uiJson.optInt("height", 0);
+        if (w > 0 && h > 0) {
+            tvScreenWidth = w;
+            tvScreenHeight = h;
+        }
+        String uiPkg = uiJson.optString("pkg", "").trim();
+        if (!uiPkg.isEmpty()) currentFgPkg = uiPkg;
     }
 
     private static JSONObject findBestTrackNode(JSONObject uiJson, String query) {
@@ -6081,6 +6128,9 @@ public final class MainActivity extends Activity {
                             // Warm Spotify renders search results in ~3s; cold launch takes ~10-15s on 1 GB TVs.
                             Thread.sleep(wasRunning ? 3000L : 10000L);
                             TvApi.ApiResponse ui = api.uiDump();
+                            if (ui.isOk() && ui.json != null) {
+                                cacheTvScreenSize(ui.json);
+                            }
                             if (ui.isOk() && ui.json != null && !ui.json.optBoolean("secure", false)) {
                                 JSONObject hit = findBestTrackNode(ui.json, sq);
                                 if (hit != null) {
@@ -6181,6 +6231,7 @@ public final class MainActivity extends Activity {
                     case "get_screen": {
                         TvApi.ApiResponse ui = api.uiDump();
                         if (ui.isOk() && ui.json != null) {
+                            cacheTvScreenSize(ui.json);
                             if (ui.json.optBoolean("secure", false)) {
                                 appendActionTrace(trace, "get_screen", false, "secure_screen");
                                 extra.append(" (This TV screen is protected and cannot be read.)");

@@ -231,4 +231,115 @@ public class AiAssistantTest {
         assertFalse(AiAssistant.isTransientHttpCode(403));
         assertFalse(AiAssistant.isTransientHttpCode(404));
     }
+
+    @Test
+    public void testDynamicResolutionAndPlaybookInjectionInPrompt() {
+        AiAssistant.TvContext ctx1080 = new AiAssistant.TvContext(
+                Collections.singletonList(new AiAssistant.AppRef("Play Store", "com.android.vending")),
+                Collections.singletonList("HDMI 1"),
+                false, false, false,
+                "vol=10/50",
+                1920, 1080,
+                "com.android.vending: Search icon is near the top bar.");
+        String prompt = AiAssistant.buildSystemPrompt("find youtube", Collections.emptyList(), ctx1080);
+        assertTrue(prompt.contains("(1920x1080)"));
+        assertFalse(prompt.contains("(1280x720)"));
+        assertTrue(prompt.contains("App hint: com.android.vending: Search icon is near the top bar."));
+
+        AiAssistant.TvContext ctxDefault = new AiAssistant.TvContext(
+                Collections.emptyList(), Collections.emptyList(), false, false, false,
+                "vol=10/50", 0, 0, "");
+        String promptDef = AiAssistant.buildSystemPrompt("hi", Collections.emptyList(), ctxDefault);
+        assertTrue(promptDef.contains("(1280x720)"));
+        assertFalse(promptDef.contains("App hint:"));
+    }
+
+    @Test
+    public void testCompactUiObsPreservesIdAndCapsAt45() throws Exception {
+        JSONArray nodes = new JSONArray();
+        nodes.put(new JSONObject().put("id", "search_orb").put("x", 150).put("y", 90).put("c", true));
+        for (int i = 0; i < 55; i++) {
+            nodes.put(new JSONObject().put("t", "Item " + i).put("x", 100 + i).put("y", 200).put("c", true));
+        }
+        JSONObject raw = new JSONObject()
+                .put("pkg", "com.android.vending")
+                .put("width", 1920)
+                .put("height", 1080)
+                .put("nodes", nodes);
+
+        String compact = MainActivity.compactUiObs(raw);
+        JSONObject parsed = new JSONObject(compact);
+        assertEquals(1920, parsed.getInt("width"));
+        assertEquals(1080, parsed.getInt("height"));
+        JSONArray outNodes = parsed.getJSONArray("nodes");
+        assertEquals(45, outNodes.length());
+        assertEquals("search_orb", outNodes.getJSONObject(0).getString("id"));
+        assertFalse(outNodes.getJSONObject(0).has("t"));
+        assertTrue(outNodes.getJSONObject(0).getBoolean("c"));
+    }
+
+    @Test
+    public void testAppPlaybookStoreForegroundOnlyLookup() {
+        String json = "{\"version\":1,\"playbooks\":{"
+                + "\"com.rox.controller.tv\":{\"aliases\":[\"rox launcher\"],\"hint\":\"Dock row holds pinned apps.\"},"
+                + "\"com.android.vending\":{\"aliases\":[\"play store\",\"google play\"],\"hint\":\"Search icon is top bar.\"}"
+                + "}}";
+        java.util.Map<String, AppPlaybookStore.Entry> map = AppPlaybookStore.parsePlaybooksJson(json);
+        assertEquals(2, map.size());
+
+        // Foreground exact match
+        String fgHint = AppPlaybookStore.hintFor("com.android.vending", "click search", map);
+        assertTrue(fgHint.contains("com.android.vending"));
+
+        // Explicit alias mention in command when on another screen
+        String aliasHint = AppPlaybookStore.hintFor("com.rox.controller.tv", "open something", map);
+        assertTrue(aliasHint.contains("com.rox.controller.tv"));
+        String mentionHint = AppPlaybookStore.hintFor("com.other.app", "open play store", map);
+        assertTrue(mentionHint.contains("com.android.vending"));
+
+        // Unrelated foreground + unrelated command -> empty (zero extra prompt tokens)
+        assertEquals("", AppPlaybookStore.hintFor("com.other.app", "turn volume up", map));
+    }
+
+    @Test
+    public void testAppPlaybookAliasLookupAndLengthCap() throws Exception {
+        java.nio.file.Path asset = java.nio.file.Paths.get("src/main/assets/app_playbooks.json");
+        String raw = new String(java.nio.file.Files.readAllBytes(asset), java.nio.charset.StandardCharsets.UTF_8);
+        java.util.Map<String, AppPlaybookStore.Entry> map = AppPlaybookStore.parsePlaybooksJson(raw);
+        assertEquals(14, map.size());
+
+        // Every formatted hint must stay strictly <= 350 chars
+        for (AppPlaybookStore.Entry e : map.values()) {
+            assertTrue("Hint too long for " + e.pkg + ": " + e.formattedHint.length(),
+                    e.formattedHint.length() <= AppPlaybookStore.MAX_HINT_CHARS);
+        }
+
+        // Alias match in userText overrides Rox Launcher foreground
+        String browserHint = AppPlaybookStore.hintFor("com.rox.controller.tv", "open browser", map);
+        assertTrue(browserHint.startsWith("net.mrowser "));
+        String filesHint = AppPlaybookStore.hintFor("com.rox.controller.tv", "open file explorer", map);
+        assertTrue(filesHint.startsWith("org.xbmc.kodi "));
+        String filesShort = AppPlaybookStore.hintFor("com.rox.controller.tv", "show my files", map);
+        assertTrue(filesShort.startsWith("org.xbmc.kodi "));
+
+        // Word-boundary prevents "profiles" from matching "files"
+        String profilesHint = AppPlaybookStore.hintFor("com.sonyliv", "switch profiles", map);
+        assertTrue(profilesHint.startsWith("com.sonyliv "));
+
+        // Longest alias match picks YouTube Music over YouTube
+        String ytmHint = AppPlaybookStore.hintFor("com.rox.controller.tv", "open youtube music", map);
+        assertTrue(ytmHint.startsWith("com.google.android.youtube.tvmusic "));
+        String ytHint = AppPlaybookStore.hintFor("com.rox.controller.tv", "open youtube", map);
+        assertTrue(ytHint.startsWith("com.google.android.youtube.tv "));
+
+        // Oversized fields are clamped to <= MAX_HINT_CHARS
+        StringBuilder huge = new StringBuilder();
+        for (int i = 0; i < 600; i++) huge.append('x');
+        String hugeJson = "{\"version\":2,\"playbooks\":{\"com.example.big\":{\"name\":\"Big\",\"aliases\":[\"big\"],"
+                + "\"nav_style\":\"left_rail\",\"ui_dump_reliable\":true,"
+                + "\"search_flow\":\"" + huge + "\",\"navigation_hints\":\"" + huge + "\"}}}";
+        java.util.Map<String, AppPlaybookStore.Entry> bigMap = AppPlaybookStore.parsePlaybooksJson(hugeJson);
+        assertEquals(AppPlaybookStore.MAX_HINT_CHARS,
+                AppPlaybookStore.hintFor("com.example.big", "hi", bigMap).length());
+    }
 }

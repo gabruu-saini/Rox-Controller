@@ -72,6 +72,8 @@ final class PhoneServer {
     private volatile long cachedNowAt;
     private volatile JSONObject cachedIme;
     private volatile long cachedImeAt;
+    private volatile int cachedScreenW;
+    private volatile int cachedScreenH;
     private Runnable sleepTimerTask;
 
     // pairing: a phone asks, the TV shows "Allow this phone…?" over whatever is on screen, and
@@ -1106,13 +1108,117 @@ final class PhoneServer {
         return found != null ? found.pkg : "";
     }
 
-    /** Compact screen-reading snapshot for the AI agent (top 60 visible/clickable UI nodes). */
-    private JSONObject uiSnapshot() throws Exception {
-        JSONObject out = ok().put("secure", false).put("pkg", "").put("nodes", new JSONArray());
+    private int[] screenSize() {
+        int w = cachedScreenW, h = cachedScreenH;
+        if (w > 0 && h > 0) return new int[]{w, h};
         try {
-            String win = keys.exec("dumpsys window windows | grep -m1 mCurrentFocus");
-            java.util.regex.Matcher mw = java.util.regex.Pattern.compile("u0\\s+([A-Za-z0-9._]+)/").matcher(win);
-            if (mw.find()) out.put("pkg", mw.group(1));
+            android.view.WindowManager wm = (android.view.WindowManager) c.getSystemService(Context.WINDOW_SERVICE);
+            if (wm != null) {
+                if (android.os.Build.VERSION.SDK_INT >= 30) {
+                    android.graphics.Rect bounds = wm.getMaximumWindowMetrics().getBounds();
+                    if (bounds.width() > 0 && bounds.height() > 0) {
+                        cachedScreenW = bounds.width();
+                        cachedScreenH = bounds.height();
+                        return new int[]{cachedScreenW, cachedScreenH};
+                    }
+                } else {
+                    android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
+                    wm.getDefaultDisplay().getRealMetrics(dm);
+                    if (dm.widthPixels > 0 && dm.heightPixels > 0) {
+                        cachedScreenW = dm.widthPixels;
+                        cachedScreenH = dm.heightPixels;
+                        return new int[]{cachedScreenW, cachedScreenH};
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        try {
+            int[] parsed = parseWmSize(keys.exec("wm size"));
+            if (parsed != null) {
+                cachedScreenW = parsed[0];
+                cachedScreenH = parsed[1];
+                return parsed;
+            }
+        } catch (Exception ignored) {
+        }
+        return new int[]{1280, 720};
+    }
+
+    private static int[] parseWmSize(String output) {
+        if (output == null || output.isEmpty()) return null;
+        int[] physical = null;
+        int[] overrideSz = null;
+        for (String raw : output.split("\\r?\\n")) {
+            String line = raw.trim();
+            boolean isOverride;
+            String val;
+            if (line.startsWith("Override size:")) {
+                isOverride = true;
+                val = line.substring("Override size:".length()).trim();
+            } else if (line.startsWith("Physical size:")) {
+                isOverride = false;
+                val = line.substring("Physical size:".length()).trim();
+            } else {
+                continue;
+            }
+            String[] parts = val.split("x");
+            if (parts.length != 2) continue;
+            try {
+                int pw = Integer.parseInt(parts[0].trim());
+                int ph = Integer.parseInt(parts[1].trim());
+                if (pw > 0 && ph > 0) {
+                    if (isOverride) overrideSz = new int[]{pw, ph};
+                    else physical = new int[]{pw, ph};
+                }
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return overrideSz != null ? overrideSz : physical;
+    }
+
+    static String parseFocusedPkg(String win) {
+        if (win == null || win.isEmpty()) return "";
+        String[] needles = {"mCurrentFocus", "mFocusedApp"};
+        java.util.regex.Pattern p = java.util.regex.Pattern.compile("u0\\s+([A-Za-z0-9._]+)/");
+        String[] lines = win.split("\\r?\\n");
+        for (String needle : needles) {
+            for (String line : lines) {
+                if (!line.contains(needle)) continue;
+                java.util.regex.Matcher m = p.matcher(line);
+                if (m.find()) return m.group(1);
+            }
+        }
+        return "";
+    }
+
+    static String shortResourceId(String raw) {
+        if (raw == null) return "";
+        String s = raw.trim();
+        if (s.isEmpty()) return "";
+        int slash = s.lastIndexOf('/');
+        String tail = slash >= 0 ? s.substring(slash + 1).trim() : s;
+        if (tail.isEmpty() || "0_resource_name_obfuscated".equals(tail)) return "";
+        return tail.length() > 32 ? tail.substring(0, 32) : tail;
+    }
+
+    /** Compact screen-reading snapshot for the AI agent (top 60 visible/clickable/focused UI nodes). */
+    private JSONObject uiSnapshot() throws Exception {
+        int[] sz = screenSize();
+        JSONObject out = ok()
+                .put("secure", false)
+                .put("pkg", "")
+                .put("width", sz[0])
+                .put("height", sz[1])
+                .put("nodes", new JSONArray());
+        try {
+            String win = keys.exec("dumpsys window windows | grep -E \"mCurrentFocus|mFocusedApp\"");
+            String fgPkg = parseFocusedPkg(win);
+            if (fgPkg.isEmpty()) {
+                String winFallback = keys.exec("dumpsys window | grep -E \"mCurrentFocus|mFocusedApp\"");
+                fgPkg = parseFocusedPkg(winFallback);
+            }
+            if (!fgPkg.isEmpty()) out.put("pkg", fgPkg);
 
             String dumpOut = keys.exec("rm -f /data/local/tmp/ai_ui.xml; uiautomator dump /data/local/tmp/ai_ui.xml 2>&1; cat /data/local/tmp/ai_ui.xml 2>/dev/null");
             if (dumpOut.contains("ERROR:") || !dumpOut.contains("<node")) {
@@ -1126,9 +1232,10 @@ final class PhoneServer {
                 String tag = nm.group(0);
                 String text = xmlAttr(tag, "text");
                 String desc = xmlAttr(tag, "content-desc");
+                String resId = shortResourceId(xmlAttr(tag, "resource-id"));
                 boolean clickable = "true".equals(xmlAttr(tag, "clickable"));
                 boolean focused = "true".equals(xmlAttr(tag, "focused"));
-                if (text.isEmpty() && desc.isEmpty() && !focused) continue;
+                if (text.isEmpty() && desc.isEmpty() && !clickable && !focused) continue;
                 java.util.regex.Matcher bm = bp.matcher(tag);
                 if (!bm.find()) continue;
                 int x1 = Integer.parseInt(bm.group(1)), y1 = Integer.parseInt(bm.group(2));
@@ -1137,6 +1244,7 @@ final class PhoneServer {
                 JSONObject o = new JSONObject();
                 if (!text.isEmpty()) o.put("t", text.length() > 64 ? text.substring(0, 64) : text);
                 if (!desc.isEmpty() && !desc.equals(text)) o.put("d", desc.length() > 48 ? desc.substring(0, 48) : desc);
+                if (!resId.isEmpty()) o.put("id", resId);
                 o.put("x", (x1 + x2) / 2).put("y", (y1 + y2) / 2);
                 if (clickable) o.put("c", true);
                 if (focused) o.put("f", true);
@@ -1150,15 +1258,16 @@ final class PhoneServer {
     }
 
     private static String xmlAttr(String tag, String attr) {
-        java.util.regex.Matcher m = java.util.regex.Pattern.compile(attr + "=\"([^\"]*)\"").matcher(tag);
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\s" + attr + "=\"([^\"]*)\"").matcher(tag);
         if (!m.find()) return "";
         return m.group(1).replace("&amp;", "&").replace("&quot;", "\"").replace("&lt;", "<").replace("&gt;", ">").trim();
     }
 
     private JSONObject tapScreen(int x, int y) throws Exception {
         if (x < 0 || y < 0) return err("invalid coordinates");
-        x = Math.max(0, Math.min(1280, x));
-        y = Math.max(0, Math.min(720, y));
+        int[] sz = screenSize();
+        x = Math.max(0, Math.min(sz[0], x));
+        y = Math.max(0, Math.min(sz[1], y));
         keys.exec("input tap " + x + " " + y);
         return ok().put("x", x).put("y", y);
     }

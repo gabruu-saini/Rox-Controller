@@ -174,16 +174,29 @@ final class AiAssistant {
         final boolean isFastwayOpen;
         final boolean isSpotifyOpen;
         final String stateSummary;
+        final int screenWidth;
+        final int screenHeight;
+        final String playbookHint;
 
         TvContext(List<AppRef> installedApps, List<String> hdmiInputs,
                   boolean hasFastway, boolean isFastwayOpen, boolean isSpotifyOpen,
                   String stateSummary) {
+            this(installedApps, hdmiInputs, hasFastway, isFastwayOpen, isSpotifyOpen,
+                    stateSummary, 1280, 720, "");
+        }
+
+        TvContext(List<AppRef> installedApps, List<String> hdmiInputs,
+                  boolean hasFastway, boolean isFastwayOpen, boolean isSpotifyOpen,
+                  String stateSummary, int screenWidth, int screenHeight, String playbookHint) {
             this.installedApps = installedApps == null ? Collections.emptyList() : installedApps;
             this.hdmiInputs = hdmiInputs == null ? Collections.emptyList() : hdmiInputs;
             this.hasFastway = hasFastway;
             this.isFastwayOpen = isFastwayOpen;
             this.isSpotifyOpen = isSpotifyOpen;
             this.stateSummary = stateSummary;
+            this.screenWidth = screenWidth > 0 ? screenWidth : 1280;
+            this.screenHeight = screenHeight > 0 ? screenHeight : 720;
+            this.playbookHint = playbookHint == null ? "" : playbookHint.trim();
         }
     }
 
@@ -855,8 +868,11 @@ final class AiAssistant {
             }
         }
 
+        int resW = (tvCtx != null && tvCtx.screenWidth > 0) ? tvCtx.screenWidth : 1280;
+        int resH = (tvCtx != null && tvCtx.screenHeight > 0) ? tvCtx.screenHeight : 720;
         StringBuilder sb = new StringBuilder();
-        sb.append("You are Rox, the fast smart voice assistant for an Android TV. ")
+        sb.append("You are Rox, the fast smart voice assistant for an Android TV (")
+          .append(resW).append('x').append(resH).append("). ")
           .append("Fluently understand English, Hindi, Hinglish, and Punjabi (Gurmukhi or Romanized). Fix spelling/voice typos automatically. ")
           .append("Reply ONLY with valid JSON: ")
           .append("{\"reply\":\"short natural spoken reply matching the user's language (max 16 words)\",\"lang\":\"en|hi|pa|hinglish\",\"actions\":[...]}.\n")
@@ -888,7 +904,7 @@ final class AiAssistant {
           .append("Installed TV apps: ").append(appSchemaHint).append(".\n")
           .append("Spotify routing: include 'playlist', 'album', or 'podcast' in query & set kind when requested; set autoPlay:false only for 'search/find'. ")
           .append("Prefer play_spotify for music/playlists/albums/podcasts/liked songs when Spotify is mentioned or open; prefer play_youtube for videos/trailers. ")
-          .append("When using open_app, prefer an exact package name or label from Installed TV apps.\n")
+          .append("When using open_app, prefer an exact package name or label from Installed TV apps (or App hint if matched by alias).\n")
           .append("Examples:\n")
           .append("U: Open Settings -> {\"reply\":\"Opening Settings.\",\"lang\":\"en\",\"actions\":[{\"type\":\"open_app\",\"app\":\"com.android.tv.settings\"}]}\n")
           .append("U: Awaz 15 kar do aur YouTube pe trailer chalao -> {\"reply\":\"Volume 15 karke YouTube trailer chala raha hoon.\",\"lang\":\"hinglish\",\"actions\":[{\"type\":\"volume\",\"value\":15},{\"type\":\"play_youtube\",\"query\":\"latest movie trailer\"}]}\n")
@@ -897,6 +913,9 @@ final class AiAssistant {
           .append("Live TV state: ")
           .append(tvCtx != null && tvCtx.stateSummary != null ? tvCtx.stateSummary : ("Fastway open=" + fwOpen + ", vol range 0..50"))
           .append(".");
+        if (tvCtx != null && !tvCtx.playbookHint.isEmpty()) {
+            sb.append(" App hint: ").append(tvCtx.playbookHint).append('.');
+        }
         if (hasFastway && chHint.length() > 0) {
             sb.append(" Known Fastway channels: ").append(chHint);
         }
