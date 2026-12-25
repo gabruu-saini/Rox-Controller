@@ -28,10 +28,10 @@
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/demo.gif" width="760" alt="Rox Controller v0.10.6 demo: Stock TV to Zero-PC Setup to Rox Launcher and One-Tap Undo" />
+  <img src="docs/screenshots/demo.gif" width="760" alt="Rox Controller v0.13.0 demo: Stock Google TV to Zero-PC Setup to Rox Launcher (7-app dock) and One-Tap Undo" />
 </p>
 <p align="center">
-  <sub><em>Stock Android TV → Zero-PC phone setup → Rox Launcher → One-tap Undo (recorded on Android TV &amp; Phone emulators, <code>v0.10.6</code>)</em></sub>
+  <sub><em>Stock Google TV → Zero-PC setup (Steps 1–5) → Rox Launcher (7-app dock) &amp; Live D-Pad → One-tap Undo (<code>v0.13.0</code>, <a href="docs/screenshots/demo.jpg">poster</a>)</em></sub>
 </p>
 
 ---
@@ -58,26 +58,37 @@ Rox Controller replaces that friction with one lightweight, local-first setup:
 
 ---
 
-## Visual Showcase (`v0.10.5`)
+## Visual Showcase (`v0.13.0`)
 
 <p align="center">
-  <img src="docs/screenshots/tv-home.png" width="760" alt="Minimal Rox Controller TV launcher home screen on MiTV4I" />
+  <img src="docs/screenshots/tv_home_real.png" width="760" alt="Minimal Rox Controller TV launcher home screen with dark scenic wallpaper and 7-app dock" />
 </p>
 <p align="center">
-  <sub><strong>Minimal TV Launcher</strong> (<code>1.2 MB</code> R8 release · frosted dock · zero ads · live <code>RuntimeConfig</code>) &nbsp;·&nbsp; <sub><em>Backdrop: Kanchenjunga South Peak (CC0, Wikimedia Commons)</em></sub></sub>
+  <sub><strong>Minimal TV Launcher</strong> (<code>1.2 MB</code> R8 release · frosted 7-app dock · zero ads · live <code>RuntimeConfig</code>) &nbsp;·&nbsp; <sub><em>Backdrop: Kanchenjunga South Peak (CC0, Wikimedia Commons)</em></sub></sub>
 </p>
 
-| Phone Remote | Setup Wizard — Review & Toggle | One-Tap Rollback |
+| Phone Remote (`D-Pad`) | Setup — AI Compatibility Badges | Zero-Scroll `More` Tab |
 | :---: | :---: | :---: |
-| <img src="docs/screenshots/phone-remote.png" width="235" alt="Main remote control interface with Now Playing card, D-Pad, and quick HDMI toggle" /> | <img src="docs/screenshots/wizard-review.png" width="235" alt="Setup Wizard Step 4 showing curated dock, high-contrast optimization toggles, and safety badges" /> | <img src="docs/screenshots/undo-card.png" width="235" alt="More tab showing Setup Wizard and Undo TV setup changes card" /> |
-| <sub>Live Now Playing · Trackpad / D-Pad / Mouse · Quick HDMI toggle</sub> | <sub>Curated dock · High-contrast toggles · Preview before apply</sub> | <sub>Instant <strong>Undo TV setup changes</strong> rollback anytime</sub> |
+| <img src="docs/screenshots/phone_remote_live.png" width="235" alt="Phone Remote D-Pad connected to Living Room TV" /> | <img src="docs/screenshots/phone_setup_badges.png" width="235" alt="Setup Wizard Step 4 showing Full AI and Launch & D-Pad compatibility badges" /> | <img src="docs/screenshots/phone_more_clean.png" width="235" alt="Zero-scroll More tab on Rox Controller v0.13.0 with Advanced collapsed" /> |
+| <sub>Live D-Pad · Trackpad / Mouse · Quick HDMI toggle</sub> | <sub><code>Full AI</code> &amp; <code>Launch &amp; D-Pad</code> badges across installed TV apps</sub> | <sub>Zero-scroll layout · <code>Rox Controller v0.13.0</code> · <code>Advanced</code> collapsed</sub> |
 
 <details>
-<summary><strong>More screenshots</strong> (Simple Mode · Rox Voice AI · TV Health)</summary>
+<summary><strong>More <code>v0.13.0</code> screenshots</strong> (TV Settings Overlay · Remote TV Settings · Bloatware Scanner · Voice AI · Simple Mode)</summary>
 <br />
 <p align="center">
-  <img src="docs/screenshots/simple-mode.png" width="220" alt="Simple Mode with large labeled buttons" />
+  <img src="docs/screenshots/tv_settings_overlay.png" width="520" alt="Frosted Settings panel over Kanchenjunga wallpaper and populated 7-app dock" />
+</p>
+<p align="center">
+  <sub><strong>TV Settings Overlay</strong> — frosted panel over live wallpaper &amp; 7-app dock with Wi-Fi, Inputs, Volume &amp; QR Pairing</sub>
+</p>
+<p align="center">
+  <img src="docs/screenshots/phone_tv_settings.png" width="220" alt="Remote TV Settings showing Living Room TV and Trim All TV App Caches" />
   &nbsp;
+  <img src="docs/screenshots/phone_bloat_scanner.png" width="220" alt="Bloatware Scanner using Offline Heuristic with all switches default OFF" />
+  &nbsp;
+  <img src="docs/screenshots/simple-mode.png" width="220" alt="Simple Mode with large labeled buttons" />
+</p>
+<p align="center">
   <img src="docs/screenshots/ai-voice.png" width="220" alt="Rox Voice AI with liquid aurora edge glow" />
   &nbsp;
   <img src="docs/screenshots/tv-health.png" width="220" alt="TV Health and Quick Fixes" />
