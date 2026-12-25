@@ -102,6 +102,8 @@ public final class MainActivity extends Activity {
 
     private SharedPreferences prefs;
     private TvApi api;
+    private PhoneDiagnostics diagnostics;
+    private boolean qrPairing;
     private UiKit.Colors colors;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService netPool = Executors.newFixedThreadPool(4);
@@ -397,6 +399,9 @@ public final class MainActivity extends Activity {
         String ip = prefs.getString("tv_ip", DEFAULT_TV_IP);
         String token = SecureKeyStore.getSecret(prefs, "token");
         api = new TvApi(ip, token);
+        diagnostics = new PhoneDiagnostics(this, prefs, api, netPool,
+                () -> pairingBusy || qrPairing || pairScreen.isShown() || (aiKeyInput != null && aiKeyInput.isShown()),
+                () -> aiMicActive || (wakeEngine != null && wakeEngine.isActive()));
         bundledTvVersion = readBundledTvVersion();
         bundledTvdVersion = readBundledTvdVersion();
         learnedStore = new LearnedPlaybookStore(this);
@@ -487,6 +492,7 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         activityResumed = true;
+        diagnostics.onResume();
         refreshUndoCardVisibility();
         if (!api.getToken().isEmpty()) {
             safeFastExec(api::warmFast);
@@ -508,6 +514,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        diagnostics.onPause();
         super.onPause();
         activityResumed = false;
         if (wakeEngine != null) wakeEngine.stop();
@@ -525,6 +532,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         destroyed = true;
+        diagnostics.onDestroy();
         if (isFinishing()) {
             ApkUpdateInstaller.cancelActiveSession();
         }
@@ -1881,7 +1889,7 @@ public final class MainActivity extends Activity {
                 this, colors,
                 "Advanced ▸", "Bloatware scanner, shortcuts, undo & health",
                 "Open", colors.primaryContainer, colors.onPrimaryContainer, 6, 22,
-                () -> MoreAdvancedSheet.showAdvanced(this, colors, new MoreAdvancedSheet.AdvancedCallbacks() {
+                () -> MoreAdvancedSheet.showAdvanced(this, colors, diagnostics, new MoreAdvancedSheet.AdvancedCallbacks() {
                     @Override public int learnedCount() { return learnedStore == null ? 0 : learnedStore.entryCount(); }
                     @Override public boolean hasRollback() { return TvBackupStore.loadLatest(MainActivity.this) != null; }
                     @Override public boolean tvUpdateAvailable() {
@@ -2914,6 +2922,7 @@ public final class MainActivity extends Activity {
     private void loadState() {
         safeNetExec(() -> {
             TvApi.ApiResponse r = api.state();
+            diagnostics.log.event(r.isOk() ? "TV state loaded" : "TV state failed: " + r.code);
             main.post(() -> {
                 if (destroyed || isFinishing() || isDestroyed()) return;
                 if (r.isUnauth()) {
@@ -2946,6 +2955,7 @@ public final class MainActivity extends Activity {
                 if (connIpText != null) connIpText.setText("Living Room TV · " + api.getHost() + ":" + TvApi.PORT);
                 connectedTvVersion = r.json.optString("version", "");
                 connectedTvdVersion = r.json.optString("tvdVersion", "");
+                diagnostics.log.versions(connectedTvVersion, connectedTvdVersion);
                 refreshTvUpdateCard();
                 refreshMoreRows();
             });
@@ -4104,6 +4114,7 @@ public final class MainActivity extends Activity {
         if (healthRefreshBtn != null) healthRefreshBtn.setText("…");
         safeNetExec(() -> {
             TvApi.ApiResponse r = api.health();
+            diagnostics.log.event(r.isOk() ? "TV health loaded" : "TV health failed: " + r.code);
             main.post(() -> {
                 if (healthRefreshBtn != null) healthRefreshBtn.setText("Refresh");
                 if (r.isUnauth()) {
@@ -4994,12 +5005,14 @@ public final class MainActivity extends Activity {
     }
 
     private void launchQrScannerDialog(java.util.function.Consumer<Boolean> onPaired) {
+        qrPairing = true;
         new QrScannerDialog(this, colors, pair -> {
             toast("Pairing with " + pair.host + "…");
             api.setHost(pair.host);
             if (pairIpInput != null) pairIpInput.setText(pair.host);
             safeNetExec(() -> {
                 TvApi.ApiResponse res = api.pairWithOtp(pair.otp);
+                main.post(() -> qrPairing = false);
                 if (res.isOk() && res.json != null && !res.json.optString("token", "").isEmpty()) {
                     String tok = res.json.optString("token");
                     main.post(() -> {
@@ -5035,7 +5048,7 @@ public final class MainActivity extends Activity {
                     if (onPaired != null) onPaired.accept(false);
                 });
             });
-        }).show();
+        }).show(() -> qrPairing = false);
     }
 
     private String readBundledTvVersion() {

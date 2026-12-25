@@ -124,7 +124,7 @@ final class QrScannerDialog {
     }
 
     @SuppressLint("ClickableViewAccessibility")
-    void show() {
+    void show(Runnable onCancelled) {
         if (activity.isFinishing() || activity.isDestroyed()) return;
         Dialog d = new Dialog(activity, android.R.style.Theme_DeviceDefault_NoActionBar);
         d.requestWindowFeature(Window.FEATURE_NO_TITLE);
@@ -242,7 +242,10 @@ final class QrScannerDialog {
         });
 
         d.setContentView(root);
-        d.setOnDismissListener(ignored -> stopCamera());
+        d.setOnDismissListener(ignored -> {
+            stopCamera();
+            if (!handled.get()) onCancelled.run();
+        });
         dialog = d;
 
         startThread();

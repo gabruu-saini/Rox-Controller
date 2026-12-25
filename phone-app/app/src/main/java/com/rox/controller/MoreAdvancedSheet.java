@@ -17,7 +17,7 @@ import android.widget.TextView;
 /**
  * Focused secondary bottom sheets for the zero-scroll More tab:
  * - Advanced sheet (Bloatware Scanner, Learned Voice Shortcuts, Update TV Launcher & tvd,
- *   Undo / Rollback Setup, TV Health & Quick Fixes, About & Open Source, plus clean space for Sub-PR 4)
+ *   Undo / Rollback Setup, TV Health & Quick Fixes, About & Open Source, and opt-in diagnostics)
  * - Setup & Pairing sheet (Setup Wizard, Change IP, Find TV, Quick HDMI, Simple Mode, Haptics, Unpair)
  * - Reusable hosted-view sheet (AI Voice Assistant settings & TV Health & Quick Fixes)
  */
@@ -52,7 +52,7 @@ final class MoreAdvancedSheet {
 
     private MoreAdvancedSheet() {}
 
-    static void showAdvanced(Activity activity, UiKit.Colors colors, AdvancedCallbacks cb) {
+    static void showAdvanced(Activity activity, UiKit.Colors colors, PhoneDiagnostics diagnostics, AdvancedCallbacks cb) {
         if (activity == null || activity.isFinishing() || cb == null) return;
         Dialog d = newSheetDialog(activity);
         LinearLayout root = sheetRoot(activity, colors, "Advanced", "Power-user tools & TV maintenance", d);
@@ -112,12 +112,20 @@ final class MoreAdvancedSheet {
         addRow(activity, colors, list,
                 "About & Open Source",
                 "MIT license · Rox Controller v" + BuildConfig.VERSION_NAME,
-                "Open", colors.surfaceHigh, colors.onSurface, 6, 18,
+                "Open", colors.surfaceHigh, colors.onSurface, 6, 6,
                 () -> { d.dismiss(); cb.openAbout(); });
 
-        // Clean breathing room reserved for Sub-PR 4 diagnostics.
-        View footerSpacer = new View(activity);
-        list.addView(footerSpacer, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(activity, 8)));
+        addRow(activity, colors, list, "Export TV Config", "Preview a redacted settings summary",
+                "Preview", colors.surfaceHigh, colors.onSurface, 6, 6,
+                () -> { d.dismiss(); diagnostics.exportConfig(); });
+        addRow(activity, colors, list, "Report a Bug", "Review logs and an optional screenshot",
+                "Preview", colors.surfaceHigh, colors.onSurface, 6, diagnostics.shakeAvailable() ? 6 : 18,
+                () -> { d.dismiss(); diagnostics.reportBug(); });
+        if (diagnostics.shakeAvailable()) {
+            addSwitchRow(activity, colors, list, "Shake to Report Bug",
+                    "Opens a preview only while Rox is in use",
+                    diagnostics.shakeEnabled(), 6, 18, diagnostics::setShakeEnabled);
+        }
 
         sv.addView(list);
         root.addView(sv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -317,6 +325,7 @@ final class MoreAdvancedSheet {
         row.addView(txt, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         Switch sw = new Switch(activity);
+        sw.setContentDescription(title);
         sw.setChecked(initial);
         sw.setOnCheckedChangeListener((b, c) -> onToggle.accept(c));
         row.addView(sw);
