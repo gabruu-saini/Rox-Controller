@@ -412,4 +412,59 @@ public class AiAssistantTest {
         assertFalse(TvProvisioner.isRecoverableInstallDrop(
                 new java.io.IOException("INSTALL_FAILED_INSUFFICIENT_STORAGE")));
     }
+
+    @Test
+    public void testShouldUseTier2Routing() {
+        // Screen observation turns must stay on Tier 1 (fast flash-lite) unless an action failed
+        assertFalse(AiAssistant.shouldUseTier2("tap search", false, "{\"nodes\":[]}", null));
+        assertFalse(AiAssistant.shouldUseTier2("Read the TV screen and tap Search", false,
+                "{\"pkg\":\"com.spotify.tv.android\",\"nodes\":[{\"t\":\"Search\"}]}", "[get_screen -> ok]"));
+
+        // Action-failure retries escalate to Tier 2
+        assertTrue(AiAssistant.shouldUseTier2("tap search", false, null, "[tap:640,360 -> err:timeout]"));
+        assertTrue(AiAssistant.shouldUseTier2("tap search", false, "{\"nodes\":[]}", "[tap:640,360 -> err:timeout]"));
+        assertTrue(AiAssistant.shouldUseTier2("tap search", false, null, "previous step failed"));
+
+        // Without observation/feedback, follow command complexity
+        assertFalse(AiAssistant.shouldUseTier2("open youtube", false, null, null));
+        assertTrue(AiAssistant.shouldUseTier2("Read the TV screen and tap Search", false, null, null));
+    }
+
+    @Test
+    public void testUnreadableScreenShortCircuitHelpers() throws Exception {
+        assertTrue(MainActivity.isScreenUnreadable(null));
+
+        JSONObject secure = new JSONObject()
+                .put("pkg", "com.amazon.avod")
+                .put("secure", true)
+                .put("width", 1920)
+                .put("height", 1080)
+                .put("nodes", new JSONArray());
+        assertTrue(MainActivity.isScreenUnreadable(secure));
+        JSONObject secureObs = new JSONObject(MainActivity.compactUiObs(secure));
+        assertTrue(secureObs.getBoolean("unreadable_screen"));
+        assertTrue(secureObs.getBoolean("secure"));
+        assertEquals("com.amazon.avod", secureObs.getString("pkg"));
+        assertEquals(1920, secureObs.getInt("width"));
+
+        JSONObject sparse = new JSONObject()
+                .put("pkg", "org.xbmc.kodi")
+                .put("width", 1920)
+                .put("height", 1080)
+                .put("nodes", new JSONArray().put(new JSONObject().put("t", "only_one")));
+        assertTrue(MainActivity.isScreenUnreadable(sparse));
+        JSONObject sparseObs = new JSONObject(MainActivity.compactUiObs(sparse));
+        assertTrue(sparseObs.getBoolean("unreadable_screen"));
+        assertEquals("sparse_nodes", sparseObs.getString("reason"));
+
+        JSONObject normal = new JSONObject()
+                .put("pkg", "com.spotify.tv.android")
+                .put("nodes", new JSONArray()
+                        .put(new JSONObject().put("t", "Search").put("x", 100).put("y", 100))
+                        .put(new JSONObject().put("t", "Home").put("x", 100).put("y", 200)));
+        assertFalse(MainActivity.isScreenUnreadable(normal));
+        JSONObject normalObs = new JSONObject(MainActivity.compactUiObs(normal));
+        assertFalse(normalObs.has("unreadable_screen"));
+        assertEquals(2, normalObs.getJSONArray("nodes").length());
+    }
 }
