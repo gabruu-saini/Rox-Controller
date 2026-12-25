@@ -155,6 +155,11 @@ public final class MainActivity extends Activity {
     private JSONArray cachedApps = new JSONArray();
     private JSONArray cachedInputs = new JSONArray();
     private JSONArray cachedPhotos = new JSONArray();
+    private AppUpdateChecker updateChecker;
+    private String connectedTvVersion = "";
+    private String bundledTvVersion = "";
+    private LinearLayout tvUpdateCardView;
+    private TextView tvUpdateSubView;
 
     private View rootHeader;
     private TextView statusDot;
@@ -366,6 +371,15 @@ public final class MainActivity extends Activity {
         String ip = prefs.getString("tv_ip", DEFAULT_TV_IP);
         String token = SecureKeyStore.getSecret(prefs, "token");
         api = new TvApi(ip, token);
+        bundledTvVersion = readBundledTvVersion();
+        updateChecker = new AppUpdateChecker(new AppUpdateChecker.Prefs() {
+            @Override public long getLong(String k, long def) { return prefs.getLong(k, def); }
+            @Override public void putLong(String k, long v) { prefs.edit().putLong(k, v).apply(); }
+            @Override public String getString(String k, String def) { return prefs.getString(k, def); }
+            @Override public void putString(String k, String v) { prefs.edit().putString(k, v).apply(); }
+            @Override public boolean getBoolean(String k, boolean def) { return prefs.getBoolean(k, def); }
+            @Override public void putBoolean(String k, boolean v) { prefs.edit().putBoolean(k, v).apply(); }
+        });
 
         Window w = getWindow();
         if (Build.VERSION.SDK_INT >= 30) {
@@ -427,6 +441,9 @@ public final class MainActivity extends Activity {
             if (simpleMode || TAB_REMOTE.equals(currentTab)) loadNowPlaying();
             if (!simpleMode && TAB_MORE.equals(currentTab)) loadHealth();
             loadImeState();
+            if (!updateChecker.isIgnoredForever()) {
+                main.postDelayed(() -> checkForAppUpdates(false), 1800L);
+            }
         }
     }
 
@@ -2386,6 +2403,44 @@ public final class MainActivity extends Activity {
         abRow.addView(abPageBtn, ab1);
         abRow.addView(abCoffeeBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f));
         aboutCard.addView(abRow);
+
+        TextView checkUpdBtn = pillButton("Check for Updates", colors.surfaceHigh, colors.onSurface, 14, 10);
+        checkUpdBtn.setGravity(Gravity.CENTER);
+        checkUpdBtn.setOnClickListener(v -> checkForAppUpdates(true));
+        LinearLayout.LayoutParams cuLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cuLp.topMargin = dp(8);
+        aboutCard.addView(checkUpdBtn, cuLp);
+
+        LinearLayout tvUpdCard = new LinearLayout(this);
+        tvUpdCard.setOrientation(LinearLayout.HORIZONTAL);
+        tvUpdCard.setGravity(Gravity.CENTER_VERTICAL);
+        tvUpdCard.setBackground(UiKit.outlined(this, colors.surfaceLow, 14, colors.primary, 1));
+        tvUpdCard.setPadding(dp(12), dp(10), dp(12), dp(10));
+        LinearLayout tvUpdTxt = new LinearLayout(this);
+        tvUpdTxt.setOrientation(LinearLayout.VERTICAL);
+        TextView tvUpdLbl = new TextView(this);
+        tvUpdLbl.setText("TV Launcher update available");
+        tvUpdLbl.setTextColor(colors.onSurface);
+        tvUpdLbl.setTextSize(13.5f);
+        tvUpdLbl.setTypeface(UiKit.sansMedium());
+        tvUpdateSubView = new TextView(this);
+        tvUpdateSubView.setTextColor(colors.onSurfaceVariant);
+        tvUpdateSubView.setTextSize(11.5f);
+        tvUpdTxt.addView(tvUpdLbl);
+        tvUpdTxt.addView(tvUpdateSubView);
+        tvUpdCard.addView(tvUpdTxt, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView tvUpdBtn = pillButton("Update TV Launcher", colors.primary, colors.onPrimary, 12, 8);
+        tvUpdBtn.setTextSize(11.5f);
+        tvUpdBtn.setOnClickListener(v -> openSetupWizard());
+        tvUpdCard.addView(tvUpdBtn);
+        tvUpdateCardView = tvUpdCard;
+        refreshTvUpdateCard();
+        LinearLayout.LayoutParams tvuLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tvuLp.topMargin = dp(10);
+        aboutCard.addView(tvUpdCard, tvuLp);
+
         box.addView(aboutCard);
 
         TextView unpairBtn = pillButton("Unpair this phone", colors.errorContainer, colors.error, 16, 14);
@@ -3018,6 +3073,8 @@ public final class MainActivity extends Activity {
                 renderApps();
                 renderPhotos();
                 connIpText.setText("Living Room TV · " + api.getHost() + ":" + TvApi.PORT);
+                connectedTvVersion = r.json.optString("version", "");
+                refreshTvUpdateCard();
             });
         });
     }
@@ -5077,6 +5134,61 @@ public final class MainActivity extends Activity {
                 });
             });
         }).show();
+    }
+
+    private String readBundledTvVersion() {
+        try (java.io.InputStream in = getAssets().open("tv-bundle/manifest.json")) {
+            byte[] buf = new byte[4096];
+            java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+            int n;
+            while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
+            JSONObject obj = new JSONObject(new String(bo.toByteArray(), java.nio.charset.StandardCharsets.UTF_8));
+            String v = obj.optString("version", "").trim();
+            if (!v.isEmpty()) return v;
+        } catch (Exception ignored) {
+        }
+        return BuildConfig.VERSION_NAME;
+    }
+
+    private void refreshTvUpdateCard() {
+        if (tvUpdateCardView == null || tvUpdateSubView == null) return;
+        boolean outdated = AppUpdateChecker.isTvOutdated(connectedTvVersion, bundledTvVersion);
+        tvUpdateCardView.setVisibility(outdated ? View.VISIBLE : View.GONE);
+        if (outdated) {
+            tvUpdateSubView.setText("TV is on v" + connectedTvVersion + " · update to v" + bundledTvVersion);
+        }
+    }
+
+    private void checkForAppUpdates(boolean manual) {
+        if (updateChecker == null) return;
+        if (!manual && updateChecker.isIgnoredForever()) return;
+        netPool.execute(() -> {
+            AppUpdateChecker.CheckResult res = updateChecker.checkForUpdate(BuildConfig.VERSION_NAME, manual);
+            main.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                String tvOutdated = AppUpdateChecker.isTvOutdated(connectedTvVersion, bundledTvVersion)
+                        ? connectedTvVersion : "";
+                if (res.status == AppUpdateChecker.Status.UPDATE_AVAILABLE && res.release != null) {
+                    AppUpdateDialog.showUpdateAvailable(
+                            this, colors, updateChecker, netPool, hapticsEnabled,
+                            res.release, tvOutdated, bundledTvVersion, this::openSetupWizard);
+                } else if (manual) {
+                    if (res.status == AppUpdateChecker.Status.ERROR) {
+                        AppUpdateDialog.showStatusDialog(
+                                this, colors, updateChecker,
+                                "Couldn't check for updates",
+                                "GitHub Releases couldn't be reached: " + res.error,
+                                tvOutdated, bundledTvVersion, this::openSetupWizard);
+                    } else {
+                        AppUpdateDialog.showStatusDialog(
+                                this, colors, updateChecker,
+                                "You're up to date",
+                                "Rox Controller v" + BuildConfig.VERSION_NAME + " is the latest stable release.",
+                                tvOutdated, bundledTvVersion, this::openSetupWizard);
+                    }
+                }
+            });
+        });
     }
 
     private void openSetupWizard() {

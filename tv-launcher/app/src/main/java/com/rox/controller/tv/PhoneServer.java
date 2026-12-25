@@ -1097,6 +1097,11 @@ final class PhoneServer {
         for (File f : Wallpapers.userPhotos(c)) ph.put(new JSONObject().put("id", f.getName().replace(".jpg", "")));
         o.put("photos", ph);
         o.put("maxPhotos", Wallpapers.MAX_PHOTOS);
+        try {
+            String vn = c.getPackageManager().getPackageInfo(c.getPackageName(), 0).versionName;
+            if (vn != null && !vn.isEmpty()) o.put("version", vn);
+        } catch (Exception ignored) {
+        }
         return o;
     }
 

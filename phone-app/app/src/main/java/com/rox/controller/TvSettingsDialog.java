@@ -537,7 +537,7 @@ final class TvSettingsDialog {
 
         LinearLayout c = card(20, 20);
         if (snap.showAppManagement()) {
-            TextView clearCache = pill("Clear App Caches", colors.secondaryContainer, colors.onSecondaryContainer, 14, 10);
+            TextView clearCache = pill("Trim All TV App Caches", colors.secondaryContainer, colors.onSecondaryContainer, 14, 10);
             clearCache.setGravity(Gravity.CENTER);
             clearCache.setOnClickListener(v -> {
                 JSONObject b = new JSONObject();
