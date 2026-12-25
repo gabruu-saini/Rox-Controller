@@ -2,9 +2,17 @@ package com.rox.controller.tv;
 
 import org.junit.Test;
 
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
+
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 
 public class PhoneServerTest {
 
@@ -65,5 +73,78 @@ public class PhoneServerTest {
         StatusOverlay.Spec clr = PhoneServer.parseOverlaySpec("clear", "", "", "", "");
         assertNotNull(clr);
         assertEquals("clear", clr.mode);
+    }
+
+    @Test
+    public void extractAuthTokenDualAcceptsAndFallsThroughOnEmpty() {
+        Map<String, String> h1 = new HashMap<>();
+        h1.put("x-rox-token", "rox");
+        h1.put("x-token", "legacy");
+        Map<String, String> q = new HashMap<>();
+        q.put("t", "query");
+        assertEquals("rox", PhoneServer.extractAuthToken(h1, q));
+
+        Map<String, String> h2 = new HashMap<>();
+        h2.put("x-rox-token", "");
+        h2.put("x-token", "legacy");
+        assertEquals("legacy", PhoneServer.extractAuthToken(h2, q));
+
+        Map<String, String> h3 = new HashMap<>();
+        h3.put("x-rox-token", "");
+        h3.put("x-token", "");
+        assertEquals("query", PhoneServer.extractAuthToken(h3, q));
+
+        Map<String, String> qEmpty = new HashMap<>();
+        qEmpty.put("t", "");
+        assertNull(PhoneServer.extractAuthToken(h3, qEmpty));
+    }
+
+    @Test
+    public void containsTokenConstantTimeMatchesExactValuesOnly() {
+        Set<String> tokens = new HashSet<>(Arrays.asList("alpha-111", "beta-222"));
+        assertTrue(PhoneServer.containsTokenConstantTime(tokens, "alpha-111"));
+        assertTrue(PhoneServer.containsTokenConstantTime(tokens, "beta-222"));
+        assertFalse(PhoneServer.containsTokenConstantTime(tokens, "alpha-112"));
+        assertFalse(PhoneServer.containsTokenConstantTime(tokens, ""));
+        assertFalse(PhoneServer.containsTokenConstantTime(tokens, null));
+    }
+
+    @Test
+    public void qrOtpExpirySingleUseAndRateLimits() {
+        QrOtpManager mgr = new QrOtpManager();
+        long t0 = 1_000_000L;
+
+        // Single-use & exact match
+        String otp1 = mgr.generate(t0);
+        assertEquals(22, otp1.length()); // 128-bit base64url no padding
+        assertEquals(QrOtpManager.Result.OK, mgr.verifyAndConsume(otp1, "10.0.0.1", t0 + 10_000L));
+        // Replaying the same OTP immediately fails
+        assertEquals(QrOtpManager.Result.EXPIRED, mgr.verifyAndConsume(otp1, "10.0.0.1", t0 + 11_000L));
+
+        // 120s TTL expiry
+        String otp2 = mgr.generate(t0 + 20_000L);
+        assertEquals(QrOtpManager.Result.EXPIRED,
+                mgr.verifyAndConsume(otp2, "10.0.0.2", t0 + 20_000L + QrOtpManager.TTL_MS));
+
+        // Per-IP rate limit lockout (5 fails -> RATE_LIMITED)
+        QrOtpManager ipMgr = new QrOtpManager();
+        String ipOtp = ipMgr.generate(t0);
+        for (int i = 0; i < QrOtpManager.MAX_IP_FAILS - 1; i++) {
+            assertEquals(QrOtpManager.Result.INVALID, ipMgr.verifyAndConsume("wrong-" + i, "192.168.1.10", t0 + 100L));
+        }
+        assertEquals(QrOtpManager.Result.RATE_LIMITED, ipMgr.verifyAndConsume("wrong-final", "192.168.1.10", t0 + 100L));
+        // Even valid OTP from locked IP stays blocked during window
+        assertEquals(QrOtpManager.Result.RATE_LIMITED, ipMgr.verifyAndConsume(ipOtp, "192.168.1.10", t0 + 200L));
+        // Different IP can still succeed before global cap
+        assertEquals(QrOtpManager.Result.OK, ipMgr.verifyAndConsume(ipOtp, "192.168.1.11", t0 + 200L));
+
+        // Global rate limit lockout (15 fails across distinct IPs -> RATE_LIMITED)
+        QrOtpManager gMgr = new QrOtpManager();
+        String gOtp = gMgr.generate(t0);
+        for (int i = 0; i < QrOtpManager.MAX_GLOBAL_FAILS - 1; i++) {
+            assertEquals(QrOtpManager.Result.INVALID, gMgr.verifyAndConsume("bad", "10.0.0." + (i + 1), t0 + 100L));
+        }
+        assertEquals(QrOtpManager.Result.RATE_LIMITED, gMgr.verifyAndConsume("bad", "10.0.0.99", t0 + 100L));
+        assertEquals(QrOtpManager.Result.RATE_LIMITED, gMgr.verifyAndConsume(gOtp, "10.0.0.200", t0 + 200L));
     }
 }

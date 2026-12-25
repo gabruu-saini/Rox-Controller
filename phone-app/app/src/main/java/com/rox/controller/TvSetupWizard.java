@@ -244,6 +244,9 @@ final class TvSetupWizard {
         default void connectDirectToRemote(String tvIp, Consumer<String> onLog, Consumer<Boolean> onDone) {
             if (onDone != null) onDone.accept(false);
         }
+        default void scanQrToPair(Consumer<Boolean> onDone) {
+            if (onDone != null) onDone.accept(false);
+        }
     }
 
     static void show(Activity activity, UiKit.Colors colors, Host host) {
@@ -841,6 +844,15 @@ final class TvSetupWizard {
             });
             body.addView(infoCard, cardMargin(14));
 
+            // Scan TV QR action for instant zero-ADB pairing
+            TextView scanQrStep0 = secondaryButton("Scan TV QR");
+            scanQrStep0.setGravity(Gravity.CENTER);
+            scanQrStep0.setOnClickListener(v -> triggerQrScanFromWizard());
+            LinearLayout.LayoutParams qrLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(46));
+            qrLp.topMargin = dp(12);
+            body.addView(scanQrStep0, qrLp);
+
             // Skip ADB subtle text action
             TextView skipBtn = makeText("Skip ADB & Configure Remote", 13.5f, colors.onSurfaceVariant, true);
             skipBtn.setGravity(Gravity.CENTER);
@@ -1021,6 +1033,14 @@ final class TvSetupWizard {
             provDirectBtn.setOnClickListener(v -> connectDirectFromStep1());
             provDirectCard.addView(provDirectBtn, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)));
+            TextView directQrBtn = secondaryButton("QR");
+            directQrBtn.setTextSize(12.5f);
+            directQrBtn.setPadding(dp(12), dp(8), dp(12), dp(8));
+            directQrBtn.setOnClickListener(v -> triggerQrScanFromWizard());
+            LinearLayout.LayoutParams dqrLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(40));
+            dqrLp.leftMargin = dp(6);
+            provDirectCard.addView(directQrBtn, dqrLp);
             body.addView(provDirectCard, cardMargin(10));
 
             // 6 visual step rows
@@ -1216,6 +1236,23 @@ final class TvSetupWizard {
             provDirectBtn.setText(connectingDirect ? "Connecting…" : "Connect to Remote");
             if (show && wasHidden) {
                 UiKit.jellyEnter(provDirectCard, 0, 8f);
+            }
+        }
+
+        private void triggerQrScanFromWizard() {
+            provisionToken++;
+            provisioning = false;
+            try {
+                host.cancelProvision();
+            } catch (Exception ignored) {
+            }
+            try {
+                host.scanQrToPair(paired -> safeUi(() -> {
+                    if (Boolean.TRUE.equals(paired)) {
+                        safeDismiss();
+                    }
+                }));
+            } catch (Exception ignored) {
             }
         }
 

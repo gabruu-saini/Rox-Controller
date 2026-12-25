@@ -91,6 +91,8 @@ public final class MainActivity extends Activity {
     private static final int REQ_VOICE_CHANNEL = 104;
     private static final int REQ_VOICE_AI = 105;
     private static final int REQ_PERM_AUDIO = 201;
+    private static final int REQ_PERM_CAMERA = 202;
+    private java.util.function.Consumer<Boolean> pendingQrCallback;
     private static final String DEFAULT_TV_IP = "192.168.1.6";
 
     private static final String TAB_REMOTE = "remote";
@@ -788,6 +790,13 @@ public final class MainActivity extends Activity {
         pairBtn.setGravity(Gravity.CENTER);
         pairBtn.setOnClickListener(v -> startPairing());
         card.addView(pairBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        TextView scanQrBtn = pillButton("Scan TV QR", colors.secondaryContainer, colors.onSecondaryContainer, 18, 13);
+        scanQrBtn.setGravity(Gravity.CENTER);
+        scanQrBtn.setOnClickListener(v -> startQrPairing(null));
+        LinearLayout.LayoutParams sqrLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sqrLp.topMargin = dp(10);
+        card.addView(scanQrBtn, sqrLp);
 
         pairWaitText = new TextView(this);
         pairWaitText.setText("On the TV, press Right → OK on Allow…");
@@ -4825,6 +4834,15 @@ public final class MainActivity extends Activity {
             } else {
                 updateWakeBadge(false);
             }
+        } else if (requestCode == REQ_PERM_CAMERA) {
+            java.util.function.Consumer<Boolean> cb = pendingQrCallback;
+            pendingQrCallback = null;
+            if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                launchQrScannerDialog(cb);
+            } else {
+                toast("Camera permission needed to scan TV QR");
+                if (cb != null) cb.accept(false);
+            }
         }
     }
 
@@ -4968,7 +4986,67 @@ public final class MainActivity extends Activity {
             public void onWizardClosed() {
                 refreshUndoCardVisibility();
             }
+
+            @Override
+            public void requestScanQr(java.util.function.Consumer<Boolean> onPaired) {
+                startQrPairing(onPaired);
+            }
         };
+    }
+
+    private void startQrPairing(java.util.function.Consumer<Boolean> onPaired) {
+        if (Build.VERSION.SDK_INT >= 23
+                && checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            pendingQrCallback = onPaired;
+            requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_PERM_CAMERA);
+            return;
+        }
+        launchQrScannerDialog(onPaired);
+    }
+
+    private void launchQrScannerDialog(java.util.function.Consumer<Boolean> onPaired) {
+        new QrScannerDialog(this, colors, pair -> {
+            toast("Pairing with " + pair.host + "…");
+            api.setHost(pair.host);
+            if (pairIpInput != null) pairIpInput.setText(pair.host);
+            netPool.execute(() -> {
+                TvApi.ApiResponse res = api.pairWithOtp(pair.otp);
+                if (res.isOk() && res.json != null && !res.json.optString("token", "").isEmpty()) {
+                    String tok = res.json.optString("token");
+                    main.post(() -> {
+                        api.setToken(tok);
+                        SecureKeyStore.putSecret(prefs, "token", tok);
+                        prefs.edit()
+                                .putString("tv_ip", pair.host)
+                                .putString("host", pair.host)
+                                .putBoolean("setup_done", true)
+                                .apply();
+                        fastPool.execute(api::warmFast);
+                        UiKit.haptic(this, hapticsEnabled, true);
+                        toast("Paired with TV via QR");
+                        if (onPaired != null) onPaired.accept(true);
+                        showAppShell();
+                        selectTab(currentTab);
+                        loadState();
+                    });
+                    return;
+                }
+                if (QrPairParser.shouldFallbackToPrompt(res.code)) {
+                    main.post(() -> {
+                        toast("Older TV detected — tap Allow on TV instead");
+                        if (onPaired != null) onPaired.accept(false);
+                        showPairScreen();
+                        startPairing();
+                    });
+                    return;
+                }
+                String msg = res.message();
+                main.post(() -> {
+                    toast(msg.isEmpty() ? "QR pairing failed" : msg);
+                    if (onPaired != null) onPaired.accept(false);
+                });
+            });
+        }).show();
     }
 
     private void openSetupWizard() {

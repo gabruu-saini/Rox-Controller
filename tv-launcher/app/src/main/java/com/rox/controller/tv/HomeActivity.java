@@ -1021,6 +1021,11 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
         public void wallpaperTimerChanged() {
             scheduleWallpaper();
         }
+
+        @Override
+        public void openQrPair() {
+            new QrPairDialog(HomeActivity.this).show();
+        }
     };
 
     private void launch(Intent i) {

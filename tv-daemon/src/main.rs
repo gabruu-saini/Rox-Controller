@@ -169,9 +169,9 @@ fn handle_conn(stream: TcpStream, st: &Shared) {
             .unwrap_or_default();
         let keep_alive = conn_hdr != "close";
 
-        // Internal loopback control routes (never reachable from Wi-Fi peers)
-        if is_loopback && req.path.starts_with("/internal/") {
-            if !secret_ok(&req, &st.cfg.secret) {
+        // Internal loopback control routes (never reachable from Wi-Fi peers, even with a valid token)
+        if req.path.starts_with("/internal/") {
+            if authorize_internal_request(is_loopback, &req.path, &req, &st.cfg.secret) != Some(200) {
                 let _ = send_json(&mut writer, 403, "{\"ok\":false,\"error\":\"forbidden\"}", false);
                 return;
             }
@@ -408,6 +408,9 @@ fn proxy_to_backend(req: &Req, st: &Shared, out: &mut TcpStream, ka: bool) -> st
     if let Some(ua) = req.headers.get("user-agent") {
         hdr.push_str(&format!("User-Agent: {}\r\n", ua));
     }
+    if let Some(rtok) = req.headers.get("x-rox-token") {
+        hdr.push_str(&format!("X-Rox-Token: {}\r\n", rtok));
+    }
     if let Some(tok) = req.headers.get("x-token") {
         hdr.push_str(&format!("X-Token: {}\r\n", tok));
     }
@@ -471,15 +474,38 @@ fn check_token(req: &Req, st: &Shared) -> bool {
     }
     {
         let g = st.tokens.read().unwrap();
-        if g.tokens.contains(&tok) {
+        if tokens_contain_ct(&g.tokens, &tok) {
             return true;
         }
     }
     if refresh_tokens_from_backend(st, false) {
         let g = st.tokens.read().unwrap();
-        return g.tokens.contains(&tok);
+        return tokens_contain_ct(&g.tokens, &tok);
     }
     false
+}
+
+fn tokens_contain_ct(tokens: &HashSet<String>, candidate: &str) -> bool {
+    if candidate.is_empty() {
+        return false;
+    }
+    let cb = candidate.as_bytes();
+    let mut matched = false;
+    for stored in tokens {
+        matched |= ct_eq(cb, stored.as_bytes());
+    }
+    core::hint::black_box(matched)
+}
+
+fn authorize_internal_request(is_loopback: bool, path: &str, req: &Req, secret: &str) -> Option<u16> {
+    if !path.starts_with("/internal/") {
+        return None;
+    }
+    if !is_loopback || !secret_ok(req, secret) {
+        Some(403)
+    } else {
+        Some(200)
+    }
 }
 
 fn refresh_tokens_from_backend(st: &Shared, force: bool) -> bool {
@@ -532,12 +558,17 @@ fn refresh_tokens_from_backend(st: &Shared, force: bool) -> bool {
 }
 
 fn extract_token(req: &Req) -> Option<String> {
+    if let Some(t) = req.headers.get("x-rox-token") {
+        if !t.is_empty() {
+            return Some(t.clone());
+        }
+    }
     if let Some(t) = req.headers.get("x-token") {
         if !t.is_empty() {
             return Some(t.clone());
         }
     }
-    req.query.get("t").cloned()
+    req.query.get("t").filter(|s| !s.is_empty()).cloned()
 }
 
 fn secret_ok(req: &Req, expected: &str) -> bool {
@@ -564,7 +595,12 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 fn is_open_path(p: &str) -> bool {
     matches!(
         p,
-        "/" | "/index.html" | "/icon.png" | "/favicon.ico" | "/api/pair" | "/api/pair/status"
+        "/" | "/index.html"
+            | "/icon.png"
+            | "/favicon.ico"
+            | "/api/pair"
+            | "/api/pair/status"
+            | "/api/pair/otp"
     )
 }
 
@@ -764,6 +800,7 @@ fn send_raw(
         403 => "Forbidden",
         404 => "Not Found",
         413 => "Payload Too Large",
+        429 => "Too Many Requests",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
         _ => "Error",
@@ -792,7 +829,27 @@ fn send_raw(
 
 #[cfg(test)]
 mod tests {
-    use super::ct_eq;
+    use super::*;
+
+    fn mk_req(path: &str, headers: &[(&str, &str)], query: &[(&str, &str)]) -> Req {
+        let mut h = HashMap::new();
+        for &(k, v) in headers {
+            h.insert(k.to_ascii_lowercase(), v.to_string());
+        }
+        let mut q = HashMap::new();
+        for &(k, v) in query {
+            q.insert(k.to_string(), v.to_string());
+        }
+        Req {
+            method: "GET".to_string(),
+            raw_target: path.to_string(),
+            path: path.to_string(),
+            query: q,
+            headers: h,
+            body: Vec::new(),
+            client_ip: "192.168.1.50".to_string(),
+        }
+    }
 
     #[test]
     fn test_ct_eq_cases() {
@@ -802,5 +859,57 @@ mod tests {
         assert!(!ct_eq(b"secret-token-123", b"Xecret-token-123"));
         assert!(!ct_eq(b"short", b"longer"));
         assert!(!ct_eq(b"longer", b"short"));
+    }
+
+    #[test]
+    fn test_internal_access_control() {
+        let req_with_both = mk_req(
+            "/internal/tokens",
+            &[("x-tvd-secret", "s3cr3t"), ("x-rox-token", "valid-tok")],
+            &[],
+        );
+        // Non-loopback client MUST get 403 even with valid secret and token
+        assert_eq!(authorize_internal_request(false, "/internal/tokens", &req_with_both, "s3cr3t"), Some(403));
+        // Loopback without matching secret gets 403
+        let req_no_sec = mk_req("/internal/tokens", &[("x-token", "valid-tok")], &[]);
+        assert_eq!(authorize_internal_request(true, "/internal/tokens", &req_no_sec, "s3cr3t"), Some(403));
+        // Loopback with matching secret is allowed
+        assert_eq!(authorize_internal_request(true, "/internal/tokens", &req_with_both, "s3cr3t"), Some(200));
+        // Non-internal paths bypass internal gate
+        let req_api = mk_req("/api/state", &[], &[]);
+        assert_eq!(authorize_internal_request(false, "/api/state", &req_api, "s3cr3t"), None);
+    }
+
+    #[test]
+    fn test_extract_token_dual_and_empty_fallthrough() {
+        let r1 = mk_req("/api/state", &[("X-Rox-Token", "rox"), ("X-Token", "legacy")], &[("t", "q")]);
+        assert_eq!(extract_token(&r1).as_deref(), Some("rox"));
+
+        let r2 = mk_req("/api/state", &[("X-Rox-Token", ""), ("X-Token", "legacy")], &[("t", "q")]);
+        assert_eq!(extract_token(&r2).as_deref(), Some("legacy"));
+
+        let r3 = mk_req("/api/state", &[("X-Rox-Token", ""), ("X-Token", "")], &[("t", "q")]);
+        assert_eq!(extract_token(&r3).as_deref(), Some("q"));
+
+        let r4 = mk_req("/api/state", &[], &[]);
+        assert_eq!(extract_token(&r4), None);
+
+        let r5 = mk_req("/api/state", &[], &[("t", "")]);
+        assert_eq!(extract_token(&r5), None);
+    }
+
+    #[test]
+    fn test_tokens_contain_ct_and_open_paths() {
+        let mut set = HashSet::new();
+        set.insert("tok-alpha-111".to_string());
+        set.insert("tok-beta-222".to_string());
+        assert!(tokens_contain_ct(&set, "tok-alpha-111"));
+        assert!(tokens_contain_ct(&set, "tok-beta-222"));
+        assert!(!tokens_contain_ct(&set, "tok-alpha-112"));
+        assert!(!tokens_contain_ct(&set, ""));
+        assert!(!tokens_contain_ct(&HashSet::new(), "tok-alpha-111"));
+
+        assert!(is_open_path("/api/pair/otp"));
+        assert!(!is_open_path("/internal/tokens"));
     }
 }

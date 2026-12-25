@@ -35,6 +35,9 @@ final class TvSetupController implements TvSetupWizard.Host {
         void onFinished(String tvIp, String token, boolean launchSimpleMode);
         void onToast(String message);
         default void onWizardClosed() {}
+        default void requestScanQr(Consumer<Boolean> onPaired) {
+            if (onPaired != null) onPaired.accept(false);
+        }
     }
 
     private final Activity activity;
@@ -817,6 +820,14 @@ final class TvSetupController implements TvSetupWizard.Host {
         }, "rox-direct-pair");
         t.setDaemon(true);
         t.start();
+    }
+
+    @Override
+    public void scanQrToPair(Consumer<Boolean> onDone) {
+        cancelProvision();
+        cb.requestScanQr(ok -> main.post(() -> {
+            if (!disposed && onDone != null) onDone.accept(Boolean.TRUE.equals(ok));
+        }));
     }
 
     @Override

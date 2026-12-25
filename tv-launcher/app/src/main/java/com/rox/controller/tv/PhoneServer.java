@@ -32,6 +32,7 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -220,9 +221,28 @@ final class PhoneServer {
         String ip = "";
     }
 
+    private static final QrOtpManager SHARED_OTP = new QrOtpManager();
+    private static volatile Runnable onQrPairedListener;
+
+    static String issueQrOtp() {
+        return SHARED_OTP.generate(System.currentTimeMillis());
+    }
+
+    static long getQrOtpRemainingMs() {
+        return SHARED_OTP.getRemainingMs(System.currentTimeMillis());
+    }
+
+    static void clearQrOtp() {
+        SHARED_OTP.clear();
+    }
+
+    static void setOnQrPairedListener(Runnable listener) {
+        onQrPairedListener = listener;
+    }
+
     /** Routes anyone on the network may call (pairing, the page itself); their bodies are tiny. */
     private static final Set<String> OPEN = new HashSet<>(java.util.Arrays.asList(
-            "/", "/index.html", "/icon.png", "/favicon.ico", "/api/pair", "/api/pair/status"));
+            "/", "/index.html", "/icon.png", "/favicon.ico", "/api/pair", "/api/pair/status", "/api/pair/otp"));
     private static final int MAX_OPEN_BODY = 4096;
 
     private void handle(Socket s) {
@@ -333,7 +353,8 @@ final class PhoneServer {
     private static void send(OutputStream out, int code, String type, byte[] body, String extra, boolean keepAlive) throws Exception {
         String status = code == 200 ? "OK" : code == 400 ? "Bad Request" : code == 401 ? "Unauthorized"
                 : code == 404 ? "Not Found" : code == 405 ? "Method Not Allowed"
-                : code == 413 ? "Payload Too Large" : code == 500 ? "Internal Server Error" : "Error";
+                : code == 413 ? "Payload Too Large" : code == 429 ? "Too Many Requests"
+                : code == 500 ? "Internal Server Error" : "Error";
         String head = "HTTP/1.1 " + code + " " + status + "\r\n"
                 + "Content-Type: " + type + "\r\n"
                 + "Content-Length: " + body.length + "\r\n"
@@ -381,6 +402,9 @@ final class PhoneServer {
                 return;
             case "/api/pair/status":
                 json(out, 200, pairStatus(param(r, "id"), r.ip), ka);
+                return;
+            case "/api/pair/otp":
+                handlePairOtp(r, out, ka);
                 return;
         }
         if (!authorised(r)) {
@@ -824,21 +848,80 @@ final class PhoneServer {
 
     // ---------------------------------------------------------------- pairing
 
+    static String extractAuthToken(Map<String, String> headers, Map<String, String> query) {
+        if (headers != null) {
+            String rox = headers.get("x-rox-token");
+            if (rox != null && !rox.isEmpty()) return rox;
+            String leg = headers.get("x-token");
+            if (leg != null && !leg.isEmpty()) return leg;
+        }
+        if (query != null) {
+            String q = query.get("t");
+            if (q != null && !q.isEmpty()) return q;
+        }
+        return null;
+    }
+
+    static boolean containsTokenConstantTime(Set<String> tokens, String candidate) {
+        if (tokens == null || candidate == null || candidate.isEmpty()) return false;
+        byte[] cand = candidate.getBytes(StandardCharsets.UTF_8);
+        boolean matched = false;
+        for (String stored : tokens) {
+            if (stored == null || stored.isEmpty()) continue;
+            matched |= MessageDigest.isEqual(cand, stored.getBytes(StandardCharsets.UTF_8));
+        }
+        return matched;
+    }
+
     private boolean authorised(Req r) {
-        String t = r.headers.get("x-token");
-        if (t == null) t = r.query.get("t");
-        return t != null && !t.isEmpty() && prefs.getStringSet("tokens", new HashSet<>()).contains(t);
+        String t = extractAuthToken(r.headers, r.query);
+        if (t == null || t.isEmpty()) return false;
+        return containsTokenConstantTime(prefs.getStringSet("tokens", new HashSet<>()), t);
     }
 
     /** Revokes the calling phone's token, so "Unpair this phone" really cuts it off. */
     private synchronized void unpair(Req r) {
-        String t = r.headers.get("x-token");
-        if (t == null) t = r.query.get("t");
+        String t = extractAuthToken(r.headers, r.query);
+        if (t == null || t.isEmpty()) return;
         Set<String> tokens = new HashSet<>(prefs.getStringSet("tokens", new HashSet<>()));
-        if (tokens.remove(t)) {
+        byte[] cand = t.getBytes(StandardCharsets.UTF_8);
+        String toRemove = null;
+        for (String stored : tokens) {
+            if (stored != null && !stored.isEmpty()
+                    && MessageDigest.isEqual(cand, stored.getBytes(StandardCharsets.UTF_8))) {
+                toRemove = stored;
+            }
+        }
+        if (toRemove != null && tokens.remove(toRemove)) {
             prefs.edit().putStringSet("tokens", tokens).apply();
             notifyTvdReload();
         }
+    }
+
+    private synchronized void handlePairOtp(Req r, OutputStream out, boolean ka) throws Exception {
+        if (!"POST".equals(r.method)) {
+            json(out, 405, err("method not allowed"), ka);
+            return;
+        }
+        String otp = param(r, "otp");
+        QrOtpManager.Result res = SHARED_OTP.verifyAndConsume(otp, r.ip, System.currentTimeMillis());
+        if (res == QrOtpManager.Result.RATE_LIMITED) {
+            json(out, 429, err("Too many attempts. Generate a new QR code on TV."), ka);
+            return;
+        }
+        if (res != QrOtpManager.Result.OK) {
+            json(out, 403, err("Invalid or expired QR code."), ka);
+            return;
+        }
+        String token = randomHex(16);
+        Set<String> tokens = new HashSet<>(prefs.getStringSet("tokens", new HashSet<>()));
+        tokens.add(token);
+        prefs.edit().putStringSet("tokens", tokens).apply();
+        notifyTvdReload();
+        Runnable cb = onQrPairedListener;
+        if (cb != null) runOnMain(cb);
+        runOnMain(() -> Toast.makeText(c, "Phone paired via QR", Toast.LENGTH_SHORT).show());
+        json(out, 200, ok().put("token", token), ka);
     }
 
     private synchronized JSONObject startPairing(Req r) throws Exception {
