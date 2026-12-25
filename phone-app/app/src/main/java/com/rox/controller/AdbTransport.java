@@ -12,6 +12,8 @@ import java.net.NoRouteToHostException;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
+import java.security.KeyPair;
+import java.security.cert.X509Certificate;
 import java.util.Locale;
 
 import dadb.AdbKeyPair;
@@ -108,6 +110,16 @@ public interface AdbTransport extends Closeable {
 
     static AdbTransport createTcp(String host, int port, AdbKeyPair keyPair) {
         return new TcpAdbTransport(host, port, keyPair);
+    }
+
+    /** Creates a TLS-capable transport (STLS mTLS for Android 11+ wireless connect ports). */
+    static AdbTransport createTls(Context context, String host, int port) {
+        return new TcpAdbTransport(context, host, port, true);
+    }
+
+    static AdbTransport createTls(
+            String host, int port, AdbKeyPair keyPair, KeyPair tlsKeyPair, X509Certificate clientCert) {
+        return new TcpAdbTransport(host, port, keyPair, tlsKeyPair, clientCert);
     }
 
     /** Result of a single ADB shell command execution. */
@@ -214,19 +226,27 @@ public interface AdbTransport extends Closeable {
         private final Context appContext;
         private final String host;
         private final int port;
+        private final boolean preferTls;
         private final Object lock = new Object();
 
         private AdbKeyPair keyPair;
+        private KeyPair tlsKeyPair;
+        private X509Certificate clientCert;
         private Dadb adb;
         private volatile boolean connected;
 
         public TcpAdbTransport(Context context, String host, int port) {
+            this(context, host, port, false);
+        }
+
+        public TcpAdbTransport(Context context, String host, int port, boolean preferTls) {
             if (context == null) {
                 throw new IllegalArgumentException("Context must not be null");
             }
             this.appContext = context.getApplicationContext();
             this.host = sanitizeHost(host);
             this.port = port > 0 && port <= 65535 ? port : DEFAULT_PORT;
+            this.preferTls = preferTls;
         }
 
         public TcpAdbTransport(String host, int port, AdbKeyPair keyPair) {
@@ -236,7 +256,22 @@ public interface AdbTransport extends Closeable {
             this.appContext = null;
             this.host = sanitizeHost(host);
             this.port = port > 0 && port <= 65535 ? port : DEFAULT_PORT;
+            this.preferTls = false;
             this.keyPair = keyPair;
+        }
+
+        public TcpAdbTransport(
+                String host, int port, AdbKeyPair keyPair, KeyPair tlsKeyPair, X509Certificate clientCert) {
+            if (keyPair == null || tlsKeyPair == null || clientCert == null) {
+                throw new IllegalArgumentException("ADB and TLS credentials must not be null");
+            }
+            this.appContext = null;
+            this.host = sanitizeHost(host);
+            this.port = port > 0 && port <= 65535 ? port : DEFAULT_PORT;
+            this.preferTls = true;
+            this.keyPair = keyPair;
+            this.tlsKeyPair = tlsKeyPair;
+            this.clientCert = clientCert;
         }
 
         @Override
@@ -256,7 +291,7 @@ public interface AdbTransport extends Closeable {
 
         @Override
         public String transportName() {
-            return "ADB TCP (" + host + ":" + port + ")";
+            return (preferTls ? "ADB TLS (" : "ADB TCP (") + host + ":" + port + ")";
         }
 
         @Override
@@ -288,7 +323,20 @@ public interface AdbTransport extends Closeable {
                 probeTcpReachable(host, port, connMs);
 
                 try {
-                    Dadb client = Dadb.Companion.create(host, port, kp, connMs, authMs);
+                    Dadb client;
+                    if (preferTls) {
+                        KeyPair tkp = this.tlsKeyPair;
+                        X509Certificate cert = this.clientCert;
+                        if (tkp == null || cert == null) {
+                            tkp = AdbKeyStore.loadOrCreateKeyPair(appContext);
+                            cert = AdbKeyStore.loadOrCreateCertificate(appContext);
+                            this.tlsKeyPair = tkp;
+                            this.clientCert = cert;
+                        }
+                        client = TlsDadb.connect(host, port, kp, tkp, cert, connMs, authMs);
+                    } else {
+                        client = Dadb.Companion.create(host, port, kp, connMs, authMs);
+                    }
                     // dadb creates connections lazily; trigger the ADB CNXN/AUTH handshake now.
                     AdbShellResponse resp = client.shell("echo rox_adb_ok");
                     if (resp == null) {
