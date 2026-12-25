@@ -2,14 +2,27 @@ package com.rox.controller;
 
 import android.content.Context;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
+import java.security.GeneralSecurityException;
+import java.security.KeyFactory;
+import java.security.KeyPair;
 import java.security.MessageDigest;
+import java.security.PrivateKey;
+import java.security.PublicKey;
+import java.security.cert.CertificateFactory;
+import java.security.cert.X509Certificate;
+import java.security.interfaces.RSAPrivateCrtKey;
+import java.security.spec.RSAPublicKeySpec;
+import java.util.Arrays;
 import java.util.Locale;
 
 import dadb.AdbKeyPair;
+import dadb.PKCS8;
 
 /**
  * Thread-safe persistent RSA ADB keypair storage in {@code filesDir/adb/}.
@@ -19,6 +32,7 @@ public final class AdbKeyStore {
     public static final String KEY_DIR = "adb";
     public static final String PRIVATE_KEY_NAME = "adbkey";
     public static final String PUBLIC_KEY_NAME = "adbkey.pub";
+    public static final String CERT_NAME = "adbkey.x509.der";
 
     private static final Object LOCK = new Object();
 
@@ -63,6 +77,73 @@ public final class AdbKeyStore {
                 }
             }
             return generateFreshLocked(dir, priv, pub);
+        }
+    }
+
+    /**
+     * Loads the persistent RSA-2048 {@link KeyPair} backed by {@code adbkey} (PKCS#8)
+     * without changing {@code dadb.AdbKeyPair}'s on-disk format.
+     */
+    public static KeyPair loadOrCreateKeyPair(Context context) throws IOException {
+        return loadOrCreateKeyPair(getKeyDir(context));
+    }
+
+    public static KeyPair loadOrCreateKeyPair(File dir) throws IOException {
+        synchronized (LOCK) {
+            loadOrCreate(dir);
+            File priv = new File(dir, PRIVATE_KEY_NAME);
+            byte[] pkcs8Bytes = readBytesLimited(priv, 16 * 1024);
+            try {
+                PrivateKey privateKey = PKCS8.INSTANCE.parse(pkcs8Bytes);
+                if (!(privateKey instanceof RSAPrivateCrtKey)) {
+                    throw new IOException("ADB private key is not an RSA CRT key.");
+                }
+                RSAPrivateCrtKey crt = (RSAPrivateCrtKey) privateKey;
+                PublicKey publicKey = KeyFactory.getInstance("RSA").generatePublic(
+                        new RSAPublicKeySpec(crt.getModulus(), crt.getPublicExponent()));
+                return new KeyPair(publicKey, privateKey);
+            } catch (IOException e) {
+                throw e;
+            } catch (GeneralSecurityException e) {
+                throw new IOException("Could not derive RSA KeyPair from adbkey.", e);
+            }
+        }
+    }
+
+    /**
+     * Loads or generates a self-signed X.509 v3 certificate matching {@code adbkey}
+     * for Android 11+ Wireless Debugging mTLS client authentication.
+     */
+    public static X509Certificate loadOrCreateCertificate(Context context) throws IOException {
+        return loadOrCreateCertificate(getKeyDir(context));
+    }
+
+    public static X509Certificate loadOrCreateCertificate(File dir) throws IOException {
+        synchronized (LOCK) {
+            KeyPair kp = loadOrCreateKeyPair(dir);
+            File certFile = new File(dir, CERT_NAME);
+            if (isUsableFile(certFile)) {
+                try {
+                    byte[] raw = readBytesLimited(certFile, 16 * 1024);
+                    X509Certificate existing = (X509Certificate) CertificateFactory.getInstance("X.509")
+                            .generateCertificate(new ByteArrayInputStream(raw));
+                    existing.checkValidity();
+                    if (Arrays.equals(existing.getPublicKey().getEncoded(), kp.getPublic().getEncoded())) {
+                        return existing;
+                    }
+                } catch (Exception ignored) {
+                    // Expired, mismatched, or corrupt cert — rebuild cleanly.
+                }
+            }
+            try {
+                X509Certificate fresh = AdbX509CertBuilder.buildSelfSigned(kp);
+                try (FileOutputStream out = new FileOutputStream(certFile)) {
+                    out.write(fresh.getEncoded());
+                }
+                return fresh;
+            } catch (GeneralSecurityException e) {
+                throw new IOException("Could not build self-signed ADB X.509 certificate.", e);
+            }
         }
     }
 

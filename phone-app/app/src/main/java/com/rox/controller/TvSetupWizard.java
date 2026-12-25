@@ -811,8 +811,9 @@ final class TvSetupWizard {
             android11Body.setPadding(0, dp(10), 0, 0);
 
             TextView infoTxt = makeText(
-                    "• Classic Android TV (Android 9/10, Mi TV): Enable Developer Options → USB / Network Debugging. Port defaults to 5555.\n"
-                            + "• Android 11+ / Google TV: Open Developer Options → Wireless Debugging, check the IP & custom port shown there (e.g. 192.168.1.50:39411), and enter it above or in the port box below.",
+                    "• Classic Android TV (port 5555): Enable Developer Options → USB / Network Debugging, then enter the TV IP above.\n"
+                            + "• Already installed Rox Controller on your TV? Tap \"Scan TV QR\" below to connect without ADB.\n"
+                            + "• Android 11+ Wireless Debugging (6-digit pairing): Full in-app pairing requires an Android 12+ phone (API 31+) and is coming in the next update. Until then, enable TCP ADB (port 5555) or run 'adb tcpip 5555' once from a computer.",
                     12.5f, colors.onSurfaceVariant, false);
             infoTxt.setLineSpacing(dp(2), 1.08f);
             android11Body.addView(infoTxt);
