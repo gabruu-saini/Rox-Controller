@@ -147,4 +147,19 @@ public class PhoneServerTest {
         assertEquals(QrOtpManager.Result.RATE_LIMITED, gMgr.verifyAndConsume("bad", "10.0.0.99", t0 + 100L));
         assertEquals(QrOtpManager.Result.RATE_LIMITED, gMgr.verifyAndConsume(gOtp, "10.0.0.200", t0 + 200L));
     }
+
+    @Test
+    public void isSafeWebUrlAllowsOnlyCleanHttpAndHttps() {
+        assertTrue(PhoneServer.isSafeWebUrl("https://example.com/article"));
+        assertTrue(PhoneServer.isSafeWebUrl("http://docs.example.org/guide"));
+        assertFalse(PhoneServer.isSafeWebUrl("file:///etc/passwd"));
+        assertFalse(PhoneServer.isSafeWebUrl("javascript:alert(1)"));
+        assertFalse(PhoneServer.isSafeWebUrl("intent://foo"));
+        assertFalse(PhoneServer.isSafeWebUrl("content://foo"));
+        assertFalse(PhoneServer.isSafeWebUrl("data:text/plain,hi"));
+        assertFalse(PhoneServer.isSafeWebUrl("https://example.com/a;id"));
+        assertFalse(PhoneServer.isSafeWebUrl("https://example.com/a&b=1"));
+        assertFalse(PhoneServer.isSafeWebUrl("https://example.com/a b"));
+        assertFalse(PhoneServer.isSafeWebUrl(""));
+    }
 }

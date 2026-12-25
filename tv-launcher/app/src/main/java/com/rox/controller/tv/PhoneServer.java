@@ -527,6 +527,15 @@ final class PhoneServer {
             case "/api/youtube":
                 json(out, 200, youtube(param(r, "url")), ka);
                 return;
+            case "/api/open_url": {
+                String u = param(r, "url");
+                if (!isSafeWebUrl(u)) {
+                    json(out, 400, err("Only safe http:// or https:// links are allowed"), ka);
+                    return;
+                }
+                json(out, 200, openWebUrl(u), ka);
+                return;
+            }
             case "/api/play":
                 json(out, 200, playDeepLink(param(r, "app"), param(r, "uri"), param(r, "q"),
                         "1".equals(param(r, "play"))), ka);
@@ -1224,6 +1233,53 @@ final class PhoneServer {
             }
         }
         return err("no input called " + q);
+    }
+
+    static boolean isSafeWebUrl(String url) {
+        if (url == null || url.isEmpty() || url.length() > 2048) return false;
+        for (int i = 0; i < url.length(); i++) {
+            char ch = url.charAt(i);
+            if (ch < 0x20 || ch == 0x7F || Character.isWhitespace(ch)) return false;
+            if (ch == '`' || ch == '$' || ch == ';' || ch == '|' || ch == '&' || ch == '<' || ch == '>') {
+                return false;
+            }
+        }
+        try {
+            java.net.URI uri = new java.net.URI(url);
+            String scheme = uri.getScheme();
+            if (scheme == null) return false;
+            String sl = scheme.toLowerCase(Locale.US);
+            if (!"http".equals(sl) && !"https".equals(sl)) return false;
+            if (uri.getRawUserInfo() != null) return false;
+            String host = uri.getHost();
+            return host != null && !host.isEmpty();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** Opens a validated http/https URL in mrowser (preferred) or the TV's default browser. */
+    private JSONObject openWebUrl(String url) throws Exception {
+        Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        String browser = "default";
+        try {
+            c.getPackageManager().getPackageInfo("net.mrowser", 0);
+            Intent mrowserIntent = new Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                    .setPackage("net.mrowser")
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            if (mrowserIntent.resolveActivity(c.getPackageManager()) != null) {
+                i = mrowserIntent;
+                browser = "net.mrowser";
+            }
+        } catch (Exception ignored) {
+        }
+        if (i.resolveActivity(c.getPackageManager()) == null) {
+            return err("No browser installed on TV");
+        }
+        final Intent launch = i;
+        runOnMain(() -> c.startActivity(launch));
+        return ok().put("url", url).put("browser", browser);
     }
 
     /** Plays a YouTube link (watch, youtu.be, shorts) in the TV's YouTube app. */

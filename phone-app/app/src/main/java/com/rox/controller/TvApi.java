@@ -368,6 +368,7 @@ final class TvApi {
     ApiResponse openApp(String pkg) { return postJson("/api/open?app=" + enc(pkg), null); }
     ApiResponse openInput(String label) { return postJson("/api/input?name=" + enc(label), null); }
     ApiResponse youtube(String url) { return postJson("/api/youtube?url=" + enc(url), null); }
+    ApiResponse openUrl(String url) { return postJson("/api/open_url?url=" + enc(url), null); }
     ApiResponse playMedia(String app, String query, String uri, boolean autoPlay) {
         StringBuilder path = new StringBuilder("/api/play?app=").append(enc(app));
         if (uri != null && !uri.isEmpty()) path.append("&uri=").append(enc(uri));
