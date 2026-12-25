@@ -1044,25 +1044,86 @@ public final class TvProvisioner {
                 animW, animT, animA, dnsMode, dnsSpec, homePkg);
     }
 
+    static final int MIN_OPTIONAL_HEADROOM_MB = 150;
+    static final int EST_MROWSER_INSTALL_MB = 15;
+    static final int EST_KODI_INSTALL_MB = 100;
+    static final String BADGE_HASH_VERIFIED = "SHA-256 verified";
+    static final String BADGE_HASH_UNVERIFIED = "Official HTTPS · unverified hash";
+
+    static final class ClassifiedPackages {
+        final Set<String> enabledUser;
+        final Set<String> disabledUser;
+        final Set<String> enabledSys;
+        final Set<String> disabledSys;
+
+        ClassifiedPackages(Set<String> enabledUser, Set<String> disabledUser,
+                           Set<String> enabledSys, Set<String> disabledSys) {
+            this.enabledUser = enabledUser;
+            this.disabledUser = disabledUser;
+            this.enabledSys = enabledSys;
+            this.disabledSys = disabledSys;
+        }
+    }
+
+    /**
+     * Pure-Java package classification seam. When an older ROM doesn't combine {@code -d} with
+     * {@code -3}/{@code -s}, cross-checks {@code pm list packages -d} against {@code -3} and
+     * {@code -s} so disabled user apps are never misclassified as system apps.
+     */
+    static ClassifiedPackages classifyPackages(String enabledUserOut, String enabledSysOut,
+                                               String disabledUserOut, String disabledSysOut,
+                                               String allDisabledOut,
+                                               String allUserOut, String allSysOut) {
+        Set<String> enabledUser = parsePackageList(enabledUserOut);
+        Set<String> enabledSys = parsePackageList(enabledSysOut);
+        Set<String> disabledUser = parsePackageList(disabledUserOut);
+        Set<String> disabledSys = parsePackageList(disabledSysOut);
+
+        if (disabledUser.isEmpty() && disabledSys.isEmpty()) {
+            Set<String> allDisabled = parsePackageList(allDisabledOut);
+            Set<String> allUser = parsePackageList(allUserOut);
+            Set<String> allSys = parsePackageList(allSysOut);
+            for (String p : allDisabled) {
+                if (allUser.contains(p)) {
+                    disabledUser.add(p);
+                    enabledUser.remove(p);
+                } else if (allSys.contains(p)) {
+                    disabledSys.add(p);
+                    enabledSys.remove(p);
+                } else {
+                    disabledSys.add(p);
+                    enabledSys.remove(p);
+                }
+            }
+        }
+        return new ClassifiedPackages(enabledUser, disabledUser, enabledSys, disabledSys);
+    }
+
     private List<AppEntry> listInstalledApps(AdbTransport adb, ProgressListener listener) {
-        Set<String> enabledUser = parsePackageList(safeShell(adb, "pm list packages -e -3"));
-        Set<String> enabledSys = parsePackageList(safeShell(adb, "pm list packages -e -s"));
-        Set<String> disabledUser = parsePackageList(safeShell(adb, "pm list packages -d -3"));
-        Set<String> disabledSys = parsePackageList(safeShell(adb, "pm list packages -d -s"));
+        String e3 = safeShell(adb, "pm list packages -e -3");
+        String es = safeShell(adb, "pm list packages -e -s");
+        String d3 = safeShell(adb, "pm list packages -d -3");
+        String ds = safeShell(adb, "pm list packages -d -s");
+        String allDisabled = "";
+        String allUser = "";
+        String allSys = "";
 
         // Fallback if older ROM doesn't combine -d with -3/-s cleanly.
-        if (disabledUser.isEmpty() && disabledSys.isEmpty()) {
-            Set<String> allDisabled = parsePackageList(safeShell(adb, "pm list packages -d"));
-            for (String p : allDisabled) {
-                disabledSys.add(p);
+        if (parsePackageList(d3).isEmpty() && parsePackageList(ds).isEmpty()) {
+            allDisabled = safeShell(adb, "pm list packages -d");
+            if (!parsePackageList(allDisabled).isEmpty()) {
+                allUser = safeShell(adb, "pm list packages -3");
+                allSys = safeShell(adb, "pm list packages -s");
             }
         }
 
+        ClassifiedPackages cls = classifyPackages(e3, es, d3, ds, allDisabled, allUser, allSys);
+
         Map<String, AppEntry> byPkg = new LinkedHashMap<>();
-        addEntries(byPkg, enabledUser, false, true);
-        addEntries(byPkg, disabledUser, false, false);
-        addEntries(byPkg, enabledSys, true, true);
-        addEntries(byPkg, disabledSys, true, false);
+        addEntries(byPkg, cls.enabledUser, false, true);
+        addEntries(byPkg, cls.disabledUser, false, false);
+        addEntries(byPkg, cls.enabledSys, true, true);
+        addEntries(byPkg, cls.disabledSys, true, false);
 
         List<AppEntry> list = new ArrayList<>(byPkg.values());
         list.sort(Comparator
@@ -1070,7 +1131,7 @@ public final class TvProvisioner {
                 .thenComparing(a -> !a.isEnabled)
                 .thenComparing(a -> a.label.toLowerCase(Locale.US)));
         emitLog(listener, "Inspected " + list.size() + " TV packages ("
-                + (enabledUser.size() + disabledUser.size()) + " user apps).");
+                + (cls.enabledUser.size() + cls.disabledUser.size()) + " user apps).");
         return list;
     }
 
@@ -1531,17 +1592,109 @@ public final class TvProvisioner {
         final boolean mrowserReady;
         final boolean kodiReady;
         final boolean defaultBrowserUpdated;
+        final boolean mrowserHashVerified;
+        final boolean kodiHashVerified;
+        final String mrowserHashBadge;
+        final String kodiHashBadge;
 
         OptionalInstallOutcome(List<String> newlyInstalledPackages, List<String> warnings,
                                String prevDefaultBrowser, boolean mrowserReady,
                                boolean kodiReady, boolean defaultBrowserUpdated) {
+            this(newlyInstalledPackages, warnings, prevDefaultBrowser, mrowserReady, kodiReady,
+                    defaultBrowserUpdated, false, false, BADGE_HASH_UNVERIFIED, BADGE_HASH_UNVERIFIED);
+        }
+
+        OptionalInstallOutcome(List<String> newlyInstalledPackages, List<String> warnings,
+                               String prevDefaultBrowser, boolean mrowserReady,
+                               boolean kodiReady, boolean defaultBrowserUpdated,
+                               boolean mrowserHashVerified, boolean kodiHashVerified,
+                               String mrowserHashBadge, String kodiHashBadge) {
             this.newlyInstalledPackages = Collections.unmodifiableList(new ArrayList<>(newlyInstalledPackages));
             this.warnings = Collections.unmodifiableList(new ArrayList<>(warnings));
             this.prevDefaultBrowser = safe(prevDefaultBrowser);
             this.mrowserReady = mrowserReady;
             this.kodiReady = kodiReady;
             this.defaultBrowserUpdated = defaultBrowserUpdated;
+            this.mrowserHashVerified = mrowserHashVerified;
+            this.kodiHashVerified = kodiHashVerified;
+            this.mrowserHashBadge = safe(mrowserHashBadge);
+            this.kodiHashBadge = safe(kodiHashBadge);
         }
+    }
+
+    static final class DownloadedApk {
+        final File file;
+        final boolean hashVerified;
+        final String hashBadge;
+
+        DownloadedApk(File file, boolean hashVerified, String hashBadge) {
+            this.file = file;
+            this.hashVerified = hashVerified;
+            this.hashBadge = safe(hashBadge);
+        }
+    }
+
+    /** Returns null when free /data space is sufficient, or a clear user-facing error message otherwise. */
+    static String checkOptionalApkSpace(int freeMb, int estimatedInstallMb, String appLabel) {
+        String label = (appLabel == null || appLabel.trim().isEmpty()) ? "optional app" : appLabel.trim();
+        int neededMb = MIN_OPTIONAL_HEADROOM_MB + Math.max(0, estimatedInstallMb);
+        if (freeMb <= 0) {
+            return "Could not verify free TV storage (/data); skipped " + label + " to avoid filling TV storage.";
+        }
+        if (freeMb < neededMb) {
+            return "Not enough free TV storage for " + label + " (" + freeMb + " MB free, need " + neededMb + " MB).";
+        }
+        return null;
+    }
+
+    static String parseGitHubAssetDigestSha256(JSONObject asset) {
+        if (asset == null) return "";
+        String raw = asset.optString("digest", "").trim().toLowerCase(Locale.US);
+        if (raw.startsWith("sha256:")) {
+            raw = raw.substring("sha256:".length()).trim();
+        }
+        Matcher m = HEX64.matcher(raw);
+        return m.matches() ? m.group(1).toLowerCase(Locale.US) : "";
+    }
+
+    static String resolveExpectedSha256(JSONObject asset, Map<String, String> checksumMap, String fileName) {
+        String fromDigest = parseGitHubAssetDigestSha256(asset);
+        if (!fromDigest.isEmpty()) return fromDigest;
+        String fromMap = lookupChecksum(checksumMap, fileName);
+        if (fromMap != null && !fromMap.isEmpty()) {
+            Matcher m = HEX64.matcher(fromMap.trim().toLowerCase(Locale.US));
+            if (m.matches()) return m.group(1).toLowerCase(Locale.US);
+        }
+        return "";
+    }
+
+    static boolean verifySha256ConstantTime(String expectedHex, String actualHex) {
+        if (expectedHex == null || actualHex == null) return false;
+        String e = expectedHex.trim().toLowerCase(Locale.US);
+        String a = actualHex.trim().toLowerCase(Locale.US);
+        if (e.length() != 64 || a.length() != 64) return false;
+        return MessageDigest.isEqual(
+                e.getBytes(StandardCharsets.US_ASCII),
+                a.getBytes(StandardCharsets.US_ASCII));
+    }
+
+    static String parseOptionalChecksumLink(String dirUrl, String html, String apkFileName) {
+        if (dirUrl == null || dirUrl.isEmpty() || html == null || html.isEmpty() || apkFileName == null) return null;
+        String base = dirUrl.endsWith("/") ? dirUrl : (dirUrl + "/");
+        String[] candidates = {apkFileName + ".sha256", "SHA256SUMS", "SHA256SUMS.txt"};
+        String lowerHtml = html.toLowerCase(Locale.US);
+        for (String c : candidates) {
+            if (lowerHtml.contains("href=\"" + c.toLowerCase(Locale.US) + "\"")
+                    || lowerHtml.contains("href='" + c.toLowerCase(Locale.US) + "'")) {
+                return base + c;
+            }
+        }
+        return null;
+    }
+
+    static String evaluateHashBadge(String expectedSha256) {
+        return (expectedSha256 != null && expectedSha256.trim().length() == 64)
+                ? BADGE_HASH_VERIFIED : BADGE_HASH_UNVERIFIED;
     }
 
     static String resolveKodiMirrorDir(String primaryAbi, String abiListCsv) {
@@ -1630,6 +1783,10 @@ public final class TvProvisioner {
         boolean mrowserReady = false;
         boolean kodiReady = false;
         boolean browserUpdated = false;
+        boolean mrowserHashVerified = false;
+        boolean kodiHashVerified = false;
+        String mrowserHashBadge = BADGE_HASH_UNVERIFIED;
+        String kodiHashBadge = BADGE_HASH_UNVERIFIED;
 
         if (adb == null || (!wantMrowser && !wantKodi)) {
             return new OptionalInstallOutcome(newlyInstalled, warnings, prevBrowser, false, false, false);
@@ -1643,16 +1800,23 @@ public final class TvProvisioner {
                 prevBrowser = readDefaultBrowserHolder(adb);
                 boolean installed = isPackageInstalled(adb, TvPersonalizePlan.MROWSER_PKG);
                 if (!installed) {
+                    int freeMb = parseStorageFreeMb(safeShell(adb, "df -k /data 2>/dev/null || df /data 2>/dev/null"));
+                    String spaceErr = checkOptionalApkSpace(freeMb, EST_MROWSER_INSTALL_MB, "mrowser");
+                    if (spaceErr != null) {
+                        throw new IOException(spaceErr);
+                    }
                     emitLog(listener, "Downloading latest mrowser release over HTTPS…");
-                    File apk = downloadLatestMrowserApk(dlDir, listener);
+                    DownloadedApk dl = downloadLatestMrowserApk(dlDir, listener);
+                    mrowserHashVerified = dl.hashVerified;
+                    mrowserHashBadge = dl.hashBadge;
                     try {
-                        emitLog(listener, "Installing mrowser on TV…");
-                        installApkWithReconnectCheck(adb, TvPersonalizePlan.MROWSER_PKG, apk, listener);
+                        emitLog(listener, "Installing mrowser on TV (" + dl.hashBadge + ")…");
+                        installApkWithReconnectCheck(adb, TvPersonalizePlan.MROWSER_PKG, dl.file, listener);
                         newlyInstalled.add(TvPersonalizePlan.MROWSER_PKG);
                         installed = true;
-                        emitLog(listener, "Installed net.mrowser.");
+                        emitLog(listener, "Installed net.mrowser (" + dl.hashBadge + ").");
                     } finally {
-                        safeDelete(apk);
+                        safeDelete(dl.file);
                     }
                 } else {
                     emitLog(listener, "mrowser is already installed — configuring defaults.");
@@ -1672,6 +1836,11 @@ public final class TvProvisioner {
             try {
                 boolean installed = isPackageInstalled(adb, TvPersonalizePlan.KODI_PKG);
                 if (!installed) {
+                    int freeMb = parseStorageFreeMb(safeShell(adb, "df -k /data 2>/dev/null || df /data 2>/dev/null"));
+                    String spaceErr = checkOptionalApkSpace(freeMb, EST_KODI_INSTALL_MB, "Kodi");
+                    if (spaceErr != null) {
+                        throw new IOException(spaceErr);
+                    }
                     String abi = safeShell(adb, "getprop ro.product.cpu.abi");
                     String abilist = safeShell(adb, "getprop ro.product.cpu.abilist");
                     String dirUrl = resolveKodiDirectoryUrl(abi, abilist);
@@ -1684,16 +1853,34 @@ public final class TvProvisioner {
                     if (apkUrl == null) {
                         throw new IOException("Could not find a stable Kodi APK at " + dirUrl);
                     }
-                    File apk = downloadOptionalApk(apkUrl, new File(dlDir, "kodi_latest.apk"),
-                            MAX_OPTIONAL_APK_BYTES, "Kodi", false, listener);
+                    String apkFileName = baseName(apkUrl);
+                    String expectedSha = "";
+                    String sumUrl = parseOptionalChecksumLink(dirUrl, html, apkFileName);
+                    if (sumUrl != null) {
+                        try {
+                            String sumTxt = httpGetTextAnyHttps(sumUrl, MAX_TEXT_BYTES, "text/plain");
+                            Map<String, String> parsed = parseChecksumsFromText(sumTxt);
+                            expectedSha = resolveExpectedSha256(null, parsed, apkFileName);
+                            if (expectedSha.isEmpty()) {
+                                Matcher hm = HEX64.matcher(sumTxt.trim().toLowerCase(Locale.US));
+                                if (hm.find()) expectedSha = hm.group(1).toLowerCase(Locale.US);
+                            }
+                        } catch (Exception ce) {
+                            emitLog(listener, "Could not fetch Kodi checksum file: " + safeMsg(ce));
+                        }
+                    }
+                    DownloadedApk dl = downloadOptionalApk(apkUrl, new File(dlDir, "kodi_latest.apk"),
+                            MAX_OPTIONAL_APK_BYTES, "Kodi", false, expectedSha, 3, 7, listener);
+                    kodiHashVerified = dl.hashVerified;
+                    kodiHashBadge = dl.hashBadge;
                     try {
-                        emitLog(listener, "Installing Kodi on TV (this may take a minute)…");
-                        installApkWithReconnectCheck(adb, TvPersonalizePlan.KODI_PKG, apk, listener);
+                        emitLog(listener, "Installing Kodi on TV (" + dl.hashBadge + ", may take a minute)…");
+                        installApkWithReconnectCheck(adb, TvPersonalizePlan.KODI_PKG, dl.file, listener);
                         newlyInstalled.add(TvPersonalizePlan.KODI_PKG);
                         installed = true;
-                        emitLog(listener, "Installed org.xbmc.kodi.");
+                        emitLog(listener, "Installed org.xbmc.kodi (" + dl.hashBadge + ").");
                     } finally {
-                        safeDelete(apk);
+                        safeDelete(dl.file);
                     }
                 } else {
                     emitLog(listener, "Kodi is already installed — verifying storage access.");
@@ -1709,10 +1896,11 @@ public final class TvProvisioner {
             }
         }
 
-        return new OptionalInstallOutcome(newlyInstalled, warnings, prevBrowser, mrowserReady, kodiReady, browserUpdated);
+        return new OptionalInstallOutcome(newlyInstalled, warnings, prevBrowser, mrowserReady, kodiReady,
+                browserUpdated, mrowserHashVerified, kodiHashVerified, mrowserHashBadge, kodiHashBadge);
     }
 
-    private File downloadLatestMrowserApk(File dir, ProgressListener listener)
+    private DownloadedApk downloadLatestMrowserApk(File dir, ProgressListener listener)
             throws IOException, CancelledException {
         String jsonStr = httpGetText(MROWSER_LATEST_RELEASE_URL, MAX_TEXT_BYTES * 2, "application/vnd.github+json");
         JSONObject release;
@@ -1725,29 +1913,53 @@ public final class TvProvisioner {
         if (assets == null || assets.length() == 0) {
             throw new IOException("No downloadable assets found in latest mrowser release.");
         }
+        JSONObject chosenAsset = null;
         String chosenUrl = null;
+        String chosenName = "";
+        String checksumAssetUrl = null;
         for (int i = 0; i < assets.length(); i++) {
             JSONObject a = assets.optJSONObject(i);
             if (a == null) continue;
             String name = a.optString("name", "");
+            String lower = name.toLowerCase(Locale.US);
             String url = a.optString("browser_download_url", "");
-            if (name.equalsIgnoreCase("app-release.apk") && isAllowedGitHubUrl(url)) {
-                chosenUrl = url;
-                break;
+            if ((lower.equals("sha256sums") || lower.equals("sha256sums.txt") || lower.endsWith(".sha256"))
+                    && isAllowedGitHubUrl(url)) {
+                checksumAssetUrl = url;
+                continue;
             }
-            if (chosenUrl == null && name.toLowerCase(Locale.US).endsWith(".apk") && isAllowedGitHubUrl(url)) {
+            if (name.equalsIgnoreCase("app-release.apk") && isAllowedGitHubUrl(url)) {
+                chosenAsset = a;
                 chosenUrl = url;
+                chosenName = name;
+            } else if (chosenUrl == null && lower.endsWith(".apk") && isAllowedGitHubUrl(url)) {
+                chosenAsset = a;
+                chosenUrl = url;
+                chosenName = name;
             }
         }
         if (chosenUrl == null) {
             throw new IOException("No valid HTTPS APK asset found for mrowser.");
         }
+        Map<String, String> checksumMap = Collections.emptyMap();
+        String expectedSha = parseGitHubAssetDigestSha256(chosenAsset);
+        if (expectedSha.isEmpty() && checksumAssetUrl != null) {
+            try {
+                checksumMap = parseChecksumsFromText(httpGetText(checksumAssetUrl, MAX_TEXT_BYTES, "text/plain"));
+                expectedSha = resolveExpectedSha256(chosenAsset, checksumMap, chosenName);
+            } catch (Exception ce) {
+                emitLog(listener, "Could not fetch mrowser checksum asset: " + safeMsg(ce));
+            }
+        }
         return downloadOptionalApk(chosenUrl, new File(dir, "mrowser_latest.apk"),
-                MAX_APK_BYTES, "mrowser", true, listener);
+                MAX_APK_BYTES, "mrowser", true, expectedSha, 3, 7, listener);
     }
 
-    private File downloadOptionalApk(String urlStr, File dest, long maxBytes,
-                                     String label, boolean githubOnly, ProgressListener listener)
+    private DownloadedApk downloadOptionalApk(String urlStr, File dest, long maxBytes,
+                                              String label, boolean githubOnly,
+                                              String expectedSha256,
+                                              int stepIdx, int stepTotal,
+                                              ProgressListener listener)
             throws IOException, CancelledException {
         File part = new File(dest.getParentFile(), dest.getName() + ".part");
         safeDelete(part);
@@ -1781,20 +1993,34 @@ public final class TvProvisioner {
                         int pct = (int) ((written * 100L) / total);
                         if (pct >= lastStepPct + 10) {
                             lastStepPct = pct;
-                            emitStep(listener, 2, "Installing optional TV apps",
+                            emitStep(listener, stepIdx, "Setting up optional TV apps",
                                     "Downloading " + label + " (" + pct + "%, " + (written / (1024 * 1024)) + " MB)…",
-                                    40 + (pct / 5));
+                                    60 + (pct / 8), stepTotal);
                         }
                     }
                 }
                 out.flush();
+            }
+            String expected = expectedSha256 == null ? "" : expectedSha256.trim().toLowerCase(Locale.US);
+            boolean verified = false;
+            String badge = BADGE_HASH_UNVERIFIED;
+            if (!expected.isEmpty()) {
+                String actual = sha256Hex(part);
+                if (!verifySha256ConstantTime(expected, actual)) {
+                    throw new IOException(label + " SHA-256 checksum mismatch (download aborted).");
+                }
+                verified = true;
+                badge = BADGE_HASH_VERIFIED;
+                emitLog(listener, "SHA-256 verified for " + label + ".");
+            } else {
+                emitLog(listener, label + ": " + BADGE_HASH_UNVERIFIED + " (no upstream checksum published).");
             }
             if (dest.exists()) safeDelete(dest);
             if (!part.renameTo(dest)) {
                 throw new IOException("Could not finalize downloaded " + label + " APK.");
             }
             emitLog(listener, "Downloaded " + label + " (" + (dest.length() / 1024) + " KB).");
-            return dest;
+            return new DownloadedApk(dest, verified, badge);
         } catch (IOException | CancelledException e) {
             safeDelete(part);
             throw e;
@@ -2110,9 +2336,13 @@ public final class TvProvisioner {
     }
 
     private static void emitStep(ProgressListener l, int idx, String title, String detail, int percent) {
+        emitStep(l, idx, title, detail, percent, TOTAL_STEPS);
+    }
+
+    private static void emitStep(ProgressListener l, int idx, String title, String detail, int percent, int totalSteps) {
         if (l == null) return;
         try {
-            l.onStep(idx, TOTAL_STEPS, title, detail, Math.max(0, Math.min(100, percent)));
+            l.onStep(idx, totalSteps, title, detail, Math.max(0, Math.min(100, percent)));
         } catch (Exception ignored) {
         }
     }

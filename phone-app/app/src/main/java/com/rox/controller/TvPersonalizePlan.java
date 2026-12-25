@@ -112,8 +112,20 @@ final class TvPersonalizePlan {
             "com.android.externalstorage",
             "com.android.tv.livetv",
             "com.mitv.livetv",
-            "com.xiaomi.mitv.tvplayer"
+            "com.xiaomi.mitv.tvplayer",
+            "com.google.android.katniss",
+            "com.google.android.apps.mediashell",
+            "com.google.android.tts",
+            "com.xiaomi.mitv.settings",
+            "com.android.dynsystem"
     )));
+
+    private static final String[] PROTECTED_CONTAINS_PATTERNS = {
+            ".tvinput",
+            ".input.",
+            "remote.service",
+            ".settings.fallbackhome"
+    };
 
     private static final String[] PROTECTED_PREFIXES = {
             "android.",
@@ -319,6 +331,10 @@ final class TvPersonalizePlan {
         if (PROTECTED_EXACT.contains(p)) return true;
         for (String prefix : PROTECTED_PREFIXES) {
             if (p.startsWith(prefix)) return true;
+        }
+        String lower = p.toLowerCase(Locale.US);
+        for (String pat : PROTECTED_CONTAINS_PATTERNS) {
+            if (lower.contains(pat)) return true;
         }
         return false;
     }

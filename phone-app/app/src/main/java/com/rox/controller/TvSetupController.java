@@ -610,6 +610,14 @@ final class TvSetupController implements TvSetupWizard.Host {
     }
 
     @Override
+    public void openBloatScanner(String tvIp, int adbPort, Runnable onApplied) {
+        String h = (tvIp == null || tvIp.trim().isEmpty()) ? activeHost : tvIp.trim();
+        int p = (adbPort >= 1 && adbPort <= 65535) ? adbPort : activePort;
+        AiAssistant.Config aiCfg = cb.loadAiConfig(savedAiProvider());
+        TvBloatScannerDialog.show(activity, new UiKit.Colors(activity), prefs, h, p, aiCfg, onApplied);
+    }
+
+    @Override
     public void undoLastChanges(TvSetupWizard.ApplySink sink) {
         worker.execute(() -> {
             AdbTransport adb = null;
@@ -922,7 +930,7 @@ final class TvSetupController implements TvSetupWizard.Host {
         }
     }
 
-    private static TvProfile toProfile(String host, TvProvisioner.TvSnapshot s) {
+    static TvProfile toProfile(String host, TvProvisioner.TvSnapshot s) {
         List<TvProfile.AppItem> apps = new ArrayList<>();
         if (s.apps != null) {
             for (TvProvisioner.AppEntry a : s.apps) {

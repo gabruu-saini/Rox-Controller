@@ -249,6 +249,81 @@ final class TvBackupStore {
         writeFileAtomic(target, snap.toJson().toString());
     }
 
+    static RollbackSnapshot mergeDisabledPackages(Context c, List<String> newlyDisabled,
+                                                  String tvHost, int tvPort, String tvModel) throws IOException {
+        if (c == null) throw new IOException("Context is null");
+        RollbackSnapshot existing = loadLatest(c);
+        RollbackSnapshot merged = mergeDisabledPackages(
+                existing, newlyDisabled, tvHost, tvPort, tvModel, System.currentTimeMillis());
+        saveSnapshot(c, merged);
+        return merged;
+    }
+
+    /**
+     * Merges newly disabled packages into an existing RollbackSnapshot v2 without overwriting
+     * prev_home_*, installed_optional_packages, prev_default_browser, anim scales, DNS, or
+     * launcher configuration fields.
+     */
+    static RollbackSnapshot mergeDisabledPackages(RollbackSnapshot existing,
+                                                  List<String> newlyDisabled,
+                                                  String tvHost, int tvPort, String tvModel,
+                                                  long nowMs) {
+        List<String> merged = new ArrayList<>();
+        if (existing != null) {
+            for (String p : existing.disabledPackages) {
+                if (p != null) {
+                    String clean = p.trim();
+                    if (TvPersonalizePlan.isValidPackageName(clean) && !merged.contains(clean)) {
+                        merged.add(clean);
+                    }
+                }
+            }
+        }
+        if (newlyDisabled != null) {
+            for (String p : newlyDisabled) {
+                if (p == null) continue;
+                String clean = p.trim();
+                if (TvPersonalizePlan.isValidPackageName(clean) && !merged.contains(clean)) {
+                    merged.add(clean);
+                }
+            }
+        }
+        if (existing == null) {
+            return new RollbackSnapshot(
+                    nowMs,
+                    tvHost,
+                    tvPort,
+                    tvModel,
+                    null,
+                    false,
+                    1.0f, 1.0f, 1.0f,
+                    "opportunistic", "",
+                    merged,
+                    "", "",
+                    "", Collections.emptyList(),
+                    Collections.emptyList(), "");
+        }
+        return new RollbackSnapshot(
+                existing.timestampMs > 0 ? existing.timestampMs : nowMs,
+                !existing.tvHost.isEmpty() ? existing.tvHost : tvHost,
+                existing.tvPort > 0 ? existing.tvPort : tvPort,
+                !existing.tvModel.isEmpty() ? existing.tvModel : tvModel,
+                existing.previousLauncherConfig,
+                existing.hadPreviousLauncherOverride,
+                existing.prevAnimWindow,
+                existing.prevAnimTransition,
+                existing.prevAnimAnimator,
+                existing.prevDnsMode,
+                existing.prevDnsSpecifier,
+                merged,
+                existing.prevQuickHdmiInput,
+                existing.prevQuickHdmiName,
+                existing.prevHomeActivity,
+                existing.prevHomePackages,
+                existing.installedOptionalPackages,
+                existing.prevDefaultBrowser);
+    }
+
     static RollbackSnapshot loadLatest(Context c) {
         if (c == null) return null;
         try {

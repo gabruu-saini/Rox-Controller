@@ -24,6 +24,8 @@ import java.util.Map;
 final class AppPlaybookStore {
     private static final String ASSET_NAME = "app_playbooks.json";
     static final int MAX_HINT_CHARS = 350;
+    static final String BADGE_FULL_AI = "Full AI";
+    static final String BADGE_LAUNCH_DPAD = "Launch & D-Pad";
 
     static final class Entry {
         final String pkg;
@@ -58,6 +60,45 @@ final class AppPlaybookStore {
     static String hintFor(Context ctx, String fgPkg, String userText) {
         if (ctx == null) return "";
         return hintFor(fgPkg, userText, loadOnce(ctx));
+    }
+
+    /** Single source of truth for whether a package has a curated playbook in app_playbooks.json. */
+    static boolean hasPlaybook(Context ctx, String pkg) {
+        if (ctx == null) return false;
+        return hasPlaybook(pkg, loadOnce(ctx));
+    }
+
+    static boolean hasPlaybook(String pkg, Map<String, Entry> map) {
+        if (pkg == null || map == null || map.isEmpty()) return false;
+        return map.containsKey(pkg.trim().toLowerCase(Locale.US));
+    }
+
+    static boolean isBlindPlaybook(Context ctx, String pkg) {
+        if (ctx == null) return false;
+        return isBlindPlaybook(pkg, loadOnce(ctx));
+    }
+
+    static boolean isBlindPlaybook(String pkg, Map<String, Entry> map) {
+        if (pkg == null || map == null || map.isEmpty()) return false;
+        Entry e = map.get(pkg.trim().toLowerCase(Locale.US));
+        return e != null && !e.uiDumpReliable;
+    }
+
+    /** Pure-Java badge resolver: "Full AI" when a curated non-blind playbook exists, else "Launch & D-Pad". */
+    static String resolveAiBadge(boolean hasPlaybook, boolean isBlindApp) {
+        return (hasPlaybook && !isBlindApp) ? BADGE_FULL_AI : BADGE_LAUNCH_DPAD;
+    }
+
+    static String badgeFor(Context ctx, String pkg) {
+        if (ctx == null) return BADGE_LAUNCH_DPAD;
+        return badgeFor(pkg, loadOnce(ctx));
+    }
+
+    static String badgeFor(String pkg, Map<String, Entry> map) {
+        if (pkg == null || map == null || map.isEmpty()) return BADGE_LAUNCH_DPAD;
+        Entry e = map.get(pkg.trim().toLowerCase(Locale.US));
+        if (e == null) return BADGE_LAUNCH_DPAD;
+        return resolveAiBadge(true, !e.uiDumpReliable);
     }
 
     static String hintFor(String fgPkg, String userText, Map<String, Entry> map) {

@@ -339,6 +339,12 @@ public final class MainActivity extends Activity {
     private TextView learnedSubView;
     private LearnedPlaybookStore learnedStore;
     private TextView connIpText;
+    private LinearLayout moreHealthView;
+    private LinearLayout moreAiView;
+    private TextView moreAiSubView;
+    private TextView moreSetupSubView;
+    private TextView moreAdvancedSubView;
+    private TextView moreAdvancedBadgeView;
 
     private final List<TabButton> tabButtons = new ArrayList<>();
     private final Runnable remotePoll = this::checkRemote;
@@ -1782,17 +1788,162 @@ public final class MainActivity extends Activity {
     }
 
     private ScrollView buildMoreTab() {
+        // Detached reusable sheets hosted inside MoreAdvancedSheet (keeps More zero-scroll with zero lost features).
+        moreHealthView = buildHealthSheetContent();
+        moreAiView = buildAiSheetContent();
+
         ScrollView sv = new ScrollView(this);
+        sv.setFillViewport(false);
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(16), dp(8), dp(16), dp(28));
+        box.setPadding(dp(16), dp(8), dp(16), dp(12));
 
-        // TV Health & Quick Fixes
+        // Compact 6-row everyday menu (fits within phone viewport without scrolling when Advanced is closed).
+        LinearLayout tvSetRow = MoreAdvancedSheet.buildCompactMoreRow(
+                this, colors,
+                "TV Settings", "Audio, display, HDMI, Private DNS & power",
+                "Open", colors.secondaryContainer, colors.onSecondaryContainer, 22, 6,
+                () -> new TvSettingsDialog(this, colors, api, netPool, hapticsEnabled).show());
+        box.addView(tvSetRow);
+
+        LinearLayout aiRow = MoreAdvancedSheet.buildCompactMoreRow(
+                this, colors,
+                "AI Voice Assistant", "Instant offline mode · wake & TTS",
+                "Open", colors.surfaceHigh, colors.onSurface, 6, 6,
+                () -> MoreAdvancedSheet.showHostedView(
+                        this, colors, "AI Voice Assistant",
+                        "Provider, keys, wake word & spoken replies",
+                        moreAiView, this::refreshAiSettingsUi));
+        moreAiSubView = (TextView) ((LinearLayout) aiRow.getChildAt(0)).getChildAt(1);
+        LinearLayout.LayoutParams r2 = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        r2.topMargin = dp(2);
+        box.addView(aiRow, r2);
+
+        LinearLayout wallRow = MoreAdvancedSheet.buildCompactMoreRow(
+                this, colors,
+                "Wallpaper / Photos", "Manage TV backdrop photos",
+                "Open", colors.surfaceHigh, colors.onSurface, 6, 6,
+                () -> selectTab(TAB_PHOTOS));
+        LinearLayout.LayoutParams r3 = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        r3.topMargin = dp(2);
+        box.addView(wallRow, r3);
+
+        LinearLayout setupRow = MoreAdvancedSheet.buildCompactMoreRow(
+                this, colors,
+                "Setup & Pairing", "Living Room TV · " + api.getHost() + ":" + TvApi.PORT,
+                "Open", colors.surfaceHigh, colors.onSurface, 6, 6,
+                () -> MoreAdvancedSheet.showSetupPairing(this, colors, new MoreAdvancedSheet.SetupPairingCallbacks() {
+                    @Override public String connectionSummary() { return "Living Room TV · " + api.getHost() + ":" + TvApi.PORT; }
+                    @Override public String quickHdmiSummary() { return quickInputLabel + " · " + quickInputName; }
+                    @Override public boolean simpleMode() { return simpleMode; }
+                    @Override public boolean hapticsEnabled() { return hapticsEnabled; }
+                    @Override public void openSetupWizard() { MainActivity.this.openSetupWizard(); }
+                    @Override public void changeIp() { showChangeIpDialog(); }
+                    @Override public void findTv() {
+                        TextView tmp = new TextView(MainActivity.this);
+                        autoDiscoverSettings(tmp);
+                    }
+                    @Override public void editQuickHdmi() { showQuickToggleDialog(); }
+                    @Override public void toggleSimpleMode(boolean on) { setSimpleMode(on); }
+                    @Override public void toggleHaptics(boolean on) {
+                        hapticsEnabled = on;
+                        prefs.edit().putBoolean("haptics", on).apply();
+                        if (on) UiKit.haptic(MainActivity.this, true, true);
+                    }
+                    @Override public void unpair() {
+                        new AlertDialog.Builder(MainActivity.this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                                .setTitle("Unpair this phone?")
+                                .setMessage("You'll need to approve pairing on the TV again next time.")
+                                .setNegativeButton("Cancel", null)
+                                .setPositiveButton("Unpair", (d, w) -> doUnpair())
+                                .show();
+                    }
+                }));
+        moreSetupSubView = (TextView) ((LinearLayout) setupRow.getChildAt(0)).getChildAt(1);
+        LinearLayout.LayoutParams r4 = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        r4.topMargin = dp(2);
+        box.addView(setupRow, r4);
+
+        LinearLayout updRow = MoreAdvancedSheet.buildCompactMoreRow(
+                this, colors,
+                "Check for Updates", "Rox Controller v" + BuildConfig.VERSION_NAME,
+                "Check", colors.surfaceHigh, colors.onSurface, 6, 6,
+                () -> checkForAppUpdates(true));
+        LinearLayout.LayoutParams r5 = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        r5.topMargin = dp(2);
+        box.addView(updRow, r5);
+
+        LinearLayout advRow = MoreAdvancedSheet.buildCompactMoreRow(
+                this, colors,
+                "Advanced ▸", "Bloatware scanner, shortcuts, undo & health",
+                "Open", colors.primaryContainer, colors.onPrimaryContainer, 6, 22,
+                () -> MoreAdvancedSheet.showAdvanced(this, colors, new MoreAdvancedSheet.AdvancedCallbacks() {
+                    @Override public int learnedCount() { return learnedStore == null ? 0 : learnedStore.entryCount(); }
+                    @Override public boolean hasRollback() { return TvBackupStore.loadLatest(MainActivity.this) != null; }
+                    @Override public boolean tvUpdateAvailable() {
+                        return AppUpdateChecker.isTvOutdated(connectedTvVersion, bundledTvVersion)
+                                || AppUpdateChecker.isTvdOutdated(connectedTvdVersion, bundledTvdVersion);
+                    }
+                    @Override public String tvUpdateLabel() {
+                        boolean apkOut = AppUpdateChecker.isTvOutdated(connectedTvVersion, bundledTvVersion);
+                        return apkOut
+                                ? ("TV v" + connectedTvVersion + " → v" + bundledTvVersion)
+                                : ("Daemon v" + connectedTvdVersion + " → v" + bundledTvdVersion);
+                    }
+                    @Override public void openBloatScanner() {
+                        int port = prefs.getInt("adb_port", AdbTransport.DEFAULT_PORT);
+                        TvBloatScannerDialog.show(MainActivity.this, colors, prefs,
+                                api.getHost(), port, currentAiConfig(), MainActivity.this::refreshUndoCardVisibility);
+                    }
+                    @Override public void openLearnedShortcuts() {
+                        LearnedPlaybooksDialog.show(MainActivity.this, colors, learnedStore,
+                                MainActivity.this::refreshLearnedCardSub);
+                    }
+                    @Override public void openTvUpdater() { openTvQuickUpdater(); }
+                    @Override public void openUndo() { confirmUndoTvChanges(); }
+                    @Override public void openHealth() {
+                        MoreAdvancedSheet.showHostedView(
+                                MainActivity.this, colors, "TV Health & Quick Fixes",
+                                "RAM, storage, running apps & quick maintenance",
+                                moreHealthView, MainActivity.this::loadHealth);
+                    }
+                    @Override public void openAbout() { openAboutSheet(); }
+                }));
+        moreAdvancedSubView = (TextView) ((LinearLayout) advRow.getChildAt(0)).getChildAt(1);
+        moreAdvancedBadgeView = (TextView) advRow.getChildAt(1);
+        LinearLayout.LayoutParams r6 = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        r6.topMargin = dp(2);
+        box.addView(advRow, r6);
+
+        // Lightweight reference views kept for existing callbacks without cluttering More.
+        connIpText = new TextView(this);
+        connIpText.setText("Living Room TV · " + api.getHost() + ":" + TvApi.PORT);
+        learnedSubView = new TextView(this);
+        quickToggleSummaryView = new TextView(this);
+        simpleSwitch = new Switch(this);
+        undoCardView = new LinearLayout(this);
+        tvUpdateCardView = new LinearLayout(this);
+        tvUpdateSubView = new TextView(this);
+        refreshMoreRows();
+
+        sv.addView(box);
+        return sv;
+    }
+
+    private LinearLayout buildHealthSheetContent() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+
         LinearLayout healthHead = new LinearLayout(this);
         healthHead.setOrientation(LinearLayout.HORIZONTAL);
         healthHead.setGravity(Gravity.CENTER_VERTICAL);
-        healthHead.setPadding(0, dp(8), 0, dp(10));
-        TextView hTitle = sectionLabel("TV HEALTH & QUICK FIXES");
+        healthHead.setPadding(0, dp(2), 0, dp(10));
+        TextView hTitle = sectionLabel("LIVE TV METRICS");
         hTitle.setPadding(dp(4), 0, 0, 0);
         healthHead.addView(hTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         healthRefreshBtn = pillButton("Refresh", colors.surfaceHigh, colors.onSurfaceVariant, 13, 6);
@@ -1807,7 +1958,7 @@ public final class MainActivity extends Activity {
 
         LinearLayout metricsCard = new LinearLayout(this);
         metricsCard.setOrientation(LinearLayout.VERTICAL);
-        metricsCard.setBackground(UiKit.shapeRadii(this, colors.surfaceContainer, 22, 6));
+        metricsCard.setBackground(UiKit.shapeRadii(this, colors.surfaceLow, 20, 6));
         metricsCard.setPadding(dp(16), dp(14), dp(16), dp(14));
 
         LinearLayout ramRow = new LinearLayout(this);
@@ -1863,10 +2014,9 @@ public final class MainActivity extends Activity {
         metricsCard.addView(healthUptimeText);
         box.addView(metricsCard);
 
-        // Quick Fix buttons (2×2)
         LinearLayout fixesCard = new LinearLayout(this);
         fixesCard.setOrientation(LinearLayout.VERTICAL);
-        fixesCard.setBackground(UiKit.shapeRadii(this, colors.surfaceContainer, 6, 6));
+        fixesCard.setBackground(UiKit.shapeRadii(this, colors.surfaceLow, 6, 6));
         fixesCard.setPadding(dp(12), dp(12), dp(12), dp(12));
 
         LinearLayout fRow1 = new LinearLayout(this);
@@ -1910,10 +2060,9 @@ public final class MainActivity extends Activity {
         fixCardLp.topMargin = dp(2);
         box.addView(fixesCard, fixCardLp);
 
-        // Running apps list
         runningAppsBox = new LinearLayout(this);
         runningAppsBox.setOrientation(LinearLayout.VERTICAL);
-        runningAppsBox.setBackground(UiKit.shapeRadii(this, colors.surfaceContainer, 6, 22));
+        runningAppsBox.setBackground(UiKit.shapeRadii(this, colors.surfaceLow, 6, 20));
         runningAppsBox.setPadding(dp(16), dp(12), dp(16), dp(12));
         TextView emptyRun = new TextView(this);
         emptyRun.setText("Tap Refresh to check running apps.");
@@ -1924,16 +2073,17 @@ public final class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         raLp.topMargin = dp(2);
         box.addView(runningAppsBox, raLp);
+        return box;
+    }
 
-        // Multi-provider AI Voice Assistant settings (keys stay privately in SharedPreferences, never in APK)
-        TextView aiTitle = sectionLabel("AI VOICE ASSISTANT");
-        aiTitle.setPadding(dp(4), dp(22), 0, dp(8));
-        box.addView(aiTitle);
+    private LinearLayout buildAiSheetContent() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
 
         LinearLayout aiCard = new LinearLayout(this);
         aiCard.setOrientation(LinearLayout.VERTICAL);
-        aiCard.setBackground(UiKit.shapeRadii(this, colors.surfaceContainer, 22, 6));
-        aiCard.setPadding(dp(16), dp(14), dp(16), dp(14));
+        aiCard.setBackground(UiKit.shapeRadii(this, colors.surfaceLow, 20, 6));
+        aiCard.setPadding(dp(14), dp(12), dp(14), dp(12));
 
         aiStatusText = new TextView(this);
         aiStatusText.setTextColor(colors.onSurfaceVariant);
@@ -1941,7 +2091,6 @@ public final class MainActivity extends Activity {
         aiStatusText.setLineSpacing(dp(2), 1.05f);
         aiCard.addView(aiStatusText);
 
-        // Provider selector pill
         aiProviderBtn = pillButton("", colors.surfaceHigh, colors.onSurface, 14, 10);
         aiProviderBtn.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
         aiProviderBtn.setOnClickListener(v -> showAiProviderDialog());
@@ -1949,7 +2098,6 @@ public final class MainActivity extends Activity {
         pvLp.topMargin = dp(10);
         aiCard.addView(aiProviderBtn, pvLp);
 
-        // Local server URL input (shown only for Offline Local AI / Ollama)
         aiLocalUrlInput = new EditText(this);
         aiLocalUrlInput.setHint("http://192.168.1.100:11434/v1/chat/completions");
         aiLocalUrlInput.setHintTextColor(colors.onSurfaceMuted);
@@ -1957,19 +2105,18 @@ public final class MainActivity extends Activity {
         aiLocalUrlInput.setTextSize(13f);
         aiLocalUrlInput.setSingleLine(true);
         aiLocalUrlInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        aiLocalUrlInput.setBackground(UiKit.outlined(this, colors.surfaceLow, 99, colors.outlineVariant, 1));
+        aiLocalUrlInput.setBackground(UiKit.outlined(this, colors.surfaceContainer, 99, colors.outlineVariant, 1));
         aiLocalUrlInput.setPadding(dp(14), dp(9), dp(14), dp(9));
         LinearLayout.LayoutParams luLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42));
         luLp.topMargin = dp(8);
         aiCard.addView(aiLocalUrlInput, luLp);
 
-        // Optional model override input
         aiModelInput = new EditText(this);
         aiModelInput.setHintTextColor(colors.onSurfaceMuted);
         aiModelInput.setTextColor(colors.onSurface);
         aiModelInput.setTextSize(13f);
         aiModelInput.setSingleLine(true);
-        aiModelInput.setBackground(UiKit.outlined(this, colors.surfaceLow, 99, colors.outlineVariant, 1));
+        aiModelInput.setBackground(UiKit.outlined(this, colors.surfaceContainer, 99, colors.outlineVariant, 1));
         aiModelInput.setPadding(dp(14), dp(9), dp(14), dp(9));
         LinearLayout.LayoutParams mmLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42));
         mmLp.topMargin = dp(8);
@@ -1984,7 +2131,7 @@ public final class MainActivity extends Activity {
         aiKeyInput.setTextSize(13.5f);
         aiKeyInput.setSingleLine(true);
         aiKeyInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        aiKeyInput.setBackground(UiKit.outlined(this, colors.surfaceLow, 99, colors.outlineVariant, 1));
+        aiKeyInput.setBackground(UiKit.outlined(this, colors.surfaceContainer, 99, colors.outlineVariant, 1));
         aiKeyInput.setPadding(dp(14), dp(9), dp(14), dp(9));
         keyRow.addView(aiKeyInput, new LinearLayout.LayoutParams(0, dp(42), 1f));
 
@@ -2023,7 +2170,6 @@ public final class MainActivity extends Activity {
         keyRow.addView(saveKey, skLp);
         aiCard.addView(keyRow);
 
-        // Test Key / Clear Key action row
         LinearLayout aiKeyActionRow = new LinearLayout(this);
         aiKeyActionRow.setOrientation(LinearLayout.HORIZONTAL);
         aiKeyActionRow.setPadding(0, dp(8), 0, 0);
@@ -2031,8 +2177,7 @@ public final class MainActivity extends Activity {
         aiTestKeyBtn = pillButton("Test Key", colors.surfaceHigh, colors.onSurface, 13, 8);
         aiTestKeyBtn.setGravity(Gravity.CENTER);
         aiTestKeyBtn.setOnClickListener(v -> runAiKeyTest());
-        LinearLayout.LayoutParams tkLp = new LinearLayout.LayoutParams(0, dp(38), 1f);
-        aiKeyActionRow.addView(aiTestKeyBtn, tkLp);
+        aiKeyActionRow.addView(aiTestKeyBtn, new LinearLayout.LayoutParams(0, dp(38), 1f));
 
         aiClearKeyBtn = pillButton("Clear Key", colors.errorContainer, colors.error, 13, 8);
         aiClearKeyBtn.setGravity(Gravity.CENTER);
@@ -2062,426 +2207,123 @@ public final class MainActivity extends Activity {
         LinearLayout wakeSimpleCard = new LinearLayout(this);
         wakeSimpleCard.setOrientation(LinearLayout.HORIZONTAL);
         wakeSimpleCard.setGravity(Gravity.CENTER_VERTICAL);
-        wakeSimpleCard.setBackground(UiKit.shapeRadii(this, colors.surfaceContainer, 6, 6));
-        wakeSimpleCard.setPadding(dp(16), dp(12), dp(16), dp(12));
-        LinearLayout wakeSimpleBox = new LinearLayout(this);
-        wakeSimpleBox.setOrientation(LinearLayout.VERTICAL);
-        TextView wakeSimpleLbl = new TextView(this);
-        wakeSimpleLbl.setText("Always-on Rox (Simple Mode)");
-        wakeSimpleLbl.setTextColor(colors.onSurface);
-        wakeSimpleLbl.setTextSize(15);
-        wakeSimpleLbl.setTypeface(UiKit.sansMedium());
-        TextView wakeSimpleDesc = new TextView(this);
-        wakeSimpleDesc.setText("\"Hey Rox\" / \"Oye Rox\" while app is open (default: on)");
-        wakeSimpleDesc.setTextColor(colors.onSurfaceVariant);
-        wakeSimpleDesc.setTextSize(12);
-        wakeSimpleBox.addView(wakeSimpleLbl);
-        wakeSimpleBox.addView(wakeSimpleDesc);
-        wakeSimpleCard.addView(wakeSimpleBox, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        Switch wakeSimpleSwitch = new Switch(this);
-        wakeSimpleSwitch.setChecked(wakeEnabledSimple);
-        wakeSimpleSwitch.setOnCheckedChangeListener((btn, checked) -> {
-            wakeEnabledSimple = checked;
-            prefs.edit().putBoolean("wake_simple", checked).apply();
-            if (checked) audioPermAsked = false;
+        wakeSimpleCard.setBackground(UiKit.shapeRadii(this, colors.surfaceLow, 6, 6));
+        wakeSimpleCard.setPadding(dp(14), dp(10), dp(12), dp(10));
+        LinearLayout wsBox = new LinearLayout(this);
+        wsBox.setOrientation(LinearLayout.VERTICAL);
+        TextView wsLbl = new TextView(this);
+        wsLbl.setText("Always-on Rox (Simple Mode)");
+        wsLbl.setTextColor(colors.onSurface);
+        wsLbl.setTextSize(14f);
+        wsLbl.setTypeface(UiKit.sansMedium());
+        TextView wsDesc = new TextView(this);
+        wsDesc.setText("\"Hey Rox\" / \"Oye Rox\" while app is open");
+        wsDesc.setTextColor(colors.onSurfaceVariant);
+        wsDesc.setTextSize(11.5f);
+        wsBox.addView(wsLbl);
+        wsBox.addView(wsDesc);
+        wakeSimpleCard.addView(wsBox, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Switch wsSw = new Switch(this);
+        wsSw.setChecked(wakeEnabledSimple);
+        wsSw.setOnCheckedChangeListener((b, c) -> {
+            wakeEnabledSimple = c;
+            prefs.edit().putBoolean("wake_simple", c).apply();
+            if (c) audioPermAsked = false;
             syncWakeWord();
             UiKit.haptic(this, hapticsEnabled, false);
         });
-        wakeSimpleCard.addView(wakeSimpleSwitch);
-        LinearLayout.LayoutParams wksLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        wakeSimpleCard.addView(wsSw);
+        LinearLayout.LayoutParams wksLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         wksLp.topMargin = dp(2);
         box.addView(wakeSimpleCard, wksLp);
 
         LinearLayout wakeCard = new LinearLayout(this);
         wakeCard.setOrientation(LinearLayout.HORIZONTAL);
         wakeCard.setGravity(Gravity.CENTER_VERTICAL);
-        wakeCard.setBackground(UiKit.shapeRadii(this, colors.surfaceContainer, 6, 6));
-        wakeCard.setPadding(dp(16), dp(12), dp(16), dp(12));
-        LinearLayout wakeLblBox = new LinearLayout(this);
-        wakeLblBox.setOrientation(LinearLayout.VERTICAL);
-        TextView wakeLbl = new TextView(this);
-        wakeLbl.setText("Always-on Rox (Full Mode)");
-        wakeLbl.setTextColor(colors.onSurface);
-        wakeLbl.setTextSize(15);
-        wakeLbl.setTypeface(UiKit.sansMedium());
-        TextView wakeDesc = new TextView(this);
-        wakeDesc.setText("\"Hey Rox\" / \"Oye Rox\" while app is open (default: off)");
-        wakeDesc.setTextColor(colors.onSurfaceVariant);
-        wakeDesc.setTextSize(12);
-        wakeLblBox.addView(wakeLbl);
-        wakeLblBox.addView(wakeDesc);
-        wakeCard.addView(wakeLblBox, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        Switch wakeSwitch = new Switch(this);
-        wakeSwitch.setChecked(wakeEnabledFull);
-        wakeSwitch.setOnCheckedChangeListener((btn, checked) -> {
-            wakeEnabledFull = checked;
-            prefs.edit().putBoolean("wake_full", checked).apply();
-            if (checked) audioPermAsked = false;
+        wakeCard.setBackground(UiKit.shapeRadii(this, colors.surfaceLow, 6, 6));
+        wakeCard.setPadding(dp(14), dp(10), dp(12), dp(10));
+        LinearLayout wfBox = new LinearLayout(this);
+        wfBox.setOrientation(LinearLayout.VERTICAL);
+        TextView wfLbl = new TextView(this);
+        wfLbl.setText("Always-on Rox (Full Mode)");
+        wfLbl.setTextColor(colors.onSurface);
+        wfLbl.setTextSize(14f);
+        wfLbl.setTypeface(UiKit.sansMedium());
+        TextView wfDesc = new TextView(this);
+        wfDesc.setText("\"Hey Rox\" / \"Oye Rox\" while app is open");
+        wfDesc.setTextColor(colors.onSurfaceVariant);
+        wfDesc.setTextSize(11.5f);
+        wfBox.addView(wfLbl);
+        wfBox.addView(wfDesc);
+        wakeCard.addView(wfBox, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Switch wfSw = new Switch(this);
+        wfSw.setChecked(wakeEnabledFull);
+        wfSw.setOnCheckedChangeListener((b, c) -> {
+            wakeEnabledFull = c;
+            prefs.edit().putBoolean("wake_full", c).apply();
+            if (c) audioPermAsked = false;
             syncWakeWord();
             UiKit.haptic(this, hapticsEnabled, false);
         });
-        wakeCard.addView(wakeSwitch);
-        LinearLayout.LayoutParams wkLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        wakeCard.addView(wfSw);
+        LinearLayout.LayoutParams wkLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         wkLp.topMargin = dp(2);
         box.addView(wakeCard, wkLp);
-
-        LinearLayout learnedCard = new LinearLayout(this);
-        learnedCard.setOrientation(LinearLayout.HORIZONTAL);
-        learnedCard.setGravity(Gravity.CENTER_VERTICAL);
-        learnedCard.setBackground(UiKit.shapeRadii(this, colors.surfaceContainer, 6, 6));
-        learnedCard.setPadding(dp(16), dp(12), dp(16), dp(12));
-        LinearLayout learnedTxt = new LinearLayout(this);
-        learnedTxt.setOrientation(LinearLayout.VERTICAL);
-        TextView learnedLbl = new TextView(this);
-        learnedLbl.setText("Learned Voice Shortcuts");
-        learnedLbl.setTextColor(colors.onSurface);
-        learnedLbl.setTextSize(15);
-        learnedLbl.setTypeface(UiKit.sansMedium());
-        learnedSubView = new TextView(this);
-        learnedSubView.setTextColor(colors.onSurfaceVariant);
-        learnedSubView.setTextSize(12);
-        refreshLearnedCardSub();
-        learnedTxt.addView(learnedLbl);
-        learnedTxt.addView(learnedSubView);
-        learnedCard.addView(learnedTxt, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        TextView learnedBtn = pillButton("Manage", colors.surfaceHigh, colors.onSurface, 13, 8);
-        learnedBtn.setTextSize(12.5f);
-        Runnable openLearned = () -> LearnedPlaybooksDialog.show(
-                this, colors, learnedStore, this::refreshLearnedCardSub);
-        learnedBtn.setOnClickListener(v -> openLearned.run());
-        learnedCard.setOnClickListener(v -> openLearned.run());
-        learnedCard.addView(learnedBtn);
-        LinearLayout.LayoutParams lrnLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lrnLp.topMargin = dp(2);
-        box.addView(learnedCard, lrnLp);
 
         LinearLayout ttsCard = new LinearLayout(this);
         ttsCard.setOrientation(LinearLayout.HORIZONTAL);
         ttsCard.setGravity(Gravity.CENTER_VERTICAL);
-        ttsCard.setBackground(UiKit.shapeRadii(this, colors.surfaceContainer, 6, 22));
-        ttsCard.setPadding(dp(16), dp(12), dp(16), dp(12));
+        ttsCard.setBackground(UiKit.shapeRadii(this, colors.surfaceLow, 6, 20));
+        ttsCard.setPadding(dp(14), dp(10), dp(12), dp(10));
         TextView ttsLbl = new TextView(this);
         ttsLbl.setText("Speak AI replies aloud");
         ttsLbl.setTextColor(colors.onSurface);
-        ttsLbl.setTextSize(15);
+        ttsLbl.setTextSize(14f);
         ttsLbl.setTypeface(UiKit.sansMedium());
         ttsCard.addView(ttsLbl, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        Switch ttsSwitch = new Switch(this);
-        ttsSwitch.setChecked(aiTtsEnabled);
-        ttsSwitch.setOnCheckedChangeListener((btn, checked) -> {
-            aiTtsEnabled = checked;
-            prefs.edit().putBoolean("ai_tts", checked).apply();
-            if (!checked && tts != null) try { tts.stop(); } catch (Exception ignored) {}
+        Switch ttsSw = new Switch(this);
+        ttsSw.setChecked(aiTtsEnabled);
+        ttsSw.setOnCheckedChangeListener((b, c) -> {
+            aiTtsEnabled = c;
+            prefs.edit().putBoolean("ai_tts", c).apply();
+            if (!c && tts != null) try { tts.stop(); } catch (Exception ignored) {}
         });
-        ttsCard.addView(ttsSwitch);
-        LinearLayout.LayoutParams ttsLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        ttsCard.addView(ttsSw);
+        LinearLayout.LayoutParams ttsLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         ttsLp.topMargin = dp(2);
         box.addView(ttsCard, ttsLp);
+        return box;
+    }
 
-        // Settings grouped list
-        TextView setTitle = sectionLabel("TV & SETTINGS");
-        setTitle.setPadding(dp(4), dp(22), 0, dp(8));
-        box.addView(setTitle);
-
-        LinearLayout ipCard = new LinearLayout(this);
-        ipCard.setOrientation(LinearLayout.VERTICAL);
-        ipCard.setBackground(UiKit.shapeRadii(this, colors.surfaceContainer, 22, 6));
-        ipCard.setPadding(dp(16), dp(14), dp(16), dp(14));
-        connIpText = new TextView(this);
-        connIpText.setText("Living Room TV · " + api.getHost() + ":" + TvApi.PORT);
-        connIpText.setTextColor(colors.onSurface);
-        connIpText.setTextSize(15);
-        connIpText.setTypeface(UiKit.sansMedium());
-        ipCard.addView(connIpText);
-
-        LinearLayout ipActions = new LinearLayout(this);
-        ipActions.setOrientation(LinearLayout.HORIZONTAL);
-        ipActions.setPadding(0, dp(10), 0, 0);
-        TextView changeIp = pillButton("Change IP", colors.surfaceHigh, colors.onSurface, 14, 10);
-        changeIp.setGravity(Gravity.CENTER);
-        changeIp.setOnClickListener(v -> showChangeIpDialog());
-        TextView findIp = pillButton("Find TV", colors.secondaryContainer, colors.onSecondaryContainer, 14, 10);
-        findIp.setGravity(Gravity.CENTER);
-        findIp.setOnClickListener(v -> autoDiscoverSettings(findIp));
-        LinearLayout.LayoutParams ipLp1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        ipLp1.rightMargin = dp(8);
-        ipActions.addView(changeIp, ipLp1);
-        ipActions.addView(findIp, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        ipCard.addView(ipActions);
-        box.addView(ipCard);
-
-        LinearLayout qtCard = new LinearLayout(this);
-        qtCard.setOrientation(LinearLayout.HORIZONTAL);
-        qtCard.setGravity(Gravity.CENTER_VERTICAL);
-        qtCard.setBackground(UiKit.rippleRadii(this, colors.surfaceContainer, 6, 6, 0x1AFFFFFF));
-        qtCard.setPadding(dp(16), dp(12), dp(16), dp(12));
-        LinearLayout qtText = new LinearLayout(this);
-        qtText.setOrientation(LinearLayout.VERTICAL);
-        TextView qtLbl = new TextView(this);
-        qtLbl.setText("Quick HDMI toggle");
-        qtLbl.setTextColor(colors.onSurface);
-        qtLbl.setTextSize(15);
-        qtLbl.setTypeface(UiKit.sansMedium());
-        quickToggleSummaryView = new TextView(this);
-        quickToggleSummaryView.setText(quickInputLabel + " · " + quickInputName);
-        quickToggleSummaryView.setTextColor(colors.onSurfaceVariant);
-        quickToggleSummaryView.setTextSize(12);
-        qtText.addView(qtLbl);
-        qtText.addView(quickToggleSummaryView);
-        qtCard.addView(qtText, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        TextView qtEditBtn = pillButton("Edit", colors.secondaryContainer, colors.onSecondaryContainer, 13, 8);
-        qtEditBtn.setTextSize(12.5f);
-        qtEditBtn.setOnClickListener(v -> showQuickToggleDialog());
-        qtCard.addView(qtEditBtn);
-        qtCard.setOnClickListener(v -> showQuickToggleDialog());
-        LinearLayout.LayoutParams qtLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        qtLp.topMargin = dp(2);
-        box.addView(qtCard, qtLp);
-
-        LinearLayout sCard = new LinearLayout(this);
-        sCard.setOrientation(LinearLayout.HORIZONTAL);
-        sCard.setGravity(Gravity.CENTER_VERTICAL);
-        sCard.setBackground(UiKit.shapeRadii(this, colors.surfaceContainer, 6, 6));
-        sCard.setPadding(dp(16), dp(12), dp(16), dp(12));
-        LinearLayout sLblBox = new LinearLayout(this);
-        sLblBox.setOrientation(LinearLayout.VERTICAL);
-        TextView sLabel = new TextView(this);
-        sLabel.setText("Simple mode");
-        sLabel.setTextColor(colors.onSurface);
-        sLabel.setTextSize(15);
-        sLabel.setTypeface(UiKit.sansMedium());
-        TextView sDesc = new TextView(this);
-        sDesc.setText("Large labeled buttons for easy daily use");
-        sDesc.setTextColor(colors.onSurfaceVariant);
-        sDesc.setTextSize(12);
-        sLblBox.addView(sLabel);
-        sLblBox.addView(sDesc);
-        sCard.addView(sLblBox, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        simpleSwitch = new Switch(this);
-        simpleSwitch.setChecked(simpleMode);
-        simpleSwitch.setOnCheckedChangeListener((btn, checked) -> {
-            if (suppressSimpleSwitch) return;
-            setSimpleMode(checked);
-        });
-        sCard.addView(simpleSwitch);
-        LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        sLp.topMargin = dp(2);
-        box.addView(sCard, sLp);
-
-        LinearLayout hCard = new LinearLayout(this);
-        hCard.setOrientation(LinearLayout.HORIZONTAL);
-        hCard.setGravity(Gravity.CENTER_VERTICAL);
-        hCard.setBackground(UiKit.shapeRadii(this, colors.surfaceContainer, 6, 6));
-        hCard.setPadding(dp(16), dp(14), dp(16), dp(14));
-        TextView hLabel = new TextView(this);
-        hLabel.setText("Haptic feedback");
-        hLabel.setTextColor(colors.onSurface);
-        hLabel.setTextSize(15);
-        hLabel.setTypeface(UiKit.sansMedium());
-        hCard.addView(hLabel, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        Switch hSwitch = new Switch(this);
-        hSwitch.setChecked(hapticsEnabled);
-        hSwitch.setOnCheckedChangeListener((btn, checked) -> {
-            hapticsEnabled = checked;
-            prefs.edit().putBoolean("haptics", checked).apply();
-            if (checked) UiKit.haptic(this, true, true);
-        });
-        hCard.addView(hSwitch);
-        LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        hLp.topMargin = dp(2);
-        box.addView(hCard, hLp);
-
-        LinearLayout tvSetCard = new LinearLayout(this);
-        tvSetCard.setOrientation(LinearLayout.HORIZONTAL);
-        tvSetCard.setGravity(Gravity.CENTER_VERTICAL);
-        tvSetCard.setBackground(UiKit.rippleRadii(this, colors.surfaceContainer, 6, 6, 0x1AFFFFFF));
-        tvSetCard.setPadding(dp(16), dp(12), dp(16), dp(12));
-        LinearLayout tvSetTxt = new LinearLayout(this);
-        tvSetTxt.setOrientation(LinearLayout.VERTICAL);
-        TextView tvSetLbl = new TextView(this);
-        tvSetLbl.setText("TV Settings");
-        tvSetLbl.setTextColor(colors.onSurface);
-        tvSetLbl.setTextSize(15);
-        tvSetLbl.setTypeface(UiKit.sansMedium());
-        TextView tvSetSub = new TextView(this);
-        tvSetSub.setText("Audio, display, HDMI, Private DNS, power & apps");
-        tvSetSub.setTextColor(colors.onSurfaceVariant);
-        tvSetSub.setTextSize(12);
-        tvSetTxt.addView(tvSetLbl);
-        tvSetTxt.addView(tvSetSub);
-        tvSetCard.addView(tvSetTxt, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        TextView tvSetOpenBtn = pillButton("Open", colors.secondaryContainer, colors.onSecondaryContainer, 13, 8);
-        tvSetOpenBtn.setTextSize(12.5f);
-        Runnable openTvSettings = () -> new TvSettingsDialog(this, colors, api, netPool, hapticsEnabled).show();
-        tvSetOpenBtn.setOnClickListener(v -> openTvSettings.run());
-        tvSetCard.addView(tvSetOpenBtn);
-        tvSetCard.setOnClickListener(v -> openTvSettings.run());
-        LinearLayout.LayoutParams tvSetLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        tvSetLp.topMargin = dp(2);
-        box.addView(tvSetCard, tvSetLp);
-
-        LinearLayout wizCard = new LinearLayout(this);
-        wizCard.setOrientation(LinearLayout.HORIZONTAL);
-        wizCard.setGravity(Gravity.CENTER_VERTICAL);
-        wizCard.setBackground(UiKit.rippleRadii(this, colors.surfaceContainer, 6, 22, 0x1AFFFFFF));
-        wizCard.setPadding(dp(16), dp(12), dp(16), dp(12));
-        LinearLayout wizTxt = new LinearLayout(this);
-        wizTxt.setOrientation(LinearLayout.VERTICAL);
-        TextView wizLbl = new TextView(this);
-        wizLbl.setText("Setup wizard");
-        wizLbl.setTextColor(colors.onSurface);
-        wizLbl.setTextSize(15);
-        wizLbl.setTypeface(UiKit.sansMedium());
-        TextView wizSub = new TextView(this);
-        wizSub.setText("One-tap ADB TV install, AI personalization & Undo");
-        wizSub.setTextColor(colors.onSurfaceVariant);
-        wizSub.setTextSize(12);
-        wizTxt.addView(wizLbl);
-        wizTxt.addView(wizSub);
-        wizCard.addView(wizTxt, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        TextView wizRunBtn = pillButton("Open", colors.secondaryContainer, colors.onSecondaryContainer, 13, 8);
-        wizRunBtn.setTextSize(12.5f);
-        wizRunBtn.setOnClickListener(v -> openSetupWizard());
-        wizCard.addView(wizRunBtn);
-        wizCard.setOnClickListener(v -> openSetupWizard());
-        LinearLayout.LayoutParams wLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        wLp.topMargin = dp(2);
-        box.addView(wizCard, wLp);
-
-        LinearLayout undoCard = new LinearLayout(this);
-        undoCard.setOrientation(LinearLayout.HORIZONTAL);
-        undoCard.setGravity(Gravity.CENTER_VERTICAL);
-        undoCard.setBackground(UiKit.rippleRadii(this, colors.surfaceContainer, 6, 22, 0x1AFFFFFF));
-        undoCard.setPadding(dp(16), dp(12), dp(16), dp(12));
-        LinearLayout undoTxt = new LinearLayout(this);
-        undoTxt.setOrientation(LinearLayout.VERTICAL);
-        TextView undoLbl = new TextView(this);
-        undoLbl.setText("Undo TV setup changes");
-        undoLbl.setTextColor(colors.onSurface);
-        undoLbl.setTextSize(15);
-        undoLbl.setTypeface(UiKit.sansMedium());
-        TextView undoSub = new TextView(this);
-        undoSub.setText("Restore launcher layout, animations, DNS & disabled apps");
-        undoSub.setTextColor(colors.onSurfaceVariant);
-        undoSub.setTextSize(12);
-        undoTxt.addView(undoLbl);
-        undoTxt.addView(undoSub);
-        undoCard.addView(undoTxt, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        TextView undoRunBtn = pillButton("Undo", colors.errorContainer, colors.error, 13, 8);
-        undoRunBtn.setTextSize(12.5f);
-        Runnable runUndo = this::confirmUndoTvChanges;
-        undoRunBtn.setOnClickListener(v -> runUndo.run());
-        undoCard.addView(undoRunBtn);
-        undoCard.setOnClickListener(v -> runUndo.run());
-        undoCardView = undoCard;
-        refreshUndoCardVisibility();
-        LinearLayout.LayoutParams uLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        uLp.topMargin = dp(2);
-        box.addView(undoCard, uLp);
-
-        // About & Open Source section
-        TextView aboutTitle = sectionLabel("ABOUT & OPEN SOURCE");
-        aboutTitle.setPadding(dp(4), dp(22), 0, dp(8));
-        box.addView(aboutTitle);
-
-        LinearLayout aboutCard = new LinearLayout(this);
-        aboutCard.setOrientation(LinearLayout.VERTICAL);
-        aboutCard.setBackground(UiKit.shapeRadii(this, colors.surfaceContainer, 22, 22));
-        aboutCard.setPadding(dp(16), dp(14), dp(16), dp(14));
-
-        TextView abHead = new TextView(this);
-        abHead.setText("Rox Controller v" + BuildConfig.VERSION_NAME);
-        abHead.setTextColor(colors.onSurface);
-        abHead.setTextSize(15.5f);
-        abHead.setTypeface(UiKit.sansBold());
-        aboutCard.addView(abHead);
-
-        TextView abSub = new TextView(this);
-        abSub.setText("Open source (MIT) by Ashween Singh Saini (Gabruu.Saini) · Fork, contribute, or report bugs on GitHub.");
-        abSub.setTextColor(colors.onSurfaceVariant);
-        abSub.setTextSize(12.5f);
-        abSub.setPadding(0, dp(3), 0, 0);
-        aboutCard.addView(abSub);
-
-        LinearLayout abRow = new LinearLayout(this);
-        abRow.setOrientation(LinearLayout.HORIZONTAL);
-        abRow.setPadding(0, dp(10), 0, 0);
-        TextView abPageBtn = pillButton("About Me", colors.secondaryContainer, colors.onSecondaryContainer, 14, 10);
-        abPageBtn.setGravity(Gravity.CENTER);
-        abPageBtn.setOnClickListener(v -> openAboutSheet());
-        TextView abCoffeeBtn = pillButton("Buy Me a Coffee", colors.primaryContainer, colors.onPrimaryContainer, 14, 10);
-        abCoffeeBtn.setGravity(Gravity.CENTER);
-        abCoffeeBtn.setOnClickListener(v -> openExternalUrl("https://buymeacoffee.com/gabruu.saini"));
-        LinearLayout.LayoutParams ab1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        ab1.rightMargin = dp(8);
-        abRow.addView(abPageBtn, ab1);
-        abRow.addView(abCoffeeBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f));
-        aboutCard.addView(abRow);
-
-        TextView checkUpdBtn = pillButton("Check for Updates", colors.surfaceHigh, colors.onSurface, 14, 10);
-        checkUpdBtn.setGravity(Gravity.CENTER);
-        checkUpdBtn.setOnClickListener(v -> checkForAppUpdates(true));
-        LinearLayout.LayoutParams cuLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        cuLp.topMargin = dp(8);
-        aboutCard.addView(checkUpdBtn, cuLp);
-
-        LinearLayout tvUpdCard = new LinearLayout(this);
-        tvUpdCard.setOrientation(LinearLayout.HORIZONTAL);
-        tvUpdCard.setGravity(Gravity.CENTER_VERTICAL);
-        tvUpdCard.setBackground(UiKit.outlined(this, colors.surfaceLow, 14, colors.primary, 1));
-        tvUpdCard.setPadding(dp(12), dp(10), dp(12), dp(10));
-        LinearLayout tvUpdTxt = new LinearLayout(this);
-        tvUpdTxt.setOrientation(LinearLayout.VERTICAL);
-        TextView tvUpdLbl = new TextView(this);
-        tvUpdLbl.setText("TV Launcher update available");
-        tvUpdLbl.setTextColor(colors.onSurface);
-        tvUpdLbl.setTextSize(13.5f);
-        tvUpdLbl.setTypeface(UiKit.sansMedium());
-        tvUpdateSubView = new TextView(this);
-        tvUpdateSubView.setTextColor(colors.onSurfaceVariant);
-        tvUpdateSubView.setTextSize(11.5f);
-        tvUpdTxt.addView(tvUpdLbl);
-        tvUpdTxt.addView(tvUpdateSubView);
-        tvUpdCard.addView(tvUpdTxt, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        TextView tvUpdBtn = pillButton("Update TV Launcher", colors.primary, colors.onPrimary, 12, 8);
-        tvUpdBtn.setTextSize(11.5f);
-        tvUpdBtn.setOnClickListener(v -> openTvQuickUpdater());
-        tvUpdCard.addView(tvUpdBtn);
-        tvUpdateCardView = tvUpdCard;
-        refreshTvUpdateCard();
-        LinearLayout.LayoutParams tvuLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        tvuLp.topMargin = dp(10);
-        aboutCard.addView(tvUpdCard, tvuLp);
-
-        box.addView(aboutCard);
-
-        TextView unpairBtn = pillButton("Unpair this phone", colors.errorContainer, colors.error, 16, 14);
-        unpairBtn.setGravity(Gravity.CENTER);
-        unpairBtn.setOnClickListener(v -> new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle("Unpair this phone?")
-                .setMessage("You'll need to approve pairing on the TV again next time.")
-                .setNegativeButton("Cancel", null)
-                .setPositiveButton("Unpair", (d, w) -> doUnpair())
-                .show());
-        LinearLayout.LayoutParams upLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        upLp.topMargin = dp(18);
-        box.addView(unpairBtn, upLp);
-
-        sv.addView(box);
-        return sv;
+    private void refreshMoreRows() {
+        if (moreAiSubView != null) {
+            AiAssistant.ProviderMeta meta = AiAssistant.metaFor(aiProvider);
+            AiAssistant.Config cfg = currentAiConfig();
+            moreAiSubView.setText(cfg.isReady()
+                    ? (meta.shortLabel + " ready · wake & spoken replies")
+                    : "Instant offline mode · wake & TTS");
+        }
+        if (moreSetupSubView != null) {
+            moreSetupSubView.setText("Living Room TV · " + api.getHost() + ":" + TvApi.PORT);
+        }
+        boolean apkOut = AppUpdateChecker.isTvOutdated(connectedTvVersion, bundledTvVersion);
+        boolean tvdOut = AppUpdateChecker.isTvdOutdated(connectedTvdVersion, bundledTvdVersion);
+        boolean upd = apkOut || tvdOut;
+        if (moreAdvancedSubView != null) {
+            if (upd) {
+                moreAdvancedSubView.setText(apkOut
+                        ? ("TV update v" + bundledTvVersion + " ready · scanner & undo")
+                        : ("Daemon update v" + bundledTvdVersion + " ready · scanner & undo"));
+            } else {
+                moreAdvancedSubView.setText("Bloatware scanner, shortcuts, undo & health");
+            }
+        }
+        if (moreAdvancedBadgeView != null) {
+            moreAdvancedBadgeView.setText(upd ? "Update" : "Open");
+            moreAdvancedBadgeView.setBackground(UiKit.ripple(this,
+                    upd ? colors.primary : colors.primaryContainer, 99, 0x22FFFFFF));
+            moreAdvancedBadgeView.setTextColor(upd ? colors.onPrimary : colors.onPrimaryContainer);
+        }
     }
 
     // ------------------------------------------------------------ M3 Expressive Navigation Bar (FIXED!)
@@ -2638,7 +2480,8 @@ public final class MainActivity extends Activity {
             if (aiQuickBtn != null) aiQuickBtn.setVisibility(View.VISIBLE);
             refreshBtn.setVisibility(View.VISIBLE);
         }
-        connIpText.setText("Living Room TV · " + api.getHost() + ":" + TvApi.PORT);
+        if (connIpText != null) connIpText.setText("Living Room TV · " + api.getHost() + ":" + TvApi.PORT);
+        refreshMoreRows();
         applyBottomInsets();
     }
 
@@ -2685,7 +2528,8 @@ public final class MainActivity extends Activity {
         String clean = TvApi.cleanHost(newIp);
         api.setHost(clean);
         prefs.edit().putString("tv_ip", clean).apply();
-        connIpText.setText("Living Room TV · " + clean + ":" + TvApi.PORT);
+        if (connIpText != null) connIpText.setText("Living Room TV · " + clean + ":" + TvApi.PORT);
+        refreshMoreRows();
         bannerCache.evictAll();
         safeFastExec(api::warmFast);
         loadState();
@@ -3099,10 +2943,11 @@ public final class MainActivity extends Activity {
                 renderInputs();
                 renderApps();
                 renderPhotos();
-                connIpText.setText("Living Room TV · " + api.getHost() + ":" + TvApi.PORT);
+                if (connIpText != null) connIpText.setText("Living Room TV · " + api.getHost() + ":" + TvApi.PORT);
                 connectedTvVersion = r.json.optString("version", "");
                 connectedTvdVersion = r.json.optString("tvdVersion", "");
                 refreshTvUpdateCard();
+                refreshMoreRows();
             });
         });
     }
@@ -4993,6 +4838,7 @@ public final class MainActivity extends Activity {
         if (undoCardView != null) {
             undoCardView.setVisibility(TvBackupStore.loadLatest(this) != null ? View.VISIBLE : View.GONE);
         }
+        refreshMoreRows();
     }
 
     private void confirmUndoTvChanges() {
@@ -5233,6 +5079,7 @@ public final class MainActivity extends Activity {
                 tvUpdateSubView.setText("TV daemon is on v" + connectedTvdVersion + " · update to v" + bundledTvdVersion);
             }
         }
+        refreshMoreRows();
     }
 
     private void checkForAppUpdates(boolean manual) {
@@ -5576,6 +5423,7 @@ public final class MainActivity extends Activity {
             statusStr = "Instant offline mode active. Add your " + meta.label + " API key below (stays privately on this phone).";
         }
         if (aiStatusText != null) aiStatusText.setText(statusStr);
+        refreshMoreRows();
     }
 
     private void speakReply(String text, String lang) {
