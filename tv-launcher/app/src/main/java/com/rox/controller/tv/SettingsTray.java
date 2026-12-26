@@ -172,6 +172,10 @@ final class SettingsTray {
         display.setOnClickListener(v -> showPage(true, 0, 0));
         addRow(content, dp(14), dp(54), inner, 0, display);
 
+        View receive = cell(R.drawable.ic_receive, "Receive Files (LocalSend)", null, true);
+        receive.setOnClickListener(v -> { close(); LocalSendActivity.open(c); });
+        addRow(content, dp(8), dp(48), inner, 0, receive);
+
         View next = cell(R.drawable.ic_image, "Next photo", null, false);
         next.setOnClickListener(v -> host.nextWallpaper());
         View timer = cell(R.drawable.ic_timer, "Change every", sub, false);

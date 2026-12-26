@@ -1986,6 +1986,18 @@ public final class MainActivity extends Activity {
                                 buildHealthSheetContent(), MainActivity.this::loadHealth);
                     }
                     @Override public void openAbout() { openAboutSheet(); }
+                    @Override public void receiveFiles(boolean start) {
+                        TvApi peer = api.pairedSnapshot();
+                        if (peer == null) { toast("Pair the TV first"); return; }
+                        safeNetExec(() -> {
+                            TvApi.ApiResponse result = peer.localSend(start);
+                            main.post(() -> {
+                                if (destroyed || !api.samePairing(peer)) return;
+                                toast(result.isOk() ? (start ? "TV ready for LocalSend" : "Receiver stopped")
+                                        : result.code == 404 ? "Update the TV launcher first" : result.message());
+                            });
+                        });
+                    }
                 }));
         moreAdvancedSubView = (TextView) ((LinearLayout) advRow.getChildAt(0)).getChildAt(1);
         moreAdvancedBadgeView = (TextView) advRow.getChildAt(1);
