@@ -4,12 +4,12 @@ import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.drawable.GradientDrawable;
 import android.view.MotionEvent;
 import android.view.View;
 
 /**
- * Material 3 Expressive tonal D-pad inspired by Google TV's real remote:
- * clean flat tonal ring (surfaceContainer) + emphasized primaryContainer center OK disc.
+ * Tonal or frosted D-pad with a separate emphasized OK disc.
  */
 final class DpadView extends View {
     interface Listener {
@@ -20,7 +20,7 @@ final class DpadView extends View {
     private final UiKit.Colors colors;
     private final float dp;
 
-    private final Paint ringFill = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final GradientDrawable ring;
     private final Paint activeSlice = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint centerFill = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint arrowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -35,7 +35,9 @@ final class DpadView extends View {
         this.listener = listener;
         dp = c.getResources().getDisplayMetrics().density;
 
-        ringFill.setColor(colors.surfaceContainer);
+        ring = UiKit.shape(c, colors.surfaceContainer, 0);
+        ring.setShape(GradientDrawable.OVAL);
+        setContentDescription("Directional pad · Tap center for OK");
         activeSlice.setColor(colors.surfaceHighest);
 
         arrowPaint.setStyle(Paint.Style.STROKE);
@@ -45,8 +47,15 @@ final class DpadView extends View {
         arrowPaint.setColor(colors.onSurface);
 
         okText.setTextAlign(Paint.Align.CENTER);
-        okText.setTextSize(17f * dp);
         okText.setTypeface(UiKit.sansBold());
+    }
+
+    @Override
+    protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+        float radius = Math.min(w, h) * 0.45f;
+        okText.setTextSize(Math.min(17f * getResources().getDisplayMetrics().scaledDensity, radius * 0.4f));
+        ring.setBounds(Math.round(w / 2f - radius), Math.round(h / 2f - radius),
+                Math.round(w / 2f + radius), Math.round(h / 2f + radius));
     }
 
     @Override
@@ -56,7 +65,7 @@ final class DpadView extends View {
         float outerR = Math.min(w, h) * 0.45f;
         float innerR = outerR * 0.41f;
 
-        cv.drawCircle(cx, cy, outerR, ringFill);
+        ring.draw(cv);
 
         if (pressedZone != null && !"ok".equals(pressedZone)) {
             float start = -135f;
@@ -80,8 +89,7 @@ final class DpadView extends View {
         drawArrow(cv, cx - off, cy, s, 270);
 
         okText.setColor(okDown ? colors.onPrimary : colors.onPrimaryContainer);
-        Paint.FontMetrics fm = okText.getFontMetrics();
-        cv.drawText("OK", cx, cy - (fm.ascent + fm.descent) / 2f, okText);
+        cv.drawText("OK", cx, cy - (okText.ascent() + okText.descent()) / 2f, okText);
     }
 
     private void drawArrow(Canvas cv, float x, float y, float s, float deg) {

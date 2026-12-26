@@ -3,7 +3,6 @@ package com.rox.controller;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Paint;
-import android.graphics.RectF;
 import android.os.SystemClock;
 import android.view.MotionEvent;
 import android.view.View;
@@ -20,14 +19,12 @@ final class MouseView extends View {
     }
 
     private final Listener listener;
-    private final UiKit.Colors colors;
     private final float dp;
-    private final Paint bgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint emblemPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint dotPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint hintPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final TrackpadView.Hint hint;
     private final Paint ringPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final RectF bgRect = new RectF();
+    private static final String HINT = "Drag cursor · Tap click · 2-finger scroll";
 
     private float lastX, lastY, x0, y0, accX, accY, accW;
     private float touchX, touchY;
@@ -39,39 +36,43 @@ final class MouseView extends View {
 
     MouseView(Context c, UiKit.Colors colors, Listener listener) {
         super(c);
-        this.colors = colors;
         this.listener = listener;
         dp = c.getResources().getDisplayMetrics().density;
 
-        bgPaint.setColor(colors.surfaceContainer);
+        setBackground(UiKit.shape(c, colors.surfaceContainer, colors.glass ? 24 : 28));
+        setClipToOutline(true);
+        setContentDescription(HINT);
         emblemPaint.setStyle(Paint.Style.STROKE);
-        emblemPaint.setStrokeWidth(1.6f * dp);
-        emblemPaint.setColor(UiKit.Colors.applyAlpha(colors.onSurfaceVariant, 0x30));
+        emblemPaint.setStrokeCap(Paint.Cap.ROUND);
+        emblemPaint.setStrokeWidth(2f * dp);
+        emblemPaint.setColor(colors.onSurfaceMuted);
         dotPaint.setColor(UiKit.Colors.applyAlpha(colors.primary, 0x38));
         ringPaint.setStyle(Paint.Style.STROKE);
         ringPaint.setStrokeWidth(2.4f * dp);
         ringPaint.setColor(colors.primary);
 
-        hintPaint.setColor(colors.onSurfaceMuted);
-        hintPaint.setTextSize(12.5f * dp);
-        hintPaint.setTypeface(UiKit.sansMedium());
-        hintPaint.setTextAlign(Paint.Align.CENTER);
+        hint = new TrackpadView.Hint(c, colors.onSurfaceMuted, HINT);
+    }
+
+    @Override
+    protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+        hint.resize(w);
     }
 
     @Override
     protected void onDraw(Canvas cv) {
         float w = getWidth(), h = getHeight();
-        bgRect.set(0, 0, w, h);
-        cv.drawRoundRect(bgRect, 34f * dp, 34f * dp, bgPaint);
-
-        // Minimal mouse scroll-line emblem (zero allocations in onDraw)
-        cv.drawLine(w * 0.5f, h * 0.14f, w * 0.5f, h * 0.25f, emblemPaint);
-
         if (touching) {
             cv.drawCircle(touchX, touchY, (twoFinger ? 26f : 32f) * dp, dotPaint);
-            if (clickFlash > 0) cv.drawCircle(touchX, touchY, 18f * dp, ringPaint);
+        } else if (clickFlash > 0) {
+            cv.drawCircle(touchX, touchY, 18f * dp, ringPaint);
+        } else if (hint.top(h) > 74 * dp) {
+            float x = w / 2f, y = hint.top(h) / 2f;
+            cv.drawRoundRect(x - 18 * dp, y - 27 * dp, x + 18 * dp, y + 27 * dp,
+                    18 * dp, 18 * dp, emblemPaint);
+            cv.drawLine(x, y - 16 * dp, x, y - 6 * dp, ringPaint);
         }
-        cv.drawText("Drag cursor · Tap click · 2-finger scroll", w / 2f, h - 18f * dp, hintPaint);
+        hint.draw(cv, h);
     }
 
     private void flushMove(boolean force) {

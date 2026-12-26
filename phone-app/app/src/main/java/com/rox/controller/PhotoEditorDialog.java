@@ -8,6 +8,7 @@ import android.graphics.Color;
 import android.graphics.DashPathEffect;
 import android.graphics.Paint;
 import android.graphics.RectF;
+import android.graphics.drawable.ColorDrawable;
 import android.os.Bundle;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -25,7 +26,7 @@ import android.widget.TextView;
 import java.io.ByteArrayOutputStream;
 
 /**
- * Full-screen 16:9 photo framing editor styled with Material 3 Expressive dynamic tokens.
+ * Full-screen 16:9 photo framing editor. The preview matte matches the exported JPEG.
  */
 final class PhotoEditorDialog extends Dialog {
     interface Callback {
@@ -45,7 +46,7 @@ final class PhotoEditorDialog extends Dialog {
     private TextView sendBtn;
 
     PhotoEditorDialog(Context c, UiKit.Colors colors, Bitmap source, String counterText, boolean isReplace, boolean keepOriginal, Callback cb) {
-        super(c, android.R.style.Theme_DeviceDefault_NoActionBar_Fullscreen);
+        super(c, RoxTheme.fullscreenTheme(c));
         this.colors = colors;
         this.source = source;
         this.counterText = counterText;
@@ -59,15 +60,16 @@ final class PhotoEditorDialog extends Dialog {
         super.onCreate(savedInstanceState);
         Window w = getWindow();
         if (w != null) {
+            RoxTheme.applyBars(w, colors);
             w.setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT);
-            w.setBackgroundDrawableResource(android.R.color.black);
+            w.setBackgroundDrawable(new ColorDrawable(colors.surface));
         }
         Context c = getContext();
         int pad = UiKit.dp(c, 16);
 
         LinearLayout root = new LinearLayout(c);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(colors.surface);
+        root.setBackground(RoxTheme.backdrop(colors));
         root.setPadding(pad, UiKit.dp(c, 28), pad, UiKit.dp(c, 28));
         root.setOnApplyWindowInsetsListener((v, insets) -> {
             if (android.os.Build.VERSION.SDK_INT >= 30) {
@@ -109,7 +111,7 @@ final class PhotoEditorDialog extends Dialog {
         root.addView(top);
 
         FrameLayout stage = new FrameLayout(c);
-        cropView = new CropView(c, source);
+        cropView = new CropView(c, source, colors);
         stage.addView(cropView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
         root.addView(stage, new LinearLayout.LayoutParams(
@@ -124,6 +126,7 @@ final class PhotoEditorDialog extends Dialog {
         root.addView(hint);
 
         zoomBar = new SeekBar(c);
+        zoomBar.setContentDescription("Photo zoom");
         zoomBar.setMax(200);
         zoomBar.setProgress(0);
         zoomBar.setProgressTintList(android.content.res.ColorStateList.valueOf(colors.primary));
@@ -137,7 +140,7 @@ final class PhotoEditorDialog extends Dialog {
         });
         cropView.onZoomChanged = z -> zoomBar.setProgress(Math.round((z - 1f) * 100f));
         root.addView(zoomBar, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                ViewGroup.LayoutParams.MATCH_PARENT, UiKit.dp(c, 48)));
 
         setContentView(root);
     }
@@ -148,8 +151,10 @@ final class PhotoEditorDialog extends Dialog {
         tv.setTextColor(fg);
         tv.setTextSize(14.5f);
         tv.setTypeface(UiKit.sansMedium());
+        tv.setMinHeight(UiKit.dp(c, 48));
+        tv.setGravity(Gravity.CENTER);
         tv.setPadding(UiKit.dp(c, 20), UiKit.dp(c, 11), UiKit.dp(c, 20), UiKit.dp(c, 11));
-        tv.setBackground(UiKit.ripple(c, bg, 99, 0x26FFFFFF));
+        tv.setBackground(UiKit.ripple(c, bg, 99, colors.ripple));
         return tv;
     }
 
@@ -177,20 +182,23 @@ final class PhotoEditorDialog extends Dialog {
         private final ScaleGestureDetector scaleDetector;
         private final Paint imgPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
         private final Paint guidePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint labelBackdrop = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint labelPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final float dp;
         ZoomListener onZoomChanged;
 
-        CropView(Context c, Bitmap img) {
+        CropView(Context c, Bitmap img, UiKit.Colors colors) {
             super(c);
             this.img = img;
             dp = c.getResources().getDisplayMetrics().density;
             guidePaint.setStyle(Paint.Style.STROKE);
-            guidePaint.setColor(0xA6FFFFFF);
+            guidePaint.setColor(colors.onSurface);
+            guidePaint.setShadowLayer(2 * dp, 0, 0, colors.surface);
             guidePaint.setStrokeWidth(Math.max(1f, dp));
             guidePaint.setPathEffect(new DashPathEffect(new float[]{6 * dp, 4 * dp}, 0));
 
-            labelPaint.setColor(0xCCFFFFFF);
+            labelBackdrop.setColor(colors.surface);
+            labelPaint.setColor(colors.onSurface);
             labelPaint.setTextSize(10f * dp);
             labelPaint.setTypeface(UiKit.sansMedium());
 
@@ -268,6 +276,9 @@ final class PhotoEditorDialog extends Dialog {
             float w = getWidth(), h = getHeight();
             RectF r = new RectF(lx * w, ly * h, (lx + lw) * w, (ly + lh) * h);
             cv.drawRoundRect(r, 8 * dp, 8 * dp, guidePaint);
+            cv.drawRoundRect(r.left + 2 * dp, r.top + 2 * dp,
+                    r.left + labelPaint.measureText(text) + 10 * dp, r.top + 17 * dp,
+                    5 * dp, 5 * dp, labelBackdrop);
             cv.drawText(text, r.left + 6 * dp, r.top + 13 * dp, labelPaint);
         }
 

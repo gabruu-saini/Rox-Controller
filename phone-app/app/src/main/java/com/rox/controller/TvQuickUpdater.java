@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.Dialog;
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.content.res.ColorStateList;
 import android.graphics.drawable.ColorDrawable;
 import android.os.Handler;
 import android.os.Looper;
@@ -133,11 +134,11 @@ final class TvQuickUpdater {
             String targetTvdVersion,
             Runnable onUpdated) {
         if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
-        Dialog d = new Dialog(activity, android.R.style.Theme_DeviceDefault_Dialog_NoActionBar);
+        Dialog d = new Dialog(activity, RoxTheme.sheetTheme(activity));
         d.requestWindowFeature(Window.FEATURE_NO_TITLE);
         Window w = d.getWindow();
         if (w != null) {
-            w.setBackgroundDrawable(new ColorDrawable(0x00000000));
+            w.setBackgroundDrawable(new ColorDrawable(android.graphics.Color.TRANSPARENT));
             w.setLayout((int) (activity.getResources().getDisplayMetrics().widthPixels * 0.92f),
                     ViewGroup.LayoutParams.WRAP_CONTENT);
         }
@@ -177,6 +178,7 @@ final class TvQuickUpdater {
         card.addView(statusTv);
 
         ProgressBar bar = new ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal);
+        bar.setProgressTintList(ColorStateList.valueOf(colors.primary));
         bar.setMax(100);
         bar.setProgress(5);
         LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(
@@ -190,24 +192,26 @@ final class TvQuickUpdater {
 
         TextView closeBtn = new TextView(activity);
         closeBtn.setText("Close");
+        closeBtn.setMinHeight(UiKit.dp(activity, 48));
         closeBtn.setTextColor(colors.onSurface);
         closeBtn.setTextSize(13.5f);
         closeBtn.setTypeface(UiKit.sansMedium());
         closeBtn.setGravity(Gravity.CENTER);
         closeBtn.setPadding(UiKit.dp(activity, 14), UiKit.dp(activity, 10),
                 UiKit.dp(activity, 14), UiKit.dp(activity, 10));
-        closeBtn.setBackground(UiKit.ripple(activity, colors.surfaceHigh, 99, 0x26FFFFFF));
+        closeBtn.setBackground(UiKit.ripple(activity, colors.surfaceHigh, 99, colors.ripple));
         closeBtn.setOnClickListener(v -> d.dismiss());
 
         TextView retryBtn = new TextView(activity);
         retryBtn.setText("Retry");
+        retryBtn.setMinHeight(UiKit.dp(activity, 48));
         retryBtn.setTextColor(colors.onPrimary);
         retryBtn.setTextSize(13.5f);
         retryBtn.setTypeface(UiKit.sansMedium());
         retryBtn.setGravity(Gravity.CENTER);
         retryBtn.setPadding(UiKit.dp(activity, 14), UiKit.dp(activity, 10),
                 UiKit.dp(activity, 14), UiKit.dp(activity, 10));
-        retryBtn.setBackground(UiKit.ripple(activity, colors.primary, 99, 0x26FFFFFF));
+        retryBtn.setBackground(UiKit.ripple(activity, colors.primary, 99, colors.ripple));
         retryBtn.setVisibility(android.view.View.GONE);
 
         LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);

@@ -16,120 +16,23 @@ import android.os.Vibrator;
 import android.view.MotionEvent;
 import android.view.View;
 
-/**
- * Material 3 Expressive semantic design tokens with live Android Dynamic Color (Material You).
- * Uses real system accent/surface roles on Android 12–17 with crafted tonal dark fallbacks.
- */
+/** Shared Android components; all colors come from the resolved appearance. */
 final class UiKit {
-    static final class Colors {
-        final int surface;
-        final int surfaceLow;
-        final int surfaceContainer;
-        final int surfaceHigh;
-        final int surfaceHighest;
-        final int onSurface;
-        final int onSurfaceVariant;
-        final int onSurfaceMuted;
-        final int outlineVariant;
-        final int primary;
-        final int onPrimary;
-        final int primaryContainer;
-        final int onPrimaryContainer;
-        final int secondaryContainer;
-        final int onSecondaryContainer;
-        final int tertiaryContainer;
-        final int onTertiaryContainer;
-        final int green;
-        final int warningBg;
-        final int warningFg;
-        final int error;
-        final int errorContainer;
-
+    static final class Colors extends RoxTheme {
         Colors(Context c) {
-            if (Build.VERSION.SDK_INT >= 34) {
-                surface = sys(c, "system_surface_dark", 0xFF111318);
-                surfaceLow = sys(c, "system_surface_container_low_dark", 0xFF191C22);
-                surfaceContainer = sys(c, "system_surface_container_dark", 0xFF1D2027);
-                surfaceHigh = sys(c, "system_surface_container_high_dark", 0xFF282B33);
-                surfaceHighest = sys(c, "system_surface_container_highest_dark", 0xFF333741);
-                onSurface = sys(c, "system_on_surface_dark", 0xFFE3E5EC);
-                onSurfaceVariant = sys(c, "system_on_surface_variant_dark", 0xFFC2C6D2);
-                onSurfaceMuted = applyAlpha(onSurfaceVariant, 0xA6);
-                outlineVariant = sys(c, "system_outline_variant_dark", 0xFF3E424D);
-                primary = sys(c, "system_primary_dark", 0xFFAEC6FF);
-                onPrimary = sys(c, "system_on_primary_dark", 0xFF112E62);
-                primaryContainer = sys(c, "system_primary_container_dark", 0xFF2B4679);
-                onPrimaryContainer = sys(c, "system_on_primary_container_dark", 0xFFD9E2FF);
-                secondaryContainer = sys(c, "system_secondary_container_dark", 0xFF3D4759);
-                onSecondaryContainer = sys(c, "system_on_secondary_container_dark", 0xFFD8E2F8);
-                tertiaryContainer = sys(c, "system_tertiary_container_dark", 0xFF563E5C);
-                onTertiaryContainer = sys(c, "system_on_tertiary_container_dark", 0xFFFAD8FD);
-            } else if (Build.VERSION.SDK_INT >= 31) {
-                surface = resColor(c, android.R.color.system_neutral1_900, 0xFF111318);
-                surfaceLow = blend(surface, 0xFFFFFFFF, 0.04f);
-                surfaceContainer = blend(surface, 0xFFFFFFFF, 0.07f);
-                surfaceHigh = blend(surface, 0xFFFFFFFF, 0.11f);
-                surfaceHighest = blend(surface, 0xFFFFFFFF, 0.16f);
-                onSurface = resColor(c, android.R.color.system_neutral1_100, 0xFFE3E5EC);
-                onSurfaceVariant = resColor(c, android.R.color.system_neutral2_200, 0xFFC2C6D2);
-                onSurfaceMuted = applyAlpha(onSurfaceVariant, 0xA6);
-                outlineVariant = resColor(c, android.R.color.system_neutral2_700, 0xFF3E424D);
-                primary = resColor(c, android.R.color.system_accent1_200, 0xFFAEC6FF);
-                onPrimary = resColor(c, android.R.color.system_accent1_800, 0xFF112E62);
-                primaryContainer = resColor(c, android.R.color.system_accent1_700, 0xFF2B4679);
-                onPrimaryContainer = resColor(c, android.R.color.system_accent1_100, 0xFFD9E2FF);
-                secondaryContainer = resColor(c, android.R.color.system_accent2_700, 0xFF3D4759);
-                onSecondaryContainer = resColor(c, android.R.color.system_accent2_100, 0xFFD8E2F8);
-                tertiaryContainer = resColor(c, android.R.color.system_accent3_700, 0xFF563E5C);
-                onTertiaryContainer = resColor(c, android.R.color.system_accent3_100, 0xFFFAD8FD);
-            } else {
-                surface = 0xFF111318;
-                surfaceLow = 0xFF191C22;
-                surfaceContainer = 0xFF1D2027;
-                surfaceHigh = 0xFF282B33;
-                surfaceHighest = 0xFF333741;
-                onSurface = 0xFFE3E5EC;
-                onSurfaceVariant = 0xFFC2C6D2;
-                onSurfaceMuted = 0xA6C2C6D2;
-                outlineVariant = 0xFF3E424D;
-                primary = 0xFFAEC6FF;
-                onPrimary = 0xFF112E62;
-                primaryContainer = 0xFF2B4679;
-                onPrimaryContainer = 0xFFD9E2FF;
-                secondaryContainer = 0xFF3D4759;
-                onSecondaryContainer = 0xFFD8E2F8;
-                tertiaryContainer = 0xFF563E5C;
-                onTertiaryContainer = 0xFFFAD8FD;
-            }
-            green = 0xFF7AD894;
-            warningBg = 0xFF352C11;
-            warningFg = 0xFFF6D97A;
-            error = 0xFFFFB4AB;
-            errorContainer = 0xFF4F2320;
+            this(c, Appearance.load(c));
         }
 
-        private static int sys(Context c, String name, int fallback) {
-            int id = c.getResources().getIdentifier(name, "color", "android");
-            return id != 0 ? resColor(c, id, fallback) : fallback;
-        }
-
-        private static int resColor(Context c, int id, int fallback) {
-            try {
-                return c.getColor(id);
-            } catch (Exception e) {
-                return fallback;
-            }
-        }
-
-        static int applyAlpha(int color, int alpha) {
-            return (color & 0x00FFFFFF) | ((alpha & 0xFF) << 24);
-        }
-
-        private static int blend(int base, int top, float ratio) {
-            int r = Math.round(Color.red(base) * (1 - ratio) + Color.red(top) * ratio);
-            int g = Math.round(Color.green(base) * (1 - ratio) + Color.green(top) * ratio);
-            int b = Math.round(Color.blue(base) * (1 - ratio) + Color.blue(top) * ratio);
-            return Color.rgb(r, g, b);
+        private Colors(Context c, Appearance a) {
+            super(a.style, a.mode.isDark(c.getResources().getConfiguration().uiMode), a.finish,
+                    (id, fallback) -> {
+                        if (Build.VERSION.SDK_INT < 31) return fallback;
+                        try {
+                            return c.getColor(id);
+                        } catch (android.content.res.Resources.NotFoundException missingTone) {
+                            return fallback;
+                        }
+                    });
         }
     }
 
@@ -147,20 +50,17 @@ final class UiKit {
         return Typeface.create("sans-serif", Typeface.BOLD);
     }
 
+    static Colors colors(Context c) {
+        return c instanceof MainActivity main ? main.palette() : new Colors(c);
+    }
+
     static GradientDrawable shape(Context c, int fill, float radiusDp) {
-        GradientDrawable gd = new GradientDrawable();
-        gd.setColor(fill);
-        gd.setCornerRadius(dp(c, radiusDp));
-        return gd;
+        return shapeRadii(c, fill, radiusDp, radiusDp);
     }
 
     static GradientDrawable shapeRadii(Context c, int fill, float topDp, float bottomDp) {
-        GradientDrawable gd = new GradientDrawable();
-        gd.setColor(fill);
-        float t = dp(c, topDp);
-        float b = dp(c, bottomDp);
-        gd.setCornerRadii(new float[]{t, t, t, t, b, b, b, b});
-        return gd;
+        Colors colors = colors(c);
+        return colors.shapeFor(c, fill, topDp, bottomDp);
     }
 
     static GradientDrawable outlined(Context c, int fill, float radiusDp, int strokeColor, float strokeDp) {
@@ -213,6 +113,7 @@ final class UiKit {
 
     /** Squash-and-stretch jelly spring feedback on press/release (composite scaleX/scaleY only). */
     static void attachExpressivePress(View v) {
+        boolean glass = colors(v.getContext()).glass;
         final JellyInterpolator jelly = new JellyInterpolator(5.2f, 11.5f);
         v.setOnTouchListener((view, e) -> {
             if (motionReduced(view.getContext())) return false;
@@ -220,8 +121,8 @@ final class UiKit {
             if (action == MotionEvent.ACTION_DOWN) {
                 view.animate().cancel();
                 view.animate()
-                        .scaleX(1.045f)
-                        .scaleY(0.89f)
+                        .scaleX(glass ? .975f : 1.045f)
+                        .scaleY(glass ? .965f : 0.89f)
                         .setDuration(75)
                         .setInterpolator(new android.view.animation.DecelerateInterpolator(2f))
                         .start();
@@ -689,16 +590,17 @@ final class UiKit {
 
         RoxLogoView(Context c) {
             super(c);
-            bgPaint.setColor(0xFF111113);
+            Colors palette = colors(c);
+            bgPaint.setColor(palette.onSurface);
             bezelPaint.setStyle(Paint.Style.STROKE);
-            bezelPaint.setColor(0xFFF2F0EC);
-            fgPaint.setColor(0xFFF2F0EC);
-            cutPaint.setColor(0xFF111113);
+            bezelPaint.setColor(palette.surface);
+            fgPaint.setColor(palette.surface);
+            cutPaint.setColor(palette.onSurface);
             cutPaint.setStyle(Paint.Style.FILL);
-            lineCutPaint.setColor(0xFF111113);
+            lineCutPaint.setColor(palette.onSurface);
             lineCutPaint.setStyle(Paint.Style.STROKE);
             lineCutPaint.setStrokeCap(Paint.Cap.ROUND);
-            ledPaint.setColor(0xFFFF4B3A);
+            ledPaint.setColor(palette.errorContainer);
         }
 
         @Override
