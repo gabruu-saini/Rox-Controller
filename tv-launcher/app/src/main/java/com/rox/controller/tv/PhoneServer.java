@@ -426,6 +426,16 @@ final class PhoneServer {
             return;
         }
         switch (r.path) {
+            case "/api/localsend/start":
+            case "/api/localsend/stop": {
+                if (!"POST".equals(r.method)) {
+                    json(out, 405, err("method not allowed"), ka);
+                    return;
+                }
+                boolean done = LocalSendActivity.control(c, r.path.endsWith("/start"));
+                json(out, done ? 200 : 503, done ? ok() : err("Open Home on the TV and try again"), ka);
+                return;
+            }
             case "/api/unpair":
                 unpair(r);
                 json(out, 200, ok(), ka);

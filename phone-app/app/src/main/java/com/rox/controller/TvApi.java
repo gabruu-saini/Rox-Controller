@@ -337,6 +337,10 @@ final class TvApi {
         return host.equals(peer.host) && token.equals(peer.token);
     }
 
+    ApiResponse localSend(boolean start) {
+        return postJson(start ? "/api/localsend/start" : "/api/localsend/stop", null);
+    }
+
     ApiResponse getTvConfig() { return getJson("/api/config"); }
     synchronized ApiResponse postTvConfig(JSONObject cfg) { return postJson("/api/config", cfg); }
     synchronized ApiResponse resetTvConfig() { return postJson("/api/config/reset", null); }

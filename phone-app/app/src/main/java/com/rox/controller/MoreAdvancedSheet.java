@@ -34,6 +34,7 @@ final class MoreAdvancedSheet {
         void openUndo();
         void openHealth();
         void openAbout();
+        void receiveFiles(boolean start);
     }
 
     interface SetupPairingCallbacks {
@@ -88,7 +89,17 @@ final class MoreAdvancedSheet {
         lp.setMargins(0, dp(activity, 10), 0, dp(activity, 12));
         list.addView(appearance, lp);
 
-        // 1. Bloatware Scanner (primary entry point inside Advanced)
+        addRow(activity, colors, list, "Receive Files on TV", "LocalSend · Approve each transfer on the TV",
+                "Open", colors.primaryContainer, colors.onPrimaryContainer, 18, 18, () -> {
+                    d.dismiss();
+                    RoxTheme.alert(activity).setTitle("Receive Files on TV")
+                            .setMessage("Start LocalSend on a trusted network. Transfers use unencrypted HTTP. Accept or decline on the TV.")
+                            .setNegativeButton("Cancel", null)
+                            .setNeutralButton("Stop", (dialog, which) -> cb.receiveFiles(false))
+                            .setPositiveButton("Start", (dialog, which) -> cb.receiveFiles(true)).show();
+                });
+
+        // 1. Bloatware Scanner
         addRow(activity, colors, list,
                 "Bloatware Scanner",
                 "AI-assisted scan · toggles default OFF · reversible Undo",
