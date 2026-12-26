@@ -32,13 +32,14 @@ final class AppearanceControls {
 
     private static void change(MainActivity activity, Appearance choice, Runnable onChanged) {
         choice.save(activity);
+        activity.syncTvAppearance(choice);
         activity.applyAppearance();
         onChanged.run();
     }
 
-    private static <T> void addSelector(MainActivity activity, LinearLayout box, String title,
-                                        T[] options, T selected, Function<T, String> label,
-                                        Consumer<T> select) {
+    static <T> void addSelector(MainActivity activity, LinearLayout box, String title,
+                                T[] options, T selected, Function<T, String> label,
+                                Consumer<T> select) {
         UiKit.Colors c = activity.palette();
         TextView heading = new TextView(activity);
         heading.setText(title);

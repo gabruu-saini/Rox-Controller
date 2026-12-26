@@ -6,12 +6,8 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
-import android.graphics.Bitmap;
 import android.graphics.Outline;
-import android.graphics.drawable.BitmapDrawable;
-import android.graphics.drawable.Drawable;
-import android.graphics.drawable.GradientDrawable;
-import android.graphics.drawable.LayerDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.media.AudioManager;
 import android.provider.Settings;
 import android.view.Gravity;
@@ -22,16 +18,17 @@ import android.view.animation.DecelerateInterpolator;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
+
+import org.json.JSONException;
+import org.json.JSONObject;
 
 import java.util.ArrayList;
 import java.util.List;
 
-/**
- * Apple TV style Control Centre: a frosted-glass panel that slides in from the right. The glass is a
- * blurred snapshot of whatever is behind the panel, tinted, with a light edge. D-pad: Up/Down move
- * between rows, Left/Right between cells (on the volume slider they change the volume), Back closes.
- */
+/** Quick controls and a separate D-pad page for appearance, rotation and idle behavior. */
 final class SettingsTray {
 
     interface Host {
@@ -40,12 +37,20 @@ final class SettingsTray {
         void nextWallpaper();
         /** the photo timer changed: reschedule the rotation */
         void wallpaperTimerChanged();
+        void saveTrayChange(Runnable task);
         default void openQrPair() {}
     }
 
-    /** photo timer choices, seconds */
+    /** Photo timer choices, seconds. */
     private static final int[] TIMERS = {15, 30, 60, 300, 900};
-    private static final int BLUE = 0xFF0A84FF;
+    private static final int TRACK_LEFT_DP = 46, TRACK_RIGHT_DP = 66;
+    // Two columns per row at most; reserve a separate index range for the subpage.
+    private static final int APPEARANCE_PAGE = 100;
+    private static final Integer[] TIMEOUTS = {0, 120, 300, 600, 900};
+    private static final String[] STYLES = {"material3", "ios_glass"};
+    private static final String[] MODES = {"system", "light", "dark"};
+    private static final String[] FINISHES = {"frosted", "liquid"};
+    private static final String[] SOURCES = {"own", "mixed", "stock"};
 
     final View scrim;
     final FrameLayout panel;
@@ -53,7 +58,15 @@ final class SettingsTray {
     private final Host host;
     private final SharedPreferences prefs;
     private final AudioManager audio;
-    private final int W, H, panelW, margin, pad;
+    private final int panelW, margin, pad;
+    private final TvTheme theme;
+    private RuntimeConfig.Config config;
+    private final ScrollView viewport;
+    private final LinearLayout content;
+    private boolean appearance, saving;
+    private int appearanceRow;
+    private View focused;
+    private final List<Choice> choices = new ArrayList<>();
 
     /** focusable cells by row; the volume slider is a row of its own */
     private final List<View[]> rows = new ArrayList<>();
@@ -61,114 +74,282 @@ final class SettingsTray {
     private View volumeRow, volumeFill;
     private ImageView volumeIcon, wifiCircle, btCircle;
     private TextView volumeText, wifiSub, btSub, timerSub, historySub;
+    private String wifiText;
+    private boolean wifiConnected;
     private boolean open;
 
     SettingsTray(Context c, int W, int H, Host host) {
         this.c = c;
-        this.W = W;
-        this.H = H;
         this.host = host;
+        config = RuntimeConfig.load(c);
+        theme = TvTheme.of(c);
         prefs = c.getSharedPreferences("home", Context.MODE_PRIVATE);
         audio = (AudioManager) c.getSystemService(Context.AUDIO_SERVICE);
-        panelW = dp(360);
-        margin = dp(24);
-        pad = dp(20);
+        margin = Math.min(dp(24), H / 30);
+        panelW = Math.min(dp(390), W - 2 * margin);
+        pad = dp(18);
 
         scrim = new View(c);
-        scrim.setBackgroundColor(0x66000000);
+        scrim.setBackgroundColor(0x57000000);
         scrim.setVisibility(View.GONE);
 
         panel = new FrameLayout(c);
         panel.setVisibility(View.GONE);
-        panel.setElevation(dp(24));
-        final float radius = dp(30);
+        panel.setElevation(dp(16));
+        panel.setBackground(theme.panel(c, 24));
         panel.setOutlineProvider(new ViewOutlineProvider() {
-            @Override
-            public void getOutline(View v, Outline o) {
-                o.setRoundRect(0, 0, v.getWidth(), v.getHeight(), radius);
+            @Override public void getOutline(View v, Outline o) {
+                o.setRoundRect(0, 0, v.getWidth(), v.getHeight(), dp(24));
             }
         });
         panel.setClipToOutline(true);
-        // light top edge and hairline border, drawn over the glass
-        GradientDrawable edge = Ui.rounded(0, radius, Math.max(1, dp(1)), 0x4DFFFFFF);
-        panel.setForeground(edge);
         FrameLayout.LayoutParams plp = new FrameLayout.LayoutParams(panelW, H - 2 * margin, Gravity.END | Gravity.TOP);
         plp.topMargin = margin;
         plp.rightMargin = margin;
         panel.setLayoutParams(plp);
 
-        LinearLayout col = new LinearLayout(c);
-        col.setOrientation(LinearLayout.VERTICAL);
-        col.setPadding(pad, dp(22), pad, pad);
-        col.setClipToPadding(false);   // the focused cell grows 4% past the padding
-        panel.addView(col, new FrameLayout.LayoutParams(-1, -1));
-        int inner = panelW - 2 * pad, gap = dp(12), half = (inner - gap) / 2;
+        viewport = new ScrollView(c);
+        viewport.setVerticalScrollBarEnabled(false);
+        panel.addView(viewport, new FrameLayout.LayoutParams(-1, -1));
+        content = new LinearLayout(c);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(pad, pad, pad, pad);
+        content.setClipToPadding(false);
+        content.setClipChildren(false);
+        viewport.addView(content, new ScrollView.LayoutParams(-1, -2));
+    }
 
-        // header
-        TextView title = Ui.text(c, 600, 24, 0xFFFFFFFF);
-        title.setText("Settings");
-        col.addView(title);
+    private void showPage(boolean appearance, int targetRow, int targetCol) {
+        this.appearance = appearance;
+        focused = null;
+        content.removeAllViews();
+        rows.clear();
+        choices.clear();
+        TextView title = Ui.text(c, 600, 23, theme.ink);
+        title.setText(appearance ? "Appearance & wallpaper" : "Quick settings");
+        content.addView(title);
+        if (appearance) {
+            buildAppearance();
+        } else {
+            buildQuickControls();
+        }
+        row = targetRow < 0 ? appearanceRow : Math.min(targetRow, rows.size() - 1);
+        col = Math.min(targetCol, rows.get(row).length - 1);
+        focus();
+    }
 
-        // 2 x 2 toggle tiles
+    private void buildQuickControls() {
+        int inner = panelW - 2 * pad, gap = dp(10), half = (inner - gap) / 2;
         TextView[] sub = new TextView[1];
         ImageView[] circle = new ImageView[1];
         View wifi = tile(R.drawable.ic_wifi, "Wi-Fi", sub, circle);
         wifiSub = sub[0];
         wifiCircle = circle[0];
+        wifi.setOnClickListener(v -> launch(Settings.ACTION_WIFI_SETTINGS));
         View bt = tile(R.drawable.ic_bluetooth, "Bluetooth", sub, circle);
         btSub = sub[0];
         btCircle = circle[0];
+        bt.setOnClickListener(v -> launch(Settings.ACTION_BLUETOOTH_SETTINGS));
         View inputs = tile(R.drawable.ic_input, "Inputs", sub, circle);
         sub[0].setText("HDMI · AV");
+        inputs.setOnClickListener(v -> { close(); host.openInputs(); });
         View off = tile(R.drawable.ic_power, "Turn off", sub, circle);
         sub[0].setText("Screen off");
-        addRow(col, dp(14), dp(60), half, gap, wifi, bt);
-        addRow(col, dp(10), dp(60), half, gap, inputs, off);
+        off.setOnClickListener(v -> sleep());
+        addRow(content, dp(14), dp(54), half, gap, wifi, bt);
+        addRow(content, dp(8), dp(54), half, gap, inputs, off);
 
-        // volume slider
-        volumeRow = slider(inner);
-        addRow(col, dp(14), dp(44), inner, 0, volumeRow);
+        volumeRow = slider();
+        volumeRow.setOnClickListener(v -> {
+            audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_TOGGLE_MUTE, 0);
+            refreshVolume();
+        });
+        addRow(content, dp(10), dp(44), inner, 0, volumeRow);
 
-        // wallpaper
-        TextView section = Ui.text(c, 600, 12, 0x99FFFFFF);
-        section.setText("WALLPAPER");
-        section.setLetterSpacing(0.08f);
-        col.addView(section, margins(-2, -2, dp(14), 0));
+        View display = cell(R.drawable.ic_image, "Appearance & wallpaper", sub, true);
+        sub[0].setText("Style, slideshow and screensaver");
+        appearanceRow = rows.size();
+        display.setOnClickListener(v -> showPage(true, 0, 0));
+        addRow(content, dp(14), dp(54), inner, 0, display);
+
         View next = cell(R.drawable.ic_image, "Next photo", null, false);
+        next.setOnClickListener(v -> host.nextWallpaper());
         View timer = cell(R.drawable.ic_timer, "Change every", sub, false);
         timerSub = sub[0];
-        addRow(col, dp(8), dp(48), half, gap, next, timer);
+        timer.setOnClickListener(v -> {
+            int now = timerSeconds(), seconds = TIMERS[0];
+            for (int t : TIMERS) if (t > now) { seconds = t; break; }
+            prefs.edit().putInt("wallpaper_seconds", seconds).apply();
+            timerSub.setText(timerLabel(seconds));
+            host.wallpaperTimerChanged();
+        });
+        addRow(content, dp(8), dp(50), half, gap, next, timer);
 
-        // history, QR pairing, all settings
         View history = cell(R.drawable.ic_delete, "Clear watch history", sub, false);
         historySub = sub[0];
-        addRow(col, dp(10), dp(44), inner, 0, history);
-        View qrPair = cell(R.drawable.ic_wifi, "Pair phone (QR)", null, true);
-        addRow(col, dp(10), dp(44), inner, 0, qrPair);
+        history.setOnClickListener(v -> {
+            new Thread(() -> PlayHistory.clear(c.getApplicationContext())).start();
+            historySub.setText("Cleared");
+        });
+        addRow(content, dp(8), dp(50), inner, 0, history);
+
+        View qrPair = cell(R.drawable.ic_wifi, "Pair phone", null, true);
+        qrPair.setOnClickListener(v -> { close(); host.openQrPair(); });
         View all = cell(R.drawable.ic_settings, "All settings", null, true);
-        addRow(col, dp(10), dp(44), inner, 0, all);
+        all.setOnClickListener(v -> launch(Settings.ACTION_SETTINGS));
+        addRow(content, dp(8), dp(46), half, gap, qrPair, all);
+        refresh();
+    }
+
+    private void launch(String action) {
+        close();
+        host.launch(new Intent(action));
+    }
+
+    private void sleep() {
+        close();
+        new Thread(() -> {
+            try {
+                TvdClient tvd = TvdClient.shared();
+                if (tvd != null && tvd.power("sleep").handled) return;
+                LocalAdb.shell(c, "input keyevent KEYCODE_SLEEP");
+            } catch (Exception ignored) {
+            }
+        }).start();
+    }
+
+    private void buildAppearance() {
+        TextView hint = Ui.text(c, 400, 14, theme.secondary);
+        hint.setText("Left or right to change · Back to return");
+        content.addView(hint, margins(-1, -2, dp(6), 0));
+        addChoice("UI style", "ui_style", STYLES, new String[]{"Material 3", "iOS Glass"});
+        addChoice("Theme mode", "theme_mode", MODES, new String[]{"System", "Light", "Dark"});
+        if (theme.glass) {
+            addChoice("Glass finish", "glass_finish", FINISHES, new String[]{"Frosted", "Liquid"});
+        }
+        addChoice("Wallpaper mode", "wallpaper_mode", SOURCES, new String[]{"Own", "Mixed", "Stock"});
+        addChoice("Screensaver", "screensaver_timeout_sec", TIMEOUTS, new String[]{"Off", "2 min", "5 min", "10 min", "15 min"});
+        refreshChoices();
+    }
+
+    private void addChoice(String name, String key, Object[] values, String[] labels) {
+        LinearLayout cell = new LinearLayout(c);
+        cell.setGravity(Gravity.CENTER_VERTICAL);
+        cell.setPadding(dp(16), 0, dp(8), 0);
+        cell.setTag((float) dp(16));
+        TextView label = Ui.text(c, 500, 16, theme.ink);
+        label.setText(name);
+        cell.addView(label, new LinearLayout.LayoutParams(0, -2, 1));
+        cell.addView(arrow(180), new LinearLayout.LayoutParams(dp(22), dp(22)));
+        TextView value = Ui.text(c, 600, 16, theme.ink);
+        value.setGravity(Gravity.CENTER);
+        cell.addView(value, new LinearLayout.LayoutParams(dp(100), -2));
+        cell.addView(arrow(0), new LinearLayout.LayoutParams(dp(22), dp(22)));
+        Choice choice = new Choice(key, values, labels, value);
+        cell.setOnClickListener(v -> choice.change(1));
+        choices.add(choice);
+        addRow(content, dp(choices.size() == 1 ? 20 : 10), dp(58), panelW - 2 * pad, 0, cell);
+    }
+
+    private ImageView arrow(int rotation) {
+        ImageView arrow = new ImageView(c);
+        arrow.setImageResource(R.drawable.ic_chevron);
+        arrow.setRotation(rotation);
+        arrow.setColorFilter(theme.secondary);
+        return arrow;
+    }
+
+    private void refreshChoices() {
+        JSONObject snapshot = RuntimeConfig.toJson(config);
+        for (Choice choice : choices) choice.refresh(snapshot);
+    }
+
+    private final class Choice {
+        final String key;
+        final Object[] values;
+        final String[] labels;
+        final TextView value;
+        int index;
+
+        Choice(String key, Object[] values, String[] labels, TextView value) {
+            this.key = key;
+            this.values = values;
+            this.labels = labels;
+            this.value = value;
+        }
+
+        void refresh(JSONObject snapshot) {
+            Object current = snapshot.opt(key);
+            for (int i = 0; i < labels.length; i++) {
+                if (values[i].equals(current)) index = i;
+            }
+            value.setText(labels[index]);
+        }
+
+        void change(int direction) {
+            if (saving) return;
+            int next = (index + direction + labels.length) % labels.length;
+            JSONObject patch = new JSONObject();
+            try {
+                patch.put(key, values[next]);
+                if ("wallpaper_mode".equals(key)) patch.put("use_wallpaper", true);
+            } catch (JSONException impossible) {
+                throw new IllegalStateException(impossible);
+            }
+            saving = true;
+            host.saveTrayChange(() -> {
+                RuntimeConfig.Config result = RuntimeConfig.patch(c.getApplicationContext(), patch);
+                panel.post(() -> {
+                    saving = false;
+                    if (result == null && open) {
+                        Toast.makeText(c, "Could not save settings", Toast.LENGTH_SHORT).show();
+                    }
+                });
+            });
+        }
+    }
+
+    void onConfigChanged(RuntimeConfig.Config cfg) {
+        config = cfg;
+        if (!open) return;
+        if (appearance) refreshChoices();
+        else timerSub.setText(timerLabel(timerSeconds()));
+    }
+
+    /** Preserve the currently highlighted control through a style or theme recreation. */
+    int savedPosition() {
+        return open ? (appearance ? APPEARANCE_PAGE : 0) + row * 2 + col : -1;
+    }
+
+    void restorePosition(int position) {
+        if (position >= 0) openAt(position, false);
     }
 
     boolean isOpen() {
         return open;
     }
 
-    /** backdrop: the screen behind the panel, already blurred, at 1/scale size */
-    void open(Bitmap backdrop, int scale) {
+    void open() {
+        openAt(0, true);
+    }
+
+    private void openAt(int position, boolean animate) {
+        if (open) return;
         open = true;
-        row = 0;
-        col = 0;
-        setGlass(backdrop, scale);
-        refresh();
-        focus();
-        scrim.setAlpha(0f);
+        scrim.animate().cancel();
+        panel.animate().cancel();
+        showPage(position >= APPEARANCE_PAGE, (position % APPEARANCE_PAGE) / 2, position % 2);
         scrim.setVisibility(View.VISIBLE);
-        scrim.animate().alpha(1f).setDuration(250).start();
         panel.setVisibility(View.VISIBLE);
-        panel.setTranslationX(panelW + margin);
-        panel.setAlpha(0.6f);
-        panel.animate().translationX(0).alpha(1f).setDuration(320)
-                .setInterpolator(new DecelerateInterpolator(2.2f)).start();
+        scrim.setAlpha(animate ? 0f : 1f);
+        panel.setTranslationX(animate ? panelW + margin : 0);
+        panel.setAlpha(animate ? 0.6f : 1f);
+        if (animate) {
+            scrim.animate().alpha(1f).setDuration(180).start();
+            panel.animate().translationX(0).alpha(1f).setDuration(240)
+                    .setInterpolator(new DecelerateInterpolator(2.2f))
+                    .withEndAction(panel::invalidate).start(); // align glass after the slide
+        }
         c.registerReceiver(volumeReceiver, new IntentFilter("android.media.VOLUME_CHANGED_ACTION"));
     }
 
@@ -187,6 +368,9 @@ final class SettingsTray {
 
     /** Called by HomeActivity whenever the network changes. */
     void setWifi(String text, boolean connected) {
+        wifiText = text;
+        wifiConnected = connected;
+        if (appearance || wifiSub == null) return;
         wifiSub.setText(text);
         setCircle(wifiCircle, connected);
     }
@@ -195,7 +379,6 @@ final class SettingsTray {
 
     void onKey(int k, boolean select, boolean repeat) {
         View[] r = rows.get(row);
-        boolean slider = r[0] == volumeRow;
         switch (k) {
             case KeyEvent.KEYCODE_DPAD_UP:
                 if (row > 0) row--;
@@ -204,97 +387,34 @@ final class SettingsTray {
                 if (row < rows.size() - 1) row++;
                 break;
             case KeyEvent.KEYCODE_DPAD_LEFT:
-                if (slider) volume(-1);
-                else if (col > 0) col--;
-                break;
             case KeyEvent.KEYCODE_DPAD_RIGHT:
-                if (slider) volume(1);
-                else if (col < r.length - 1) col++;
+                int dir = k == KeyEvent.KEYCODE_DPAD_LEFT ? -1 : 1;
+                if (appearance) {
+                    if (!repeat) choices.get(row).change(dir);
+                    return;
+                }
+                if (r[0] == volumeRow) {
+                    volume(dir);
+                    return;
+                }
+                col = Math.max(0, Math.min(col + dir, r.length - 1));
                 break;
             case KeyEvent.KEYCODE_BACK:
-                close();
+                if (appearance) showPage(false, -1, 0);
+                else close();
                 return;
             default:
-                if (select && !repeat) activate(rows.get(row)[Math.min(col, r.length - 1)]);
+                if (select && !repeat) r[col].performClick();
                 return;
         }
         col = Math.min(col, rows.get(row).length - 1);
         focus();
     }
 
-    private void activate(View v) {
-        int i = rowsIndexOf(v);
-        switch (i) {
-            case 0:   // Wi-Fi
-                close();
-                host.launch(new Intent(Settings.ACTION_WIFI_SETTINGS));
-                break;
-            case 1:   // Bluetooth
-                close();
-                host.launch(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS));
-                break;
-            case 2:   // Inputs
-                close();
-                host.openInputs();
-                break;
-            case 3:   // Turn off: the screen sleeps like the remote's power key (prefers tvd, falls back to ADB)
-                close();
-                new Thread(() -> {
-                    try {
-                        TvdClient tvd = TvdClient.shared();
-                        if (tvd != null) {
-                            TvdClient.Result res = tvd.power("sleep");
-                            if (res.handled) return;
-                        }
-                        LocalAdb.shell(c, "input keyevent KEYCODE_SLEEP");
-                    } catch (Exception ignored) {
-                    }
-                }).start();
-                break;
-            case 4:   // volume: mute / unmute
-                audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_TOGGLE_MUTE, 0);
-                refreshVolume();
-                break;
-            case 5:   // next photo
-                host.nextWallpaper();
-                break;
-            case 6: { // photo timer: cycle through TIMERS
-                int now = timerSeconds(), next = TIMERS[0];
-                for (int t : TIMERS) if (t > now) { next = t; break; }
-                prefs.edit().putInt("wallpaper_seconds", next).apply();
-                timerSub.setText(timerLabel(next));
-                host.wallpaperTimerChanged();
-                break;
-            }
-            case 7:   // clear watch history
-                new Thread(() -> PlayHistory.clear(c.getApplicationContext())).start();
-                historySub.setText("Cleared");
-                break;
-            case 8:   // Pair phone (QR)
-                close();
-                host.openQrPair();
-                break;
-            case 9:
-                close();
-                host.launch(new Intent(Settings.ACTION_SETTINGS));
-                break;
-        }
-    }
-
-    /** Cells in reading order: 0 Wi-Fi, 1 Bluetooth, 2 Inputs, 3 Turn off, 4 volume, 5 next photo, ... */
-    private int rowsIndexOf(View v) {
-        int i = 0;
-        for (View[] r : rows) for (View x : r) {
-            if (x == v) return i;
-            i++;
-        }
-        return -1;
-    }
-
     // ---------------------------------------------------------------- state
 
     int timerSeconds() {
-        return prefs.getInt("wallpaper_seconds", RuntimeConfig.load(c).wallpaperSeconds);
+        return prefs.getInt("wallpaper_seconds", config.wallpaperSeconds);
     }
 
     private static String timerLabel(int s) {
@@ -302,12 +422,18 @@ final class SettingsTray {
     }
 
     private void refresh() {
+        setWifi(wifiText == null ? "Offline" : wifiText, wifiConnected);
         BluetoothAdapter ba = BluetoothAdapter.getDefaultAdapter();
-        boolean btOn = ba != null && ba.isEnabled();
+        boolean btOn = false;
+        try {
+            btOn = ba != null && ba.isEnabled();
+        } catch (SecurityException unavailable) {
+            ba = null;
+        }
         btSub.setText(ba == null ? "Not available" : btOn ? "On" : "Off");
         setCircle(btCircle, btOn);
         timerSub.setText(timerLabel(timerSeconds()));
-        historySub.setText("Last played rows above the dock");
+        historySub.setText("Remove recently played titles");
         refreshVolume();
     }
 
@@ -327,62 +453,47 @@ final class SettingsTray {
     }
 
     private void refreshVolume() {
+        if (appearance || volumeFill == null) return;
         int max = Math.max(1, audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
         int now = audio.getStreamVolume(AudioManager.STREAM_MUSIC);
         boolean muted = audio.isStreamMute(AudioManager.STREAM_MUSIC) || now == 0;
         float f = muted ? 0f : now / (float) max;
-        int trackW = panelW - 2 * pad, h = dp(44);
+        int trackW = panelW - 2 * pad - dp(TRACK_LEFT_DP) - dp(TRACK_RIGHT_DP);
         FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) volumeFill.getLayoutParams();
-        lp.width = f == 0 ? 0 : Math.max(h, Math.round(trackW * f));   // never narrower than its round ends
+        lp.width = Math.round(trackW * f);
         volumeFill.setLayoutParams(lp);
         volumeIcon.setImageResource(muted ? R.drawable.ic_volume_off : R.drawable.ic_volume);
-        // icon and number turn dark where the white fill is under them
-        volumeIcon.setColorFilter(lp.width > dp(40) ? 0xFF1C1C1E : 0xFFFFFFFF);
         volumeText.setText(muted ? "Muted" : Math.round(f * 100) + "%");
-        volumeText.setTextColor(lp.width > trackW - dp(56) ? 0xFF1C1C1E : 0xFFFFFFFF);
     }
 
     // ---------------------------------------------------------------- look
 
-    /** Frosted glass: the blurred screen behind the panel, darkened a little, then a faint white sheen. */
-    private void setGlass(Bitmap backdrop, int scale) {
-        Drawable glass;
-        if (backdrop != null) {
-            int x = (W - margin - panelW) / scale, y = margin / scale;
-            int w = Math.min(panelW / scale, backdrop.getWidth() - x), h = Math.min((H - 2 * margin) / scale, backdrop.getHeight() - y);
-            BitmapDrawable bd = new BitmapDrawable(c.getResources(), Bitmap.createBitmap(backdrop, x, y, w, h));
-            bd.setFilterBitmap(true);
-            glass = bd;
-        } else {
-            glass = new GradientDrawable();
-            ((GradientDrawable) glass).setColor(0xFF2C2C2E);
-        }
-        GradientDrawable tint = new GradientDrawable();
-        tint.setColor(0x52000000);
-        GradientDrawable sheen = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[]{0x2EFFFFFF, 0x14FFFFFF, 0x0AFFFFFF});
-        panel.setBackground(new LayerDrawable(new Drawable[]{glass, tint, sheen}));
-    }
-
     private void focus() {
-        for (int r = 0; r < rows.size(); r++) {
-            View[] cells = rows.get(r);
-            for (int i = 0; i < cells.length; i++) {
-                boolean f = r == row && i == col;
-                View v = cells[i];
-                float radius = (Float) v.getTag();
-                v.setBackground(f ? Ui.rounded(0x52FFFFFF, radius, dp(1.5f), 0xB3FFFFFF)
-                        : Ui.rounded(0x1FFFFFFF, radius, Math.max(1, dp(1)), 0x1FFFFFFF));
-                float s = f ? 1.04f : 1f;
-                v.animate().scaleX(s).scaleY(s).setDuration(160).start();
-            }
+        View next = rows.get(row)[col];
+        if (next == focused) return;
+        if (focused != null) {
+            focused.setSelected(false);
+            focused.animate().scaleX(1).scaleY(1).setDuration(120).start();
         }
+        focused = next;
+        next.setSelected(true);
+        next.animate().scaleX(1.025f).scaleY(1.025f).setDuration(130).start();
+        // Keep the focus ring visible on smaller windows and with larger system text.
+        next.post(() -> {
+            if (next != focused) return;
+            View strip = (View) next.getParent();
+            int y = viewport.getScrollY();
+            if (row == 0) viewport.scrollTo(0, 0);
+            else if (strip.getTop() < y + dp(10)) viewport.scrollTo(0, strip.getTop() - dp(10));
+            else if (strip.getBottom() > y + viewport.getHeight() - dp(10)) {
+                viewport.scrollTo(0, strip.getBottom() - viewport.getHeight() + dp(10));
+            }
+        });
     }
 
     private void setCircle(ImageView circle, boolean on) {
-        // Apple style: an active toggle is a white disc with a blue glyph
-        circle.setBackground(Ui.rounded(on ? 0xFFFFFFFF : 0x33FFFFFF, dp(17), 0, 0));
-        circle.setColorFilter(on ? BLUE : 0xFFFFFFFF);
+        circle.setBackground(Ui.rounded(on ? theme.accent : theme.surface, dp(17), 0, 0));
+        circle.setColorFilter(on ? theme.onAccent : theme.ink);
     }
 
     private View tile(int icon, String label, TextView[] subOut, ImageView[] circleOut) {
@@ -399,10 +510,10 @@ final class SettingsTray {
         t.addView(ic, new LinearLayout.LayoutParams(dp(34), dp(34)));
         LinearLayout texts = new LinearLayout(c);
         texts.setOrientation(LinearLayout.VERTICAL);
-        TextView l = Ui.text(c, 600, 14, 0xFFFFFFFF);
+        TextView l = Ui.text(c, 600, 15, theme.ink);
         l.setText(label);
         texts.addView(l);
-        TextView s = Ui.text(c, 400, 11, 0x99FFFFFF);
+        TextView s = Ui.text(c, 400, 12, theme.secondary);
         s.setEllipsize(android.text.TextUtils.TruncateAt.END);
         texts.addView(s, margins(-1, -2, dp(3), 0));
         LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, -2, 1f);
@@ -421,15 +532,16 @@ final class SettingsTray {
         r.setTag((float) dp(16));
         ImageView ic = new ImageView(c);
         ic.setImageResource(icon);
+        ic.setColorFilter(theme.ink);
         r.addView(ic, new LinearLayout.LayoutParams(dp(20), dp(20)));
         LinearLayout texts = new LinearLayout(c);
         texts.setOrientation(LinearLayout.VERTICAL);
-        TextView l = Ui.text(c, 500, 14, 0xFFFFFFFF);
+        TextView l = Ui.text(c, 500, 15, theme.ink);
         l.setText(label);
         l.setEllipsize(android.text.TextUtils.TruncateAt.END);
         texts.addView(l);
         if (subOut != null) {
-            TextView s = Ui.text(c, 400, 11, 0x99FFFFFF);
+            TextView s = Ui.text(c, 400, 12, theme.secondary);
             s.setEllipsize(android.text.TextUtils.TruncateAt.END);
             texts.addView(s, margins(-2, -2, dp(2), 0));
             subOut[0] = s;
@@ -440,32 +552,31 @@ final class SettingsTray {
         if (chevron) {
             ImageView ch = new ImageView(c);
             ch.setImageResource(R.drawable.ic_chevron);
-            ch.setAlpha(0.6f);
+            ch.setColorFilter(theme.secondary);
             r.addView(ch, new LinearLayout.LayoutParams(dp(18), dp(18)));
         }
         return r;
     }
 
-    /** Capsule slider like Control Centre's: white fill grows from the left, icon inside. */
-    private View slider(int width) {
+    private View slider() {
         FrameLayout s = new FrameLayout(c);
         s.setTag((float) dp(22));
-        s.setClipToOutline(true);
-        final float radius = dp(22);
-        s.setOutlineProvider(new ViewOutlineProvider() {
-            @Override
-            public void getOutline(View v, Outline o) {
-                o.setRoundRect(0, 0, v.getWidth(), v.getHeight(), radius);
-            }
-        });
+        // Keep the label and glyph off the moving fill so contrast never changes mid-step.
+        FrameLayout track = new FrameLayout(c);
+        track.setBackground(Ui.rounded((theme.ink & 0x00FFFFFF) | 0x30000000, dp(4), 0, 0));
+        FrameLayout.LayoutParams bar = new FrameLayout.LayoutParams(-1, dp(8), Gravity.CENTER_VERTICAL);
+        bar.leftMargin = dp(TRACK_LEFT_DP);
+        bar.rightMargin = dp(TRACK_RIGHT_DP);
+        s.addView(track, bar);
         volumeFill = new View(c);
-        volumeFill.setBackground(Ui.rounded(0xF2FFFFFF, radius, 0, 0));
-        s.addView(volumeFill, new FrameLayout.LayoutParams(0, -1));
+        volumeFill.setBackground(Ui.rounded(theme.accent, dp(4), 0, 0));
+        track.addView(volumeFill, new FrameLayout.LayoutParams(0, -1));
         volumeIcon = new ImageView(c);
+        volumeIcon.setColorFilter(theme.ink);
         FrameLayout.LayoutParams ilp = new FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER_VERTICAL);
         ilp.leftMargin = dp(14);
         s.addView(volumeIcon, ilp);
-        volumeText = Ui.text(c, 600, 13, 0xFFFFFFFF);
+        volumeText = Ui.text(c, 600, 14, theme.ink);
         FrameLayout.LayoutParams vlp = new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER_VERTICAL | Gravity.END);
         vlp.rightMargin = dp(16);
         s.addView(volumeText, vlp);
@@ -479,7 +590,14 @@ final class SettingsTray {
         for (int i = 0; i < cells.length; i++) {
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(cellW, h);
             if (i > 0) lp.leftMargin = gap;
-            r.addView(cells[i], lp);
+            View cell = cells[i];
+            float radius = (Float) cell.getTag();
+            StateListDrawable states = new StateListDrawable();
+            states.addState(new int[]{android.R.attr.state_selected},
+                    Ui.rounded(theme.surface, radius, dp(3), theme.focus));
+            states.addState(new int[0], Ui.rounded((theme.ink & 0x00FFFFFF) | 0x14000000, radius, 0, 0));
+            cell.setBackground(states);
+            r.addView(cell, lp);
         }
         parent.addView(r, margins(-1, -2, top, 0));
         parent.setClipChildren(false);

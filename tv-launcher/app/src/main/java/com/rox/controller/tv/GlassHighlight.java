@@ -4,30 +4,32 @@ import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.RectF;
+import android.graphics.drawable.Drawable;
 import android.view.View;
 
-/**
- * The single focus highlight, drawn below the tiles. Drawn directly so moving it never triggers a
- * layout pass. Two looks: glass (a light fill and edge, for the round buttons) and frame (a bright
- * white border just outside the enlarged app tile, easy to spot from the sofa).
- */
+/** One moving focus target underneath every zone; its interior never covers banner art. */
 final class GlassHighlight extends View {
-    private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint frame = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint ring = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint keyline = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RectF rect = new RectF();
+    private final Drawable lens;
     private float radius;
-    private boolean tile;
+    private boolean tile, moving;
 
-    GlassHighlight(Context c) {
+    GlassHighlight(Context c, TvTheme theme) {
         super(c);
-        fill.setColor(0x2EFFFFFF);
-        stroke.setStyle(Paint.Style.STROKE);
-        stroke.setStrokeWidth(Ui.dp(c, 1.5f));
-        stroke.setColor(0x70FFFFFF);
-        frame.setStyle(Paint.Style.STROKE);
-        frame.setStrokeWidth(Ui.dp(c, 3));
-        frame.setColor(0xFFFFFFFF);
+        ring.setStyle(Paint.Style.STROKE);
+        ring.setStrokeWidth(Ui.dp(c, 3.5f));
+        ring.setColor(theme.focus);
+        keyline.setStyle(Paint.Style.STROKE);
+        keyline.setStrokeWidth(Ui.dp(c, 5.5f));
+        keyline.setColor(theme.dark ? 0xBD051023 : 0xE6FFFFFF);
+        lens = theme.glass ? theme.panel(c, 16) : null;
+        if (lens != null) lens.setCallback(this);
+    }
+
+    @Override protected boolean verifyDrawable(Drawable who) {
+        return who == lens || super.verifyDrawable(who);
     }
 
     void set(RectF r, float radius) {
@@ -36,23 +38,25 @@ final class GlassHighlight extends View {
         invalidate();
     }
 
-    /** true for app tiles (white frame), false for the round buttons (glass). */
+    // Do not allocate a new effect for every intermediate shape during D-pad motion.
+    void setMoving(boolean moving) {
+        this.moving = moving;
+        invalidate();
+    }
+
     void setLift(boolean tile) {
-        if (this.tile == tile) return;
         this.tile = tile;
         invalidate();
     }
 
-    @Override
-    protected void onDraw(Canvas c) {
+    @Override protected void onDraw(Canvas canvas) {
         if (rect.isEmpty()) return;
-        if (tile) {
-            float h = frame.getStrokeWidth() / 2f;
-            c.drawRoundRect(rect.left + h, rect.top + h, rect.right - h, rect.bottom - h, radius, radius, frame);
-            return;
+        if (tile && !moving && lens != null) {
+            lens.setBounds(Math.round(rect.left), Math.round(rect.top), Math.round(rect.right), Math.round(rect.bottom));
+            lens.draw(canvas);
         }
-        c.drawRoundRect(rect, radius, radius, fill);
-        float h = stroke.getStrokeWidth() / 2f;
-        c.drawRoundRect(rect.left + h, rect.top + h, rect.right - h, rect.bottom - h, radius, radius, stroke);
+        float h = ring.getStrokeWidth() / 2;
+        canvas.drawRoundRect(rect.left+h, rect.top+h, rect.right-h, rect.bottom-h, radius, radius, keyline);
+        canvas.drawRoundRect(rect.left+h, rect.top+h, rect.right-h, rect.bottom-h, radius, radius, ring);
     }
 }
