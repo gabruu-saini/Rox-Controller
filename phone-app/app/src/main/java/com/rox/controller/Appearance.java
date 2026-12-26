@@ -10,15 +10,22 @@ import java.util.function.Function;
 final class Appearance {
     final UiStyle style;
     final ThemeMode mode;
+    final GlassFinish finish;
 
     Appearance(UiStyle style, ThemeMode mode) {
+        this(style, mode, GlassFinish.LIQUID);
+    }
+
+    Appearance(UiStyle style, ThemeMode mode, GlassFinish finish) {
         this.style = style;
         this.mode = mode;
+        this.finish = finish;
     }
 
     static Appearance read(Function<String, ?> get) {
         return new Appearance(UiStyle.parse(safeGet(get, UiStyle.KEY)),
-                ThemeMode.parse(safeGet(get, ThemeMode.KEY)));
+                ThemeMode.parse(safeGet(get, ThemeMode.KEY)),
+                GlassFinish.parse(safeGet(get, GlassFinish.KEY)));
     }
 
     private static Object safeGet(Function<String, ?> get, String key) {
@@ -32,6 +39,7 @@ final class Appearance {
     void write(BiConsumer<String, String> put) {
         put.accept(UiStyle.KEY, style.value);
         put.accept(ThemeMode.KEY, mode.value);
+        put.accept(GlassFinish.KEY, finish.value);
     }
 
     static Appearance load(Context c) {

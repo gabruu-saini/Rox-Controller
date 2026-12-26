@@ -289,6 +289,7 @@ final class MoreAdvancedSheet {
             bLp.leftMargin = dp(activity, 8);
             row.addView(b, bLp);
         }
+        if (colors.glass) UiKit.attachExpressivePress(row);
         row.setOnClickListener(v -> { if (onClick != null) onClick.run(); });
         return row;
     }
@@ -381,7 +382,14 @@ final class MoreAdvancedSheet {
         LinearLayout root = new LinearLayout(activity);
         root.setOrientation(LinearLayout.VERTICAL);
         // Use an opaque backing so text behind a sheet never bleeds through its cards.
-        root.setBackground(UiKit.shapeRadii(activity, colors.glass ? colors.surface : colors.surfaceContainer, 24, 0));
+        if (colors.glass) {
+            AmbientBackdrop mesh = new AmbientBackdrop(colors);
+            float r = dp(activity, 24);
+            mesh.setCornerRadii(new float[]{r, r, r, r, 0, 0, 0, 0});
+            root.setBackground(mesh);
+        } else {
+            root.setBackground(UiKit.shapeRadii(activity, colors.surfaceContainer, 24, 0));
+        }
         root.setPadding(dp(activity, 16), dp(activity, 16), dp(activity, 16), dp(activity, 20));
 
         LinearLayout head = new LinearLayout(activity);

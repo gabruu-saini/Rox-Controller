@@ -16,6 +16,9 @@ import android.widget.Switch;
 /** Immutable resolved roles. Palette selection and WCAG math also run on the host JVM. */
 class RoxTheme {
     final boolean glass, dark;
+    final GlassFinish finish;
+    final int[] orbs;
+    final int indicator, onIndicator;
     final int surface, surfaceLow, surfaceContainer, surfaceHigh, surfaceHighest, backdropMid, backdropEnd;
     final int onSurface, onSurfaceVariant, onSurfaceMuted, outlineVariant;
     final int primary, onPrimary, primaryContainer, onPrimaryContainer;
@@ -27,20 +30,34 @@ class RoxTheme {
     }
 
     RoxTheme(UiStyle style, boolean dark, AccentSource accent) {
+        this(style, dark, GlassFinish.LIQUID, accent);
+    }
+
+    RoxTheme(UiStyle style, boolean dark, GlassFinish finish, AccentSource accent) {
+        this.finish = finish;
         this.dark = dark;
         glass = style == UiStyle.IOS_GLASS;
         if (glass) {
-            surface = dark ? 0xFF0A1326 : 0xFFD6E7FC;
-            backdropEnd = dark ? 0xFF23213E : 0xFFECE4FA;
-            surfaceLow = dark ? 0xC7212B42 : 0xABFFFFFF;
-            surfaceContainer = dark ? 0xCD29334A : 0xC5FFFFFF;
-            surfaceHigh = dark ? 0xE0354058 : 0xDDE1EBFA;
-            surfaceHighest = dark ? 0xEE414B64 : 0xE6D1DFF3;
+            boolean liquid = finish == GlassFinish.LIQUID;
+            surface = dark ? 0xFF070C1B : 0xFFF3F7FC;
+            backdropEnd = dark ? 0xFF0E1224 : 0xFFECECF9;
+            orbs = dark ? new int[]{0xFF393F94, 0xFF04596B, 0xFF513783}
+                    : new int[]{0xFFA3C8FF, 0xFF89D7E8, 0xFFC3ABF5};
+            surfaceLow = dark ? (liquid ? 0x38344664 : 0x982A354F)
+                    : (liquid ? 0x32F7FCFF : 0x8BF3FAFF);
+            surfaceContainer = dark ? (liquid ? 0x463C4869 : 0xAA34405D)
+                    : (liquid ? 0x42F5FAFF : 0x8BF2F7FF);
+            surfaceHigh = dark ? (liquid ? 0x66475677 : 0xB5414E6B)
+                    : (liquid ? 0x63E1EEFF : 0xA9DCE8F8);
+            surfaceHighest = dark ? 0xAA47516A : 0xA6D1DFF3;
+            indicator = dark ? (liquid ? 0x574378CD : 0x624576B4)
+                    : (liquid ? 0x55346BD5 : 0x514974CA);
+            onIndicator = dark ? 0xFFFFFFFF : 0xFF071F51;
             onSurface = dark ? 0xFFF7FAFF : 0xFF101B31;
-            onSurfaceVariant = dark ? 0xFFE0E9FC : 0xFF314461;
-            onSurfaceMuted = dark ? 0xFFCED9F1 : 0xFF465774;
+            onSurfaceVariant = dark ? 0xFFF1F5FF : 0xFF1F324D;
+            onSurfaceMuted = dark ? 0xFFE2ECFF : 0xFF2D3E58;
             outlineVariant = dark ? 0xFF6C7993 : 0xFF98AAC6;
-            primary = dark ? 0xFF9AD2FF : 0xFF004EAF;
+            primary = dark ? 0xFFBBE5FF : 0xFF003A89;
             onPrimary = dark ? 0xFF002948 : 0xFFFFFFFF;
             primaryContainer = dark ? 0xFF164880 : 0xFFC7DFFF;
             onPrimaryContainer = dark ? 0xFFEDF6FF : 0xFF003B82;
@@ -49,6 +66,7 @@ class RoxTheme {
             tertiaryContainer = dark ? 0xFF4A3975 : 0xFFE1D9FF;
             onTertiaryContainer = dark ? 0xFFF5ECFF : 0xFF452983;
         } else {
+            orbs = new int[0];
             surface = dark ? 0xFF111318 : 0xFFF9F9FF;
             backdropEnd = surface;
             surfaceLow = dark ? 0xFF191C22 : 0xFFF2F3FB;
@@ -70,17 +88,19 @@ class RoxTheme {
             secondaryContainer = accent.get(dark ? android.R.color.system_accent2_700 : android.R.color.system_accent2_100,
                     dark ? 0xFF3D4759 : 0xFFD9E3F9);
             onSecondaryContainer = readable(dark ? 0xFFE0E9FC : 0xFF172C47, secondaryContainer);
+            indicator = secondaryContainer;
+            onIndicator = onSecondaryContainer;
             tertiaryContainer = accent.get(dark ? android.R.color.system_accent3_700 : android.R.color.system_accent3_100,
                     dark ? 0xFF563E5C : 0xFFFAD8FD);
             onTertiaryContainer = readable(dark ? 0xFFFAD8FD : 0xFF43234E, tertiaryContainer);
         }
-        backdropMid = glass ? (dark ? 0xFF112944 : 0xFFDBF4F9) : surface;
+        backdropMid = glass ? (dark ? 0xFF101830 : 0xFFE6F2FC) : surface;
         green = dark ? 0xFF85E6A5 : 0xFF006236;
         warningBg = dark ? 0xFF443514 : 0xFFFFEBBB;
         warningFg = dark ? 0xFFFFE08A : 0xFF684600;
         error = dark ? 0xFFFFBDB8 : 0xFF941529;
         errorContainer = dark ? 0xFF55272E : 0xFFFFDAD9;
-        edge = dark ? 0x45FFFFFF : 0xEEFFFFFF;
+        edge = dark ? 0x36FFFFFF : 0xB8FFFFFF;
         ripple = dark ? 0x26FFFFFF : 0x200A224B;
         scrim = dark ? 0xA6000000 : 0x6321324D;
     }
@@ -149,32 +169,38 @@ class RoxTheme {
     }
 
     static GradientDrawable backdrop(UiKit.Colors c) {
-        int[] stops = c.glass
-                ? new int[]{c.surface, c.backdropMid, c.backdropEnd}
-                : new int[]{c.surface, c.surface};
-        return new GradientDrawable(GradientDrawable.Orientation.TL_BR, stops);
+        if (c.glass) return new AmbientBackdrop(c);
+        return new GradientDrawable(GradientDrawable.Orientation.TL_BR, new int[]{c.surface, c.surface});
     }
 
     GradientDrawable shapeFor(Context ctx, int fill, float top, float bottom) {
-        GradientDrawable shape = new GradientDrawable();
-        boolean frost = glass && (fill == surfaceLow || fill == surfaceContainer
-                || fill == surfaceHigh || fill == surfaceHighest);
-        if (frost) {
-            shape.setOrientation(GradientDrawable.Orientation.TL_BR);
-            shape.setColors(new int[]{highlight(fill), fill});
-            shape.setStroke(UiKit.dp(ctx, 1), edge);
-        } else {
-            shape.setColor(fill);
-        }
         float t = UiKit.dp(ctx, radius(top)), b = UiKit.dp(ctx, radius(bottom));
+        boolean optical = glass && (fill == surfaceLow || fill == surfaceContainer
+                || fill == surfaceHigh || fill == surfaceHighest || fill == indicator);
+        GradientDrawable shape = optical
+                ? new GlassSurface(this, fill, t, b, ctx.getResources().getDisplayMetrics().density)
+                : new GradientDrawable();
+        if (!optical) shape.setColor(fill);
         if (t == b) shape.setCornerRadius(t);
         else shape.setCornerRadii(new float[]{t, t, t, t, b, b, b, b});
         return shape;
     }
 
     int highlight(int fill) {
-        // Glass tones are bounded so this small specular lift remains within sRGB.
-        return applyAlpha(dark ? fill + 0x0007090C : fill, Math.min(255, (fill >>> 24) + 32));
+        return over(dark ? 0x0DFFFFFF : 0x32FFFFFF, fill);
+    }
+
+    /** Straight-alpha source-over, including stacked translucent fills. */
+    static int over(int fg, int bg) {
+        int a = fg >>> 24, b = bg >>> 24;
+        int weight = a * 255 + b * (255 - a);
+        if (weight == 0) return 0;
+        int result = ((weight + 127) / 255) << 24;
+        for (int shift = 0; shift <= 16; shift += 8) {
+            int f = (fg >> shift) & 255, g = (bg >> shift) & 255;
+            result |= ((f * a * 255 + g * b * (255 - a) + weight / 2) / weight) << shift;
+        }
+        return result;
     }
 
     private float radius(float dp) {

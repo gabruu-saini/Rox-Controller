@@ -579,7 +579,7 @@ public final class MainActivity extends Activity {
     // Replace only the view tree: keep the TV API, pairing session, services and dialog windows.
     void applyAppearance() {
         UiKit.Colors next = new UiKit.Colors(this);
-        if (next.dark == colors.dark && next.glass == colors.glass) return;
+        if (next.dark == colors.dark && next.glass == colors.glass && next.finish == colors.finish) return;
         boolean pairing = pairScreen.getVisibility() == View.VISIBLE;
         CharSequence address = pairIpInput.getText(), status = statusText.getText();
         boolean offline = statusDot.getCurrentTextColor() == colors.error;
@@ -2432,6 +2432,7 @@ public final class MainActivity extends Activity {
 
         // Authentic Material 3 active indicator pill (64dp × 32dp, radius 16dp)
         FrameLayout pill = new FrameLayout(this);
+        if (colors.glass) pill.setDuplicateParentStateEnabled(true);
         UiKit.IconView iv = new UiKit.IconView(this, iconName, colors.onSurfaceVariant);
         pill.addView(iv, new FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER));
         item.addView(pill, new LinearLayout.LayoutParams(dp(64), dp(32)));
@@ -2451,6 +2452,7 @@ public final class MainActivity extends Activity {
             UiKit.haptic(this, hapticsEnabled, false);
             selectTab(id);
         });
+        if (colors.glass) UiKit.attachExpressivePress(item);
         bar.addView(item, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
         tabButtons.add(new TabButton(id, pill, iv, tv));
     }
@@ -2473,8 +2475,8 @@ public final class MainActivity extends Activity {
 
         for (TabButton tb : tabButtons) {
             boolean on = tb.id.equals(tab);
-            tb.pill.setBackground(on ? UiKit.shape(this, colors.glass ? colors.primary : colors.secondaryContainer, 99) : null);
-            tb.icon.setTint(on ? (colors.glass ? colors.onPrimary : colors.onSecondaryContainer) : colors.onSurfaceVariant);
+            tb.pill.setBackground(on ? UiKit.shape(this, colors.indicator, 99) : null);
+            tb.icon.setTint(on ? colors.onIndicator : colors.onSurfaceVariant);
             tb.label.setSelected(on);
             tb.label.setTextColor(on ? colors.onSurface : colors.onSurfaceVariant);
             if (on && changed) {

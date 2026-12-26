@@ -24,7 +24,7 @@ final class UiKit {
         }
 
         private Colors(Context c, Appearance a) {
-            super(a.style, a.mode.isDark(c.getResources().getConfiguration().uiMode),
+            super(a.style, a.mode.isDark(c.getResources().getConfiguration().uiMode), a.finish,
                     (id, fallback) -> {
                         if (Build.VERSION.SDK_INT < 31) return fallback;
                         try {
@@ -113,6 +113,7 @@ final class UiKit {
 
     /** Squash-and-stretch jelly spring feedback on press/release (composite scaleX/scaleY only). */
     static void attachExpressivePress(View v) {
+        boolean glass = colors(v.getContext()).glass;
         final JellyInterpolator jelly = new JellyInterpolator(5.2f, 11.5f);
         v.setOnTouchListener((view, e) -> {
             if (motionReduced(view.getContext())) return false;
@@ -120,8 +121,8 @@ final class UiKit {
             if (action == MotionEvent.ACTION_DOWN) {
                 view.animate().cancel();
                 view.animate()
-                        .scaleX(1.045f)
-                        .scaleY(0.89f)
+                        .scaleX(glass ? .975f : 1.045f)
+                        .scaleY(glass ? .965f : 0.89f)
                         .setDuration(75)
                         .setInterpolator(new android.view.animation.DecelerateInterpolator(2f))
                         .start();

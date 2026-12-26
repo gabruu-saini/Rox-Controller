@@ -2,9 +2,14 @@ package com.rox.controller;
 
 import android.content.Context;
 import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.LinearGradient;
+import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.RectF;
+import android.graphics.Shader;
+import android.graphics.drawable.Drawable;
 import android.view.View;
 
 /**
@@ -15,6 +20,14 @@ final class ThemePreviewView extends View {
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RectF rect = new RectF();
     private final Path path = new Path();
+    private final Path rim = new Path();
+    private final Matrix transform = new Matrix();
+    private final LinearGradient glint = new LinearGradient(0, 0, 1, 1,
+            new int[]{Color.WHITE, 0xB3FFFFFF, 0x12FFFFFF, 0x55FFFFFF, 0xDDFFFFFF},
+            new float[]{0, .2f, .48f, .82f, 1}, Shader.TileMode.CLAMP);
+    private Drawable tvMesh, phoneMesh, currentMesh;
+    private int screenX, screenY;
+    private boolean liquid;
     private UiKit.Colors colors;
 
     ThemePreviewView(Context context, UiKit.Colors colors) {
@@ -24,8 +37,13 @@ final class ThemePreviewView extends View {
 
     void setColors(UiKit.Colors palette) {
         colors = palette;
+        liquid = colors.glass && colors.finish == GlassFinish.LIQUID;
+        tvMesh = colors.glass ? RoxTheme.backdrop(colors) : null;
+        phoneMesh = colors.glass ? RoxTheme.backdrop(colors) : null;
+        currentMesh = null;
         setContentDescription("TV and remote preview, "
                 + (colors.glass ? "iOS Glass" : "Material 3")
+                + (colors.glass ? (liquid ? ", Liquid" : ", Frosted") : "")
                 + (colors.dark ? ", dark" : ", light"));
         invalidate();
     }
@@ -47,7 +65,7 @@ final class ThemePreviewView extends View {
         box(canvas, 96, 118, 136, 132, 3, colors.onSurfaceVariant);
         box(canvas, 73, 130, 159, 134, 2, colors.onSurface);
         box(canvas, 14, 9, 218, 123, 9, colors.onSurface);
-        box(canvas, 18, 13, 214, 119, 6, colors.surface);
+        screen(canvas, 18, 13, 214, 119, 6, tvMesh);
         paint.setColor(colors.onSurface);
         paint.setTypeface(UiKit.sansBold());
         paint.setTextSize(12);
@@ -56,7 +74,7 @@ final class ThemePreviewView extends View {
         dot(canvas, 199, 26, 5, colors.primary);
 
         // Hero artwork: a sun over two silhouetted ridges.
-        box(canvas, 28, 38, 204, 80, 7, colors.primaryContainer);
+        tile(canvas, 28, 38, 204, 80, 7, colors.primaryContainer);
         dot(canvas, 161, 54, 9, colors.primary);
         path.rewind();
         path.moveTo(90, 80);
@@ -65,9 +83,10 @@ final class ThemePreviewView extends View {
         path.lineTo(175, 57);
         path.lineTo(198, 80);
         path.close();
-        paint.setColor(UiKit.Colors.applyAlpha(colors.onPrimaryContainer, 0x80));
+        int heroInk = colors.glass ? colors.onSurface : colors.onPrimaryContainer;
+        paint.setColor(UiKit.Colors.applyAlpha(heroInk, 0x80));
         canvas.drawPath(path, paint);
-        box(canvas, 37, 47, 85, 52, 2, colors.onPrimaryContainer);
+        box(canvas, 37, 47, 85, 52, 2, heroInk);
         box(canvas, 37, 60, 67, 73, 7, colors.primary);
         triangle(canvas, 52, 66.5f, 3.5f, colors.onPrimary);
 
@@ -86,7 +105,7 @@ final class ThemePreviewView extends View {
 
     private void drawRemote(Canvas canvas) {
         box(canvas, 232, 4, 306, 140, 14, colors.onSurface);
-        box(canvas, 235, 7, 303, 137, 11, colors.surface);
+        screen(canvas, 235, 7, 303, 137, 11, phoneMesh);
         box(canvas, 260, 10, 278, 13, 2, colors.onSurface);
         box(canvas, 242, 19, 268, 23, 2, colors.onSurface);
         dot(canvas, 292, 21, 3.5f, colors.error);
@@ -110,21 +129,65 @@ final class ThemePreviewView extends View {
         dot(canvas, 274, 104, 3.5f, colors.primary);
         if (colors.glass) tile(canvas, 239, 113, 299, 132, 10, colors.surfaceHigh);
         else box(canvas, 235, 112, 303, 131, 1, colors.surfaceContainer);
-        box(canvas, 241, 117, 256, 127, 5, colors.primaryContainer);
+        tile(canvas, 241, 117, 256, 127, 5, colors.primaryContainer);
         for (int i = 0; i < 4; i++) {
             dot(canvas, 248.5f + 14 * i, 122, 2.7f,
-                    i == 0 ? colors.onPrimaryContainer : colors.onSurfaceVariant);
+                    i == 0 ? (colors.glass ? colors.onSurface : colors.onPrimaryContainer) : colors.onSurfaceVariant);
         }
     }
 
-    private void tile(Canvas canvas, float l, float t, float r, float b, float radius, int fill) {
-        box(canvas, l, t, r, b, radius, fill);
-        if (colors.glass) {
-            paint.setStyle(Paint.Style.STROKE);
-            paint.setStrokeWidth(1);
-            box(canvas, l, t, r, b, radius, colors.edge);
-            paint.setStyle(Paint.Style.FILL);
+    private void screen(Canvas canvas, int l, int t, int r, int b, float radius, Drawable mesh) {
+        if (mesh == null) {
+            box(canvas, l, t, r, b, radius, colors.surface);
+            return;
         }
+        currentMesh = mesh;
+        screenX = l;
+        screenY = t;
+        mesh.setBounds(0, 0, r - l, b - t);
+        canvas.save();
+        path.rewind();
+        path.addRoundRect(l, t, r, b, radius, radius, Path.Direction.CW);
+        canvas.clipPath(path);
+        canvas.translate(l, t);
+        mesh.draw(canvas);
+        canvas.restore();
+    }
+
+    private void tile(Canvas canvas, float l, float t, float r, float b, float radius, int fill) {
+        if (!colors.glass) {
+            box(canvas, l, t, r, b, radius, fill);
+            return;
+        }
+        boolean accent = fill == colors.primary;
+        int tint = accent ? fill : UiKit.Colors.applyAlpha(fill, liquid ? 64 : 180);
+        box(canvas, l, t, r, b, radius, tint);
+        if (liquid && !accent) {
+            // Re-sample the same miniature wallpaper at higher magnification only inside
+            // the rim. All glyphs are drawn afterwards, outside this clipped transform.
+            float inset = Math.min(2.5f, radius * .4f);
+            rim.rewind();
+            rim.addRoundRect(l, t, r, b, radius, radius, Path.Direction.CW);
+            rim.addRoundRect(l + inset, t + inset, r - inset, b - inset, radius - inset,
+                    radius - inset, Path.Direction.CCW);
+            canvas.save();
+            canvas.clipPath(rim);
+            canvas.scale(1.35f, 1.35f, (l + r) / 2, (t + b) / 2);
+            canvas.translate(screenX, screenY);
+            currentMesh.draw(canvas);
+            canvas.restore();
+        }
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(liquid ? 1.35f : .75f);
+        if (liquid) {
+            transform.setScale(r - l, b - t);
+            transform.postTranslate(l, t);
+            glint.setLocalMatrix(transform);
+            paint.setShader(glint);
+        }
+        box(canvas, l, t, r, b, radius, liquid ? Color.WHITE : colors.edge);
+        paint.setShader(null);
+        paint.setStyle(Paint.Style.FILL);
     }
 
     private void box(Canvas canvas, float l, float t, float r, float b, float radius, int fill) {

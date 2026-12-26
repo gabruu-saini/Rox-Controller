@@ -20,9 +20,13 @@ final class AppearanceControls {
         LinearLayout box = new LinearLayout(activity);
         box.setOrientation(LinearLayout.VERTICAL);
         addSelector(activity, box, "UI Style", UiStyle.values(), current.style, s -> s.label,
-                style -> change(activity, new Appearance(style, current.mode), onChanged));
+                style -> change(activity, new Appearance(style, current.mode, current.finish), onChanged));
         addSelector(activity, box, "Theme Mode", ThemeMode.values(), current.mode, m -> m.label,
-                mode -> change(activity, new Appearance(current.style, mode), onChanged));
+                mode -> change(activity, new Appearance(current.style, mode, current.finish), onChanged));
+        if (current.style == UiStyle.IOS_GLASS) {
+            addSelector(activity, box, "Glass Finish", GlassFinish.values(), current.finish, f -> f.label,
+                    finish -> change(activity, new Appearance(current.style, current.mode, finish), onChanged));
+        }
         return box;
     }
 
