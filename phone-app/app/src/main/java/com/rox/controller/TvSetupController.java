@@ -403,6 +403,7 @@ final class TvSetupController implements TvSetupWizard.Host {
                 // Step 1: Apply TV launcher RuntimeConfig (HTTP live reload + ADB staging fallback)
                 emitApply(sink, 1, total, "Updating TV launcher layout", "Applying dock order, columns, greeting & wallpaper…", 30);
                 JSONObject launcherJson = plan.toLauncherConfigJson();
+                TvDisplayConfig.addToPlan(launcherJson, prevLauncherCfg, Appearance.load(activity));
                 boolean configApplied = false;
                 if (api != null && !api.getToken().isEmpty()) {
                     TvApi.ApiResponse postResp = api.postTvConfig(launcherJson);

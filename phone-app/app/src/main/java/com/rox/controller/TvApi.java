@@ -328,9 +328,18 @@ final class TvApi {
     ApiResponse nowPlaying() { return getJson("/api/now"); }
     ApiResponse imeState() { return getJson("/api/ime"); }
     ApiResponse health() { return getJson("/api/health"); }
+    // Keep both halves of a config read/modify/write on one TV, even if pairing changes.
+    TvApi pairedSnapshot() {
+        return token.isEmpty() ? null : new TvApi(host, token);
+    }
+
+    boolean samePairing(TvApi peer) {
+        return host.equals(peer.host) && token.equals(peer.token);
+    }
+
     ApiResponse getTvConfig() { return getJson("/api/config"); }
-    ApiResponse postTvConfig(JSONObject cfg) { return postJson("/api/config", cfg); }
-    ApiResponse resetTvConfig() { return postJson("/api/config/reset", null); }
+    synchronized ApiResponse postTvConfig(JSONObject cfg) { return postJson("/api/config", cfg); }
+    synchronized ApiResponse resetTvConfig() { return postJson("/api/config/reset", null); }
     ApiResponse uiDump() { return getJson("/api/ui", 6000); }
     ApiResponse tapScreen(int x, int y) { return postJson("/api/tap?x=" + x + "&y=" + y, null); }
     void showSetupOverlay(String title, String detail, int pct) {

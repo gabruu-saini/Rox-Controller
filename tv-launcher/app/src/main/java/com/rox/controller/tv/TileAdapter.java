@@ -1,122 +1,151 @@
 package com.rox.controller.tv;
 
 import android.content.Context;
-import android.graphics.Outline;
+import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
-import android.view.ViewOutlineProvider;
 import android.view.animation.DecelerateInterpolator;
-import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.TextView;
-
-import androidx.recyclerview.widget.RecyclerView;
 
 import java.util.ArrayList;
 import java.util.List;
 
-/** Banner tiles for the dock and the grid. Focus is driven by HomeActivity, never by Android focus. */
-final class TileAdapter extends RecyclerView.Adapter<TileAdapter.Holder> {
-
-    static final float FOCUS_SCALE = 1.14f;
+/**
+ * Fixed banner cells. HomeActivity moves the whole grid and draws its own focus ring;
+ * no child scroll container, platform focus search, or per-tile layout wrappers are needed.
+ */
+final class TileAdapter extends ViewGroup {
+    static final float FOCUS_SCALE = 1.09f;
+    private static final DecelerateInterpolator EASE = new DecelerateInterpolator(1.6f);
 
     final List<AppRepo.App> apps = new ArrayList<>();
-    private final int cellW, cardW, cardH, labelSpace;
-    private final boolean labels;
+    private final int columns, cellW, cardW, cardH, rowH, labelGap;
+    private final int surface, radius, lift;
+    private final TextView caption;
     private int focused = -1;
+    private int first;
 
-    TileAdapter(int cellW, int cardW, int cardH, int labelSpace, boolean labels) {
+    TileAdapter(Context ctx, int columns, int cellW, int cardW, int cardH, int labelSpace,
+                boolean labels, TvTheme theme) {
+        super(ctx);
+        this.columns = columns;
         this.cellW = cellW;
         this.cardW = cardW;
         this.cardH = cardH;
-        this.labelSpace = labelSpace;
-        this.labels = labels;
-    }
-
-    void setApps(List<AppRepo.App> list) {
-        apps.clear();
-        apps.addAll(list);
-        notifyDataSetChanged();
-    }
-
-    static final class Holder extends RecyclerView.ViewHolder {
-        final ImageView card;
-        final TextView label;
-
-        Holder(View v, ImageView card, TextView label) {
-            super(v);
-            this.card = card;
-            this.label = label;
+        rowH = cardH + labelSpace;
+        radius = Ui.dp(ctx, 10);
+        lift = Ui.dp(ctx, 4);
+        surface = theme.surface;
+        labelGap = Ui.dp(ctx, 12);
+        setClipChildren(false);
+        setFocusable(false);
+        setDescendantFocusability(FOCUS_BLOCK_DESCENDANTS);
+        // The grid shows one caption; the dock has a separate title above the row.
+        if (labels) {
+            caption = Ui.text(ctx, 500, 14, theme.ink);
+            caption.setGravity(Gravity.CENTER);
+            caption.setEllipsize(TextUtils.TruncateAt.END);
+            caption.setBackground(Ui.rounded(surface | 0xFF000000, radius, 0, 0));
+            caption.setPadding(radius, 0, radius, 0);
+            caption.setAlpha(0f);
+            addView(caption, cardW, labelSpace - labelGap);
+        } else {
+            caption = null;
         }
     }
 
-    @Override
-    public Holder onCreateViewHolder(ViewGroup parent, int type) {
-        Context c = parent.getContext();
-        FrameLayout root = new FrameLayout(c);
-        root.setLayoutParams(new RecyclerView.LayoutParams(cellW, cardH + labelSpace));
-        root.setClipChildren(false);
-        root.setFocusable(false);
-
-        ImageView card = new ImageView(c);
-        card.setId(R.id.card);
-        card.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        final float radius = Ui.dp(c, 10);
-        card.setOutlineProvider(new ViewOutlineProvider() {
-            @Override
-            public void getOutline(View v, Outline o) {
-                o.setRoundRect(0, 0, v.getWidth(), v.getHeight(), radius);
+    void setApps(List<AppRepo.App> list) {
+        int oldCount = apps.size();
+        apps.clear();
+        apps.addAll(list);
+        if (focused >= apps.size()) focused = -1;
+        first = Math.min(first, Math.max(0, apps.size() - columns));
+        if (oldCount > apps.size()) removeViews(apps.size(), oldCount - apps.size());
+        for (int i = 0; i < apps.size(); i++) {
+            ImageView card;
+            if (i < oldCount) {
+                card = (ImageView) getChildAt(i);
+                card.animate().cancel();
+            } else {
+                card = new ImageView(getContext());
+                card.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                card.setBackground(Ui.rounded(surface, radius, 0, 0));
+                card.setClipToOutline(true);
+                card.setForeground(Ui.rounded(0, radius, Ui.dp(getContext(), 1), 0x26FFFFFF));
+                addView(card, i, new LayoutParams(cardW, cardH));
             }
-        });
-        card.setClipToOutline(true);
-        card.setForeground(Ui.rounded(0, radius, Math.max(1, Ui.dp(c, 1)), 0x1FFFFFFF));   // hairline edge for dark banners
-        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(cardW, cardH, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-        root.addView(card, lp);
-
-        TextView label = Ui.text(c, 400, 13, 0xEEFFFFFF);
-        label.setGravity(Gravity.CENTER);
-        label.setAlpha(0f);
-        label.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        FrameLayout.LayoutParams llp = new FrameLayout.LayoutParams(cardW, ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-        llp.topMargin = cardH + Ui.dp(c, 12);
-        root.addView(label, llp);
-        return new Holder(root, card, label);
+            AppRepo.App app = apps.get(i);
+            card.setContentDescription(app.label);
+            card.setImageBitmap(app.banner);
+            float scale = i == focused ? FOCUS_SCALE : 1f;
+            card.setScaleX(scale);
+            card.setScaleY(scale);
+            card.setTranslationZ(i == focused ? lift : 0);
+        }
+        updateCaption();
+        requestLayout();
     }
 
-    @Override
-    public void onBindViewHolder(Holder h, int pos) {
-        AppRepo.App a = apps.get(pos);
-        h.card.setImageBitmap(a.banner);
-        h.label.setText(a.label);
-        boolean f = pos == focused;
-        h.card.setScaleX(f ? FOCUS_SCALE : 1f);
-        h.card.setScaleY(f ? FOCUS_SCALE : 1f);
-        h.label.setAlpha(f && labels ? 1f : 0f);
+    int getItemCount() { return apps.size(); }
+
+    View cardAt(int pos) {
+        return pos >= 0 && pos < apps.size() ? getChildAt(pos) : null;
     }
 
-    @Override
-    public int getItemCount() {
-        return apps.size();
+    @Override protected void onMeasure(int widthSpec, int heightSpec) {
+        int rows = caption == null ? 1 : Math.max(1, (apps.size() + columns - 1) / columns);
+        setMeasuredDimension(resolveSize(columns * cellW, widthSpec), resolveSize(rows * rowH, heightSpec));
+        measureChildren(widthSpec, heightSpec);
     }
 
-    /** Animate focus from the old tile to {@code pos} (-1 = none). */
-    void setFocused(RecyclerView rv, int pos) {
+    @Override protected void onLayout(boolean changed, int l, int t, int r, int b) {
+        layoutCards();
+        if (caption != null) caption.layout(0, 0, cardW, caption.getMeasuredHeight());
+    }
+
+    private void layoutCards() {
+        for (int i = 0; i < apps.size(); i++) {
+            View card = getChildAt(i);
+            int x = (caption == null ? i - first : i % columns) * cellW + (cellW - cardW) / 2;
+            int y = caption == null ? 0 : (i / columns) * rowH;
+            card.setVisibility(caption == null && (i < first || i >= first + columns) ? INVISIBLE : VISIBLE);
+            card.layout(x, y, x + cardW, y + cardH);
+        }
+    }
+
+    void setFocused(int pos) {
         if (pos == focused) return;
-        animate(rv, focused, false);
+        animateCard(focused, false);
         focused = pos;
-        animate(rv, pos, true);
+        // The configured dock can contain more apps than visible slots. Keep the focused
+        // tile in the window and sync its geometry before HomeActivity computes the ring.
+        if (caption == null && pos >= 0 && (pos < first || pos >= first + columns)) {
+            first = pos < first ? pos : pos - columns + 1;
+            layoutCards();
+        }
+        animateCard(pos, true);
+        updateCaption();
     }
 
-    private void animate(RecyclerView rv, int pos, boolean on) {
-        if (pos < 0) return;
-        RecyclerView.ViewHolder vh = rv.findViewHolderForAdapterPosition(pos);
-        if (!(vh instanceof Holder)) return;
-        Holder h = (Holder) vh;
-        float s = on ? FOCUS_SCALE : 1f;
-        h.card.animate().scaleX(s).scaleY(s).setDuration(220)
-                .setInterpolator(new DecelerateInterpolator(1.6f)).start();
-        h.label.animate().alpha(on && labels ? 1f : 0f).setDuration(on ? 220 : 120).start();
+    private void updateCaption() {
+        if (caption == null) return;
+        if (focused < 0 || focused >= apps.size()) {
+            caption.setAlpha(0f);
+            return;
+        }
+        caption.setText(apps.get(focused).label);
+        caption.setTranslationX((focused % columns) * cellW + (cellW - cardW) / 2);
+        caption.setTranslationY((focused / columns) * rowH + cardH + labelGap);
+        caption.setAlpha(1f);
+    }
+
+    private void animateCard(int pos, boolean on) {
+        View card = cardAt(pos);
+        if (card == null) return;
+        float scale = on ? FOCUS_SCALE : 1f;
+        card.animate().scaleX(scale).scaleY(scale).translationZ(on ? lift : 0)
+                .setDuration(180).setInterpolator(EASE).start();
     }
 }

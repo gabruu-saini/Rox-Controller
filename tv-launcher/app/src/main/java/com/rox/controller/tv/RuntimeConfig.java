@@ -21,6 +21,7 @@ import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -76,6 +77,11 @@ final class RuntimeConfig {
         final boolean showRecentlyWatched;
         final boolean useWallpaper;
         final int wallpaperSeconds;
+        final String uiStyle;
+        final String themeMode;
+        final String glassFinish;
+        final String wallpaperMode;
+        final int screensaverTimeoutSec;
 
         Config(int version,
                String greetingName,
@@ -86,6 +92,16 @@ final class RuntimeConfig {
                boolean showRecentlyWatched,
                boolean useWallpaper,
                int wallpaperSeconds) {
+            this(version, greetingName, columns, dockColumns, dockPackages, hiddenPackages,
+                    showRecentlyWatched, useWallpaper, wallpaperSeconds,
+                    "material3", "dark", "liquid", "mixed", 0);
+        }
+
+        private Config(int version, String greetingName, int columns, int dockColumns,
+                       List<String> dockPackages, List<String> hiddenPackages,
+                       boolean showRecentlyWatched, boolean useWallpaper, int wallpaperSeconds,
+                       String uiStyle, String themeMode, String glassFinish,
+                       String wallpaperMode, int screensaverTimeoutSec) {
             this.version = version;
             this.greetingName = greetingName == null ? "" : greetingName;
             this.columns = columns;
@@ -97,6 +113,11 @@ final class RuntimeConfig {
             this.showRecentlyWatched = showRecentlyWatched;
             this.useWallpaper = useWallpaper;
             this.wallpaperSeconds = wallpaperSeconds;
+            this.uiStyle = uiStyle;
+            this.themeMode = themeMode;
+            this.glassFinish = glassFinish;
+            this.wallpaperMode = wallpaperMode;
+            this.screensaverTimeoutSec = screensaverTimeoutSec;
         }
 
         @Override
@@ -110,6 +131,11 @@ final class RuntimeConfig {
                     && showRecentlyWatched == other.showRecentlyWatched
                     && useWallpaper == other.useWallpaper
                     && wallpaperSeconds == other.wallpaperSeconds
+                    && screensaverTimeoutSec == other.screensaverTimeoutSec
+                    && uiStyle.equals(other.uiStyle)
+                    && themeMode.equals(other.themeMode)
+                    && glassFinish.equals(other.glassFinish)
+                    && wallpaperMode.equals(other.wallpaperMode)
                     && greetingName.equals(other.greetingName)
                     && dockPackages.equals(other.dockPackages)
                     && hiddenPackages.equals(other.hiddenPackages);
@@ -118,7 +144,8 @@ final class RuntimeConfig {
         @Override
         public int hashCode() {
             return Objects.hash(version, greetingName, columns, dockColumns,
-                    dockPackages, hiddenPackages, showRecentlyWatched, useWallpaper, wallpaperSeconds);
+                    dockPackages, hiddenPackages, showRecentlyWatched, useWallpaper, wallpaperSeconds,
+                    uiStyle, themeMode, glassFinish, wallpaperMode, screensaverTimeoutSec);
         }
     }
 
@@ -207,13 +234,34 @@ final class RuntimeConfig {
         } catch (Throwable ignored) {
             return null;
         }
-        boolean wrote;
         synchronized (LOCK) {
-            wrote = writeAtomic(c, cfg);
+            if (!writeAtomic(c, cfg)) return null;
+            // Queue callbacks in the same order as successful writes from the tray and server.
+            notifyChanged(cfg);
+            return cfg;
         }
-        if (!wrote) return null;
-        notifyChanged(cfg);
-        return cfg;
+    }
+
+    /** Tray edits read and update under one lock. HTTP and setup remain full replacements. */
+    static Config patch(Context c, JSONObject changes) {
+        if (changes == null) return null;
+        synchronized (LOCK) {
+            try {
+                return save(c, merge(load(c), changes));
+            } catch (JSONException invalid) {
+                return null;
+            }
+        }
+    }
+
+    static JSONObject merge(Config current, JSONObject changes) throws JSONException {
+        JSONObject merged = toJson(current);
+        Iterator<String> keys = changes.keys();
+        while (keys.hasNext()) {
+            String key = keys.next();
+            merged.put(key, changes.get(key));
+        }
+        return merged;
     }
 
     /** Removes persisted overrides and backup, notifies listeners, and returns defaults. */
@@ -223,8 +271,8 @@ final class RuntimeConfig {
             bestEffortDelete(primaryFile(c));
             bestEffortDelete(backupFile(c));
             bestEffortDelete(tmpFile(c));
+            notifyChanged(def);
         }
-        notifyChanged(def);
         return def;
     }
 
@@ -306,7 +354,25 @@ final class RuntimeConfig {
                 MIN_WALLPAPER_SECONDS, MAX_WALLPAPER_SECONDS);
 
         return new Config(version, greeting, columns, dockColumns,
-                dockPackages, hiddenPackages, showRecent, useWallpaper, wpSecs);
+                dockPackages, hiddenPackages, showRecent, useWallpaper, wpSecs,
+                choice(raw.opt("ui_style"), "material3", "ios_glass"),
+                choice(raw.opt("theme_mode"), "dark", "light", "system"),
+                choice(raw.opt("glass_finish"), "liquid", "frosted"),
+                choice(raw.opt("wallpaper_mode"), "mixed", "own", "stock"),
+                screensaverTimeout(raw.opt("screensaver_timeout_sec")));
+    }
+
+    private static String choice(Object raw, String fallback, String... alternatives) {
+        for (String value : alternatives) if (value.equals(raw)) return value;
+        return fallback;
+    }
+
+    // Unlike a slideshow interval, a malformed timeout must never arm a timer by rounding.
+    private static int screensaverTimeout(Object raw) {
+        if (!(raw instanceof Number value)) return 0;
+        double seconds = value.doubleValue();
+        return seconds == 120 || seconds == 300 || seconds == 600 || seconds == 900
+                ? (int) seconds : 0;
     }
 
     static JSONObject toJson(Config cfg) {
@@ -325,6 +391,11 @@ final class RuntimeConfig {
             out.put("show_recently_watched", cfg.showRecentlyWatched);
             out.put("use_wallpaper", cfg.useWallpaper);
             out.put("wallpaper_seconds", cfg.wallpaperSeconds);
+            out.put("ui_style", cfg.uiStyle);
+            out.put("theme_mode", cfg.themeMode);
+            out.put("glass_finish", cfg.glassFinish);
+            out.put("wallpaper_mode", cfg.wallpaperMode);
+            out.put("screensaver_timeout_sec", cfg.screensaverTimeoutSec);
         } catch (JSONException ignored) {
         }
         return out;

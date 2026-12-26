@@ -102,6 +102,7 @@ public final class MainActivity extends Activity {
     private SharedPreferences prefs;
     private TvApi api;
     private PhoneDiagnostics diagnostics;
+    private TvDisplayControls tvDisplay;
     private boolean qrPairing;
     private UiKit.Colors colors;
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -398,6 +399,7 @@ public final class MainActivity extends Activity {
         String ip = prefs.getString("tv_ip", DEFAULT_TV_IP);
         String token = SecureKeyStore.getSecret(prefs, "token");
         api = new TvApi(ip, token);
+        tvDisplay = new TvDisplayControls(this, api);
         diagnostics = new PhoneDiagnostics(this, prefs, api, netPool,
                 () -> pairingBusy || qrPairing || pairScreen.isShown() || (aiKeyInput != null && aiKeyInput.isShown()),
                 () -> aiMicActive || (wakeEngine != null && wakeEngine.isActive()));
@@ -530,6 +532,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         destroyed = true;
+        tvDisplay.close();
         diagnostics.onDestroy();
         if (isFinishing()) {
             ApkUpdateInstaller.cancelActiveSession();
@@ -570,6 +573,8 @@ public final class MainActivity extends Activity {
     // ------------------------------------------------------------ root & insets
 
     UiKit.Colors palette() { return colors; }
+
+    void syncTvAppearance(Appearance choice) { tvDisplay.syncAppearance(choice); }
 
     @Override public void onConfigurationChanged(android.content.res.Configuration config) {
         super.onConfigurationChanged(config);
@@ -1826,7 +1831,10 @@ public final class MainActivity extends Activity {
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(16), dp(8), dp(16), dp(24));
 
-        box.addView(sectionLabel("TV WALLPAPERS"));
+        box.addView(tvDisplay.build());
+        TextView wallpapers = sectionLabel("TV WALLPAPERS");
+        wallpapers.setPadding(dp(4), dp(18), 0, dp(8));
+        box.addView(wallpapers);
         photosSub = new TextView(this);
         photosSub.setText("Tap any photo to show it now, re-frame, replace, or remove it.");
         photosSub.setTextSize(13.5f);
@@ -2490,6 +2498,8 @@ public final class MainActivity extends Activity {
             if (TAB_REMOTE.equals(tab)) {
                 checkRemote();
                 loadNowPlaying();
+            } else if (TAB_PHOTOS.equals(tab)) {
+                tvDisplay.refresh();
             } else if (TAB_MORE.equals(tab)) {
                 loadHealth();
             }
@@ -2991,6 +3001,7 @@ public final class MainActivity extends Activity {
     }
 
     private void loadState() {
+        if (!simpleMode && TAB_PHOTOS.equals(currentTab)) tvDisplay.refresh();
         safeNetExec(() -> {
             TvApi.ApiResponse r = api.state();
             diagnostics.log.event(r.isOk() ? "TV state loaded" : "TV state failed: " + r.code);

@@ -31,11 +31,13 @@ final class InputsMenu {
     private final List<Item> items = new ArrayList<>();
     private final List<TextView> rows = new ArrayList<>();
     private int sel;
+    private final TvTheme theme;
 
     InputsMenu(Context c) {
         this.c = c;
+        theme = TvTheme.of(c);
         panel = new FrameLayout(c);
-        panel.setBackground(Ui.rounded(0xEB1C1C1E, Ui.dp(c, 16), Ui.dp(c, 1), 0x24FFFFFF));
+        panel.setBackground(theme.panel(c, 16));
         panel.setPadding(Ui.dp(c, 6), Ui.dp(c, 6), Ui.dp(c, 6), Ui.dp(c, 6));
         panel.setElevation(Ui.dp(c, 12));
         panel.setVisibility(View.GONE);
@@ -53,7 +55,7 @@ final class InputsMenu {
         list.removeAllViews();
         rows.clear();
         for (Item it : items) {
-            TextView t = Ui.text(c, 400, 15, it.connected ? 0xFFFFFFFF : 0x80FFFFFF);
+            TextView t = Ui.text(c, 400, 15, it.connected ? theme.ink : theme.secondary);
             t.setText(it.label);
             t.setGravity(Gravity.CENTER_VERTICAL);
             t.setPadding(Ui.dp(c, 14), 0, Ui.dp(c, 14), 0);
@@ -91,7 +93,7 @@ final class InputsMenu {
 
     private void paint() {
         for (int i = 0; i < rows.size(); i++) {
-            rows.get(i).setBackground(i == sel ? Ui.rounded(0x2EFFFFFF, Ui.dp(c, 11), Ui.dp(c, 1), 0x40FFFFFF) : null);
+            rows.get(i).setBackground(i == sel ? Ui.rounded(theme.surface, Ui.dp(c, 11), Ui.dp(c, 2), theme.focus) : null);
         }
     }
 

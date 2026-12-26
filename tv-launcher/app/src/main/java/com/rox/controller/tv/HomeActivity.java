@@ -30,10 +30,6 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
-import androidx.recyclerview.widget.GridLayoutManager;
-import androidx.recyclerview.widget.LinearLayoutManager;
-import androidx.recyclerview.widget.RecyclerView;
-
 import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.List;
@@ -66,7 +62,13 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
     private TextView greeting, clock, date, dockTitle;
     private ImageView wifiIcon;
     private View band;
-    private Frost frost;
+    TvTheme theme;
+    private final InactivityTimer inactivity = new InactivityTimer();
+    private boolean resumed;
+    private int restoreTray = -1;
+    private int wallpaperRequest;
+    private LinearLayout ambient;
+    private TextView ambientTime, ambientDate;
 
     // Top Shelf: while you move along the dock, the background becomes the focused app's picture
     // (res/drawable-nodpi/shelf_<package, dots as _>.jpg). Photos come back after SHELF_IDLE_MS
@@ -87,9 +89,6 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
     private static final long SUBS_REFRESH_MS = 30 * 60_000L;
     private final View[] pills = new View[PILLS];
     private GlassHighlight highlight;
-    private View glow;
-    private GradientDrawable glowBg;
-    private RecyclerView dockRv, gridRv;
     private TileAdapter dockAdapter, gridAdapter;
     private InputsMenu inputs;
     private SettingsTray tray;
@@ -109,8 +108,7 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
     private final RectF hl = new RectF();
     private float hlRadius, hlRadiusNow;
     private boolean hlPlaced;
-    private ValueAnimator hlAnim, glowAnim;
-    private int glowColor = 0;
+    private ValueAnimator hlAnim;
     private int lastTitleApp = -1;
     private boolean titleChanging;
 
@@ -127,13 +125,15 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
         prefs = getSharedPreferences("home", MODE_PRIVATE);
         RuntimeConfig.importFromStagingIfPresent(this);
         activeCfg = RuntimeConfig.load(this);
+        theme = TvTheme.from(this, activeCfg);
+        if (b != null) restoreTray = b.getInt("tray", -1);
         COLS = activeCfg.columns;
         DOCK_COLS = activeCfg.dockColumns;
         zone = Zone.values()[prefs.getInt("zone", Zone.DOCK.ordinal())];
-        topIdx = prefs.getInt("top", 0);
+        topIdx = Math.max(0, Math.min(PILLS - 1, prefs.getInt("top", 0)));
         dockIdx = prefs.getInt("dock", 0);
         gridIdx = prefs.getInt("grid", 0);
-        if (zone == Zone.TOP || zone == Zone.RECENT) zone = Zone.DOCK;   // come back to apps, not the buttons
+        if (b == null && (zone == Zone.TOP || zone == Zone.RECENT)) zone = Zone.DOCK;   // come back to apps, not the buttons
 
         buildUi();
         setContentView(root);
@@ -168,11 +168,16 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
     @Override
     protected void onResume() {
         super.onResume();
+        resumed = true;
+        inactivity.resume(activeCfg.screensaverTimeoutSec, android.os.SystemClock.uptimeMillis());
+        armIdle();
         io.execute(() -> RuntimeConfig.importFromStagingIfPresent(getApplicationContext()));
         updateClock();
         updateWifi();
         if (inputs.isOpen()) inputs.close();
         tray.close();
+        tray.restorePosition(restoreTray);
+        restoreTray = -1;
         scheduleMinute();
         scheduleWallpaper();
         showRecents();   // refreshes the "2 h ago" labels
@@ -189,12 +194,79 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
 
     @Override
     protected void onPause() {
+        stopIdle();
+        main.removeCallbacks(shelfSettle);
         // nothing ticks (and no wallpaper is decoded) while an app is in front
         hideShelf(0);
         main.removeCallbacks(minuteTick);
         main.removeCallbacks(nextWallpaper);
         main.removeCallbacks(refreshSubs);
         super.onPause();
+    }
+
+    @Override protected void onSaveInstanceState(Bundle out) {
+        super.onSaveInstanceState(out);
+        out.putInt("tray", tray.savedPosition());
+    }
+
+    @Override public void onConfigurationChanged(android.content.res.Configuration config) {
+        super.onConfigurationChanged(config);
+        if (theme.dark != TvTheme.from(this, activeCfg).dark) recreate();
+    }
+
+    @Override protected void onStop() {
+        stopIdle();
+        super.onStop();
+    }
+
+    private void stopIdle() {
+        resumed = false;
+        main.removeCallbacks(idleCheck);
+        inactivity.pause();
+        showAmbient(false);
+    }
+
+    private final Runnable idleCheck = () -> {
+        if (resumed && hasWindowFocus() && inactivity.due(android.os.SystemClock.uptimeMillis())) {
+            showAmbient(true);
+        }
+    };
+
+    private void armIdle() {
+        main.removeCallbacks(idleCheck);
+        if (resumed && inactivity.deadline() != 0) main.postAtTime(idleCheck, inactivity.deadline());
+    }
+
+    @Override public void onWindowFocusChanged(boolean focused) {
+        super.onWindowFocusChanged(focused);
+        if (!focused) main.removeCallbacks(idleCheck);
+        else if (resumed) onUserInteraction();
+    }
+
+    @Override public void onUserInteraction() {
+        super.onUserInteraction();
+        if (!resumed) return;
+        inactivity.reset(android.os.SystemClock.uptimeMillis());
+        armIdle();
+    }
+
+    private void showAmbient(boolean show) {
+        if (show) {
+            main.removeCallbacks(shelfSettle);
+            hideShelf(500);
+            tray.close();
+            if (inputs.isOpen()) inputs.close();
+            updateClock();
+            ambient.setAlpha(0);
+            ambient.setVisibility(View.VISIBLE);
+            ambient.animate().alpha(1).setDuration(550).start();
+            content.animate().alpha(0).setDuration(420).start();
+        } else if (ambient.getVisibility() == View.VISIBLE) {
+            content.animate().cancel();
+            ambient.animate().cancel();
+            ambient.setVisibility(View.GONE);
+            content.setAlpha(1);
+        }
     }
 
     /** Some TV firmwares don't deliver ACTION_TIME_TICK, so the clock runs on our own timer. */
@@ -212,6 +284,12 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        if (inactivity.showing()) {
+            inactivity.configure(activeCfg.screensaverTimeoutSec, android.os.SystemClock.uptimeMillis());
+            showAmbient(false);
+            armIdle();
+            return;
+        }
         // Home pressed while already home: close menus and return to the dock.
         if (inputs.isOpen()) inputs.close();
         tray.close();
@@ -224,6 +302,8 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
 
     @Override
     protected void onDestroy() {
+        tray.close();
+        main.removeCallbacksAndMessages(null);
         RuntimeConfig.removeListener(this);
         main.removeCallbacks(shelfSettle);
         main.removeCallbacks(shelfIdle);
@@ -242,7 +322,10 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
         boolean needsRecreate = prev == null
                 || cfg.columns != prev.columns
                 || cfg.dockColumns != prev.dockColumns
-                || cfg.useWallpaper != prev.useWallpaper;
+                || cfg.useWallpaper != prev.useWallpaper
+                || !cfg.uiStyle.equals(prev.uiStyle)
+                || !cfg.themeMode.equals(prev.themeMode)
+                || !cfg.glassFinish.equals(prev.glassFinish);
         if (prev != null && cfg.wallpaperSeconds != prev.wallpaperSeconds) {
             prefs.edit().remove("wallpaper_seconds").apply();
         }
@@ -251,8 +334,19 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
             if (!isFinishing() && !isDestroyed()) recreate();
             return;
         }
+        tray.onConfigChanged(cfg);
+        if (cfg.screensaverTimeoutSec != prev.screensaverTimeoutSec) {
+            inactivity.configure(cfg.screensaverTimeoutSec, android.os.SystemClock.uptimeMillis());
+            showAmbient(false);
+            armIdle();
+        }
+        if (!cfg.wallpaperMode.equals(prev.wallpaperMode)) {
+            findWallpapers();
+            wpIdx = -1;
+            nextWallpaper.run();
+        }
         updateClock();
-        loadApps();
+        if (!cfg.dockPackages.equals(prev.dockPackages) || !cfg.hiddenPackages.equals(prev.hiddenPackages)) loadApps();
         showRecents();
         if (cfg.showRecentlyWatched) {
             io.execute(() -> PlayHistory.poll(getApplicationContext()));
@@ -280,7 +374,7 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
     private void loadApps() {
         io.execute(() -> {
             AppRepo.Result r = AppRepo.load(getApplicationContext());
-            main.post(() -> setApps(r));
+            main.post(() -> { if (!isDestroyed()) setApps(r); });
         });
     }
 
@@ -288,16 +382,18 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
         dockAdapter.setApps(r.dock);
         gridAdapter.setApps(r.grid);
         layoutDock(Math.max(1, r.dock.size()));
+        dockTitle.setVisibility(r.dock.isEmpty() ? View.GONE : View.VISIBLE);
+        band.setVisibility(r.dock.isEmpty() ? View.INVISIBLE : View.VISIBLE);
         int rows = (r.grid.size() + COLS - 1) / COLS;
-        ViewGroup.LayoutParams glp = gridRv.getLayoutParams();
+        ViewGroup.LayoutParams glp = gridAdapter.getLayoutParams();
         glp.height = Math.max(rows, 1) * rowH;
-        gridRv.setLayoutParams(glp);
+        gridAdapter.setLayoutParams(glp);
         ViewGroup.LayoutParams clp = content.getLayoutParams();
         clp.height = gridTop + Math.max(rows, 1) * rowH + Ui.dp(this, 40);
         content.setLayoutParams(clp);
         lastTitleApp = -1;
         clampIndices();
-        // Wait for the RecyclerViews to lay out before placing the highlight.
+        // Wait for the app grids to lay out before placing the highlight.
         content.post(() -> content.post(() -> applyFocus(hlPlaced)));
         preloadShelves();
     }
@@ -335,7 +431,7 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
         gridTop = H + dp(56);
 
         root = new FrameLayout(this);
-        root.setBackgroundColor(0xFF000000);
+        root.setBackgroundColor(theme.canvas);
         root.setClipChildren(false);
 
         boolean useWallpaper = activeCfg.useWallpaper;
@@ -347,28 +443,16 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
                 wpViews[i].setAlpha(i == 0 ? 1f : 0f);
                 root.addView(wpViews[i], new FrameLayout.LayoutParams(-1, -1));
             }
-            if (!wallpapers.isEmpty()) {
-                wpIdx = prefs.getInt("wallpaper", 0) % wallpapers.size();
-                android.graphics.Bitmap first = loadWallpaper(wallpapers.get(wpIdx));
-                wpViews[0].setImageBitmap(first);
-                io.execute(() -> {
-                    android.graphics.Bitmap b = Frost.blurred(first);
-                    main.post(() -> {
-                        wallBlur = b;
-                        if (shelfPkg == null && frost != null) frost.setSource(b, 0);
-                    });
-                });
-            }
+            wpIdx = Math.floorMod(prefs.getInt("wallpaper", 0), wallpapers.size());
+            requestWallpaper(false);
             for (int i = 0; i < 2; i++) {
                 shelfViews[i] = new ImageView(this);
                 shelfViews[i].setScaleType(ImageView.ScaleType.CENTER_CROP);
                 shelfViews[i].setAlpha(0f);
                 root.addView(shelfViews[i], new FrameLayout.LayoutParams(-1, -1));
             }
-            // darken: evenly, and more towards the bottom where the dock and grid sit
             View scrim = new View(this);
-            scrim.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-                    new int[]{0x59000000, 0x66000000, 0xD9000000}));
+            scrim.setBackground(theme.protection());
             root.addView(scrim, new FrameLayout.LayoutParams(-1, -1));
         }
 
@@ -377,47 +461,32 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
         content.setClipToPadding(false);
         root.addView(content, new FrameLayout.LayoutParams(-1, H * 2));
 
-        // ambient glow behind the dock title
-        glow = new View(this);
-        glowBg = new GradientDrawable();
-        glowBg.setGradientType(GradientDrawable.RADIAL_GRADIENT);
-        // circle fades out before the view edges; scaleY flattens it into an ellipse
-        glowBg.setGradientRadius(dp(290));
-        glowBg.setGradientCenter(0.4f, 0.5f);
-        glowBg.setColors(new int[]{0, 0});
-        glow.setBackground(glowBg);
-        glow.setScaleY(0.45f);
-        content.addView(glow, at(dp(900), dp(600), 0, bandTop - dp(40) - dp(300)));
-
-        // dock tray: frosted glass, centred, hugging the dock apps (sized in layoutDock)
-        if (useWallpaper) {
-            frost = new Frost(this, dp(30), W, H);
-            band = frost;
-        } else {
-            band = new View(this);
-            band.setBackground(Ui.rounded(0xFF1C1C1E, dp(30), dp(1), 0x33FFFFFF));
-        }
+        band = new View(this);
+        band.setBackground(theme.dock(this));
         content.addView(band, at(W - 2 * side, bandH, side, bandTop));
 
         // the single glass highlight (below tiles and pills)
-        highlight = new GlassHighlight(this);
+        highlight = new GlassHighlight(this, theme);
         highlight.setAlpha(0f);
         content.addView(highlight, new FrameLayout.LayoutParams(-1, -1));
 
         // large greeting title, then clock and date as a quiet "tab" row under it
         LinearLayout tl = new LinearLayout(this);
         tl.setOrientation(LinearLayout.VERTICAL);
-        greeting = Ui.text(this, 500, 44, 0xFFFFFFFF);
+        greeting = Ui.text(this, 500, 40, theme.ink);
         greeting.setLetterSpacing(-0.015f);
+        greeting.setEllipsize(android.text.TextUtils.TruncateAt.END);
         tl.addView(greeting);
         LinearLayout tabs = new LinearLayout(this);
         tabs.setOrientation(LinearLayout.HORIZONTAL);
-        tabs.setGravity(Gravity.BOTTOM);
-        clock = Ui.text(this, 600, 18, 0xFFFFFFFF);
-        date = Ui.text(this, 400, 18, 0x99FFFFFF);
+        tabs.setGravity(Gravity.CENTER_VERTICAL);
+        tabs.setBackground(theme.panel(this, 24));
+        tabs.setPadding(dp(18), dp(9), dp(18), dp(9));
+        clock = Ui.text(this, 600, 18, theme.ink);
+        date = Ui.text(this, 400, 18, theme.secondary);
         tabs.addView(clock);
         LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(-2, -2);
-        dlp.leftMargin = dp(28);
+        dlp.leftMargin = dp(18);
         tabs.addView(date, dlp);
         LinearLayout.LayoutParams tbp = new LinearLayout.LayoutParams(-2, -2);
         tbp.topMargin = dp(16);
@@ -459,7 +528,7 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
             ImageView logo = new ImageView(this);
             logo.setImageResource(logos[i]);
             sp.addView(logo, new LinearLayout.LayoutParams(dp(16), dp(16)));
-            socialTexts[i] = Ui.text(this, 500, 14, 0xD9FFFFFF);
+            socialTexts[i] = Ui.text(this, 500, 14, theme.secondary);
             LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(-2, -2);
             tlp.leftMargin = dp(6);
             sp.addView(socialTexts[i], tlp);
@@ -475,8 +544,12 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
         content.addView(counters, clp2);
 
         // focused dock app name, above the tray's left edge
-        dockTitle = Ui.text(this, 500, 26, 0xF2FFFFFF);
-        content.addView(dockTitle, at(W - 2 * side, -2, side, bandTop - dp(46)));
+        dockTitle = Ui.text(this, 500, 20, theme.ink);
+        dockTitle.setMaxWidth(W - 2 * side);
+        dockTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        dockTitle.setPadding(dp(14), dp(6), dp(14), dp(6));
+        dockTitle.setBackground(theme.panel(this, 18));
+        content.addView(dockTitle, at(-2, -2, side, bandTop - dp(48)));
 
         // last played: small text cards just above the tray, only while the app has history
         recentRow = new LinearLayout(this);
@@ -490,19 +563,19 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
         content.addView(recentRow, at(-2, dp(RECENT_H), side, bandTop - dp(10 + RECENT_H)));
 
         // dock
-        dockAdapter = new TileAdapter(dockCell, dockCardW, dockCardH, 0, false);
-        dockRv = recycler(new LinearLayoutManager(this, RecyclerView.HORIZONTAL, false), dockAdapter);
-        content.addView(dockRv, at(dockCell * DOCK_COLS, dockCardH, side, bandTop + (bandH - dockCardH) / 2));
+        dockAdapter = new TileAdapter(this, DOCK_COLS, dockCell, dockCardW, dockCardH, 0, false, theme);
+        content.addView(dockAdapter, at(dockCell * DOCK_COLS, dockCardH, side, bandTop + (bandH - dockCardH) / 2));
         layoutDock(DOCK_COLS);
 
         // grid
-        TextView appsHeader = Ui.text(this, 500, 15, 0x80FFFFFF);
+        TextView appsHeader = Ui.text(this, 500, 16, theme.ink);
         appsHeader.setText("Apps");
+        appsHeader.setBackground(theme.panel(this, 12));
+        appsHeader.setPadding(dp(10), dp(4), dp(10), dp(4));
         appsHeader.setLetterSpacing(0.04f);
-        content.addView(appsHeader, at(-2, -2, side + dp(2), gridTop - dp(30)));
-        gridAdapter = new TileAdapter(gridCell, gridCardW, gridCardH, rowH - gridCardH, true);
-        gridRv = recycler(new GridLayoutManager(this, COLS), gridAdapter);
-        content.addView(gridRv, at(gridCell * COLS, rowH, side - (gridCell - gridCardW) / 2, gridTop));
+        content.addView(appsHeader, at(-2, -2, side + dp(2), gridTop - dp(44)));
+        gridAdapter = new TileAdapter(this, COLS, gridCell, gridCardW, gridCardH, rowH - gridCardH, true, theme);
+        content.addView(gridAdapter, at(gridCell * COLS, rowH, side - (gridCell - gridCardW) / 2, gridTop));
 
 
         inputs = new InputsMenu(this);
@@ -510,6 +583,19 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
         tray = new SettingsTray(this, W, H, trayHost);
         root.addView(tray.scrim, new FrameLayout.LayoutParams(-1, -1));
         root.addView(tray.panel);
+
+        ambient = new LinearLayout(this);
+        ambient.setOrientation(LinearLayout.VERTICAL);
+        ambient.setGravity(Gravity.CENTER_VERTICAL);
+        ambient.setPadding(side + dp(12), 0, side, 0);
+        ambient.setBackground(new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
+                new int[]{0xD4071023, 0xB4071023, 0x18071023, 0x00071023}));
+        ambientTime = Ui.text(this, 400, 88, 0xFFFFFFFF);
+        ambientDate = Ui.text(this, 500, 24, 0xFFF0F5FF);
+        ambient.addView(ambientTime);
+        ambient.addView(ambientDate);
+        ambient.setVisibility(View.GONE);
+        root.addView(ambient, new FrameLayout.LayoutParams(-1, -1));
     }
 
     private FrameLayout.LayoutParams at(int w, int h, int x, int y) {
@@ -517,20 +603,6 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
         lp.leftMargin = x;
         lp.topMargin = y;
         return lp;
-    }
-
-    private RecyclerView recycler(RecyclerView.LayoutManager lm, TileAdapter a) {
-        RecyclerView rv = new RecyclerView(this);
-        rv.setLayoutManager(lm);
-        rv.setAdapter(a);
-        rv.setItemAnimator(null);
-        rv.setClipChildren(false);
-        rv.setClipToPadding(false);
-        rv.setOverScrollMode(View.OVER_SCROLL_NEVER);
-        rv.setFocusable(false);
-        rv.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
-        rv.setNestedScrollingEnabled(false);
-        return rv;
     }
 
     /** Centres the tray, dock and title on the {@code n} dock apps (cards stay sized for DOCK_COLS). */
@@ -541,20 +613,17 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
         b.width = trayW;
         b.leftMargin = trayX;
         band.setLayoutParams(b);
-        FrameLayout.LayoutParams d = (FrameLayout.LayoutParams) dockRv.getLayoutParams();
+        FrameLayout.LayoutParams d = (FrameLayout.LayoutParams) dockAdapter.getLayoutParams();
         d.width = dockCell * n;
         d.leftMargin = trayX + trayPad;
-        dockRv.setLayoutParams(d);
+        dockAdapter.setLayoutParams(d);
         int textX = trayX + trayPad + (dockCell - dockCardW) / 2;
         FrameLayout.LayoutParams t = (FrameLayout.LayoutParams) dockTitle.getLayoutParams();
-        t.leftMargin = textX;
+        t.leftMargin = trayX;
         dockTitle.setLayoutParams(t);
         FrameLayout.LayoutParams r = (FrameLayout.LayoutParams) recentRow.getLayoutParams();
         r.leftMargin = textX;
         recentRow.setLayoutParams(r);
-        FrameLayout.LayoutParams g = (FrameLayout.LayoutParams) glow.getLayoutParams();
-        g.leftMargin = textX + dp(80) - dp(360);
-        glow.setLayoutParams(g);
     }
 
     /** Picture card: thumbnail or poster (cropped to 16:9) with the title on a dark fade at the bottom. */
@@ -630,7 +699,6 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
         float lift = show ? -dp(RECENT_H + 10) : 0;
         recentRow.animate().alpha(show ? 1f : 0f).setDuration(200).start();
         dockTitle.animate().translationY(lift).setDuration(250).start();
-        glow.animate().translationY(lift).setDuration(250).start();
         if (zone == Zone.RECENT && !show) {
             zone = Zone.DOCK;
             applyFocus(true);
@@ -648,10 +716,11 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
     private View pill(int icon) {
         LinearLayout p = new LinearLayout(this);
         p.setGravity(Gravity.CENTER);
-        p.setBackground(Ui.rounded(0x2EFFFFFF, dp(22), dp(1), 0x33FFFFFF));
+        p.setBackground(theme.panel(this, 22));
         p.setAlpha(0.85f);
         ImageView iv = new ImageView(this);
         iv.setImageResource(icon);
+        iv.setColorFilter(theme.ink);
         p.addView(iv, new LinearLayout.LayoutParams(dp(20), dp(20)));
         return p;
     }
@@ -667,19 +736,20 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
         boolean h24 = DateFormat.is24HourFormat(this);
         clock.setText(DateFormat.format(h24 ? "H:mm" : "h:mm", now));
         date.setText(DateFormat.format("EEEE, d MMMM", now));
+        ambientTime.setText(clock.getText());
+        ambientDate.setText(date.getText());
     }
 
     // ---------------------------------------------------------------- wallpapers
 
-    private boolean findWallpapers() {
-        // bundled wallpapers are copied into the photo store on first run (see Wallpapers)
+    private void findWallpapers() {
         wallpapers.clear();
-        wallpapers.addAll(Wallpapers.userPhotos(this));
-        return !wallpapers.isEmpty();
+        wallpapers.addAll(WallpaperPlaylist.build(activeCfg.wallpaperMode, Wallpapers.userPhotos(this)));
     }
 
     /** Decoded at screen size in RGB_565: about 1.8 MB each on a 720p TV. */
     private android.graphics.Bitmap loadWallpaper(Object src) {
+        if (src instanceof WallpaperPlaylist.Scene scene) return StockScenes.render(scene, theme.dark);
         android.graphics.BitmapFactory.Options o = new android.graphics.BitmapFactory.Options();
         o.inJustDecodeBounds = true;
         decode(src, o);
@@ -699,26 +769,13 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
     /** The phone page added, replaced, deleted or asked to show a photo: update the rotation now. */
     @Override
     public void onWallpapersChanged(java.io.File added) {
-        if (wpViews[0] == null) return;
-        Object current = wallpapers.isEmpty() ? null : wallpapers.get(Math.min(wpIdx, wallpapers.size() - 1));
+        if (wpViews[0] == null || "stock".equals(activeCfg.wallpaperMode)) return;
+        Object current = wallpapers.isEmpty() || wpIdx < 0 ? null : wallpapers.get(wpIdx);
         findWallpapers();
-        if (wallpapers.isEmpty()) {
-            for (ImageView v : wpViews) v.setImageDrawable(null);
-            return;
-        }
-        int at = added != null ? wallpapers.indexOf(added) : wallpapers.indexOf(current);
-        if (at < 0) {
-            // the photo on screen was deleted: move on to the next one
-            wpIdx = Math.max(0, wpIdx - 1) % wallpapers.size();
-            main.removeCallbacks(nextWallpaper);
-            nextWallpaper.run();
-        } else if (added != null) {
-            wpIdx = (at - 1 + wallpapers.size()) % wallpapers.size();
-            main.removeCallbacks(nextWallpaper);
-            nextWallpaper.run();
-        } else {
-            wpIdx = at;
-        }
+        int index = wallpapers.indexOf(added != null ? added : current);
+        wpIdx = index >= 0 ? index : Math.floorMod(wpIdx, wallpapers.size());
+        if (index < 0 || added != null) requestWallpaper(true);
+        scheduleWallpaper();
     }
 
     // ---------------------------------------------------------------- follower counters
@@ -760,30 +817,43 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
 
     private void scheduleWallpaper() {
         main.removeCallbacks(nextWallpaper);
-        if (wallpapers.size() < 2 || wpViews[0] == null) return;
+        if (!resumed || wallpapers.size() < 2 || wpViews[0] == null) return;
         int secs = Math.max(5, tray.timerSeconds());   // set in the Settings tray, default from config.xml
         main.postDelayed(nextWallpaper, secs * 1000L);
     }
 
     /** Fades the next wallpaper in over the current one, then frees the old bitmap. */
     private final Runnable nextWallpaper = () -> {
-        if (wallpapers.isEmpty()) return;
+        if (!resumed || wpViews[0] == null || wallpapers.isEmpty()) return;
         wpIdx = (wpIdx + 1) % wallpapers.size();
+        requestWallpaper(true);
+    };
+
+    private void requestWallpaper(boolean fade) {
+        int request = ++wallpaperRequest;
         prefs.edit().putInt("wallpaper", wpIdx).apply();
         Object src = wallpapers.get(wpIdx);
         io.execute(() -> {
             android.graphics.Bitmap bmp = loadWallpaper(src);
-            if (bmp == null) return;
+            if (bmp == null) bmp = StockScenes.render(WallpaperPlaylist.Scene.ALPINE, theme.dark);
             bmp.prepareToDraw();
-            android.graphics.Bitmap blur = Frost.blurred(bmp);
+            android.graphics.Bitmap image = bmp;
+            android.graphics.Bitmap sample = theme.glass ? Frost.sample(image) : null;
             main.post(() -> {
-                wallBlur = blur;
-                if (shelfPkg == null && frost != null) frost.setSource(blur, 2000);
-                crossfade(wpViews[0], wpViews[1], bmp, 2000, true);
-                if (hasWindowFocus()) scheduleWallpaper();
+                if (request != wallpaperRequest || isDestroyed()) return;
+                wallBlur = sample;
+                if (shelfPkg == null) theme.setSample(sample);
+                if (fade && resumed) crossfade(wpViews[0], wpViews[1], image, 1600, true);
+                else {
+                    wpViews[0].setImageBitmap(image);
+                    wpViews[0].setAlpha(1f);
+                    wpViews[1].setImageDrawable(null);
+                    wpViews[1].setAlpha(0f);
+                }
+                scheduleWallpaper();
             });
         });
-    };
+    }
 
     @SuppressWarnings("deprecation")
     private void updateWifi() {
@@ -847,6 +917,15 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
     @Override
     public boolean dispatchKeyEvent(KeyEvent e) {
         int k = e.getKeyCode();
+        if (resumed) {
+            boolean wake = inactivity.key(k, e.getAction() == KeyEvent.ACTION_UP,
+                    e.getRepeatCount() != 0, android.os.SystemClock.uptimeMillis());
+            armIdle();
+            if (wake) {
+                showAmbient(false);
+                return true;
+            }
+        }
         boolean nav = k == KeyEvent.KEYCODE_DPAD_UP || k == KeyEvent.KEYCODE_DPAD_DOWN
                 || k == KeyEvent.KEYCODE_DPAD_LEFT || k == KeyEvent.KEYCODE_DPAD_RIGHT
                 || k == KeyEvent.KEYCODE_DPAD_CENTER || k == KeyEvent.KEYCODE_ENTER
@@ -955,16 +1034,15 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
             // a history entry has no link to the exact video (dumpsys doesn't give one): open its app
             launch(AppRepo.launchIntent(getPackageManager(), dockAdapter.apps.get(dockIdx)));
         } else if (zone == Zone.DOCK && dockIdx < dockAdapter.getItemCount()) {
-            pressThen(dockRv, dockIdx, AppRepo.launchIntent(getPackageManager(), dockAdapter.apps.get(dockIdx)));
+            pressThen(dockAdapter, dockIdx, AppRepo.launchIntent(getPackageManager(), dockAdapter.apps.get(dockIdx)));
         } else if (zone == Zone.GRID && gridIdx < gridAdapter.getItemCount()) {
-            pressThen(gridRv, gridIdx, AppRepo.launchIntent(getPackageManager(), gridAdapter.apps.get(gridIdx)));
+            pressThen(gridAdapter, gridIdx, AppRepo.launchIntent(getPackageManager(), gridAdapter.apps.get(gridIdx)));
         }
     }
 
     /** The focused tile presses in and springs back, as on Apple TV; the app opens on the way back. */
-    private void pressThen(RecyclerView rv, int pos, Intent i) {
-        RecyclerView.ViewHolder vh = rv.findViewHolderForAdapterPosition(pos);
-        View card = vh == null ? null : vh.itemView.findViewById(R.id.card);
+    private void pressThen(TileAdapter rv, int pos, Intent i) {
+        View card = rv.cardAt(pos);
         if (card == null) {
             launch(i);
             return;
@@ -984,23 +1062,11 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
         inputs.open(Math.min(loc[0], W - side - dp(200)), loc[1] + pills[0].getHeight() + dp(10));
     }
 
-    /** The tray's glass is the screen behind it: drawn at 1/8 size and blurred (a few ms at 160x90). */
-    private void openTray() {
-        final int scale = 8;
-        android.graphics.Bitmap shot = null;
-        try {
-            shot = android.graphics.Bitmap.createBitmap(Math.max(1, W / scale), Math.max(1, H / scale),
-                    android.graphics.Bitmap.Config.ARGB_8888);
-            android.graphics.Canvas cv = new android.graphics.Canvas(shot);
-            cv.scale(1f / scale, 1f / scale);
-            root.draw(cv);
-            shot = Ui.blur(shot, 4, 3);
-        } catch (Exception ignored) {
-        }
-        tray.open(shot, scale);
-    }
+    private void openTray() { tray.open(); }
 
     private final SettingsTray.Host trayHost = new SettingsTray.Host() {
+        @Override public void saveTrayChange(Runnable task) { io.execute(task); }
+
         @Override
         public void launch(Intent i) {
             HomeActivity.this.launch(i);
@@ -1042,8 +1108,8 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
         prefs.edit().putInt("zone", zone.ordinal()).putInt("top", topIdx)
                 .putInt("dock", dockIdx).putInt("grid", gridIdx).apply();
 
-        dockAdapter.setFocused(dockRv, zone == Zone.DOCK ? dockIdx : -1);
-        gridAdapter.setFocused(gridRv, zone == Zone.GRID ? gridIdx : -1);
+        dockAdapter.setFocused(zone == Zone.DOCK ? dockIdx : -1);
+        gridAdapter.setFocused(zone == Zone.GRID ? gridIdx : -1);
         for (int i = 0; i < PILLS; i++) {
             float a = zone == Zone.TOP && i == topIdx ? 1f : 0.8f;
             pills[i].animate().alpha(a).setDuration(150).start();
@@ -1064,14 +1130,14 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
 
         // Top Shelf: only while you're moving along the dock (Home always opens on the photos)
         main.removeCallbacks(shelfSettle);
-        if (animate && zone == Zone.DOCK && dockAdapter.getItemCount() > 0) {
+        if (resumed && !inactivity.showing() && animate && zone == Zone.DOCK && dockAdapter.getItemCount() > 0) {
             // only once focus rests on an app: fast presses just move the frame
             main.postDelayed(shelfSettle, SHELF_SETTLE_MS);
         } else if (zone != Zone.DOCK) {
             hideShelf(450);
         }
 
-        // dock title + glow follow the dock selection
+        // dock title follows the dock selection
         if (dockAdapter.getItemCount() > 0 && dockIdx != lastTitleApp) {
             lastTitleApp = dockIdx;
             AppRepo.App a = dockAdapter.apps.get(dockIdx);
@@ -1086,12 +1152,10 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
                 dockTitle.setText(a.label);
                 dockTitle.setAlpha(titleAlpha());
             }
-            setGlow(a.glow, animate);
             showRecents();
         } else if (!titleChanging) {
             dockTitle.animate().alpha(titleAlpha()).setDuration(200).start();
         }
-        glow.animate().alpha(zone == Zone.GRID ? 0f : zone == Zone.TOP ? 0.6f : 1f).setDuration(300).start();
 
         RectF target = targetRect();
         boolean tile = zone == Zone.DOCK || zone == Zone.GRID;
@@ -1124,12 +1188,12 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
     private android.graphics.Bitmap[] loadShelf(int res) {
         android.graphics.Bitmap img = loadWallpaper(res);
         if (img != null) img.prepareToDraw();
-        return new android.graphics.Bitmap[]{img, Frost.blurred(img)};
+        return new android.graphics.Bitmap[]{img, theme.glass ? Frost.sample(img) : null};
     }
 
     /** Focus has rested on a dock app: show its picture. */
     private void shelfSettled() {
-        if (zone == Zone.DOCK && dockIdx < dockAdapter.getItemCount()) showShelf(dockAdapter.apps.get(dockIdx).pkg);
+        if (resumed && !inactivity.showing() && zone == Zone.DOCK && dockIdx < dockAdapter.getItemCount()) showShelf(dockAdapter.apps.get(dockIdx).pkg);
     }
 
     private void showShelf(String pkg) {
@@ -1161,7 +1225,7 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
         if (pair[0] == null) return;
         boolean shelfShowing = shelfViews[1].getAlpha() > 0f && shelfViews[1].getDrawable() != null;
         crossfade(shelfViews[0], shelfViews[1], pair[0], 450, shelfShowing);
-        if (frost != null) frost.setSource(pair[1], 450);
+        theme.setSample(pair[1]);
     }
 
     /**
@@ -1200,13 +1264,13 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
             if (ms == 0) v.setAlpha(0f);
             else v.animate().alpha(0f).setDuration(ms).start();
         }
-        if (frost != null && wallBlur != null) frost.setSource(wallBlur, ms);
+        theme.setSample(wallBlur);
     }
 
     private final Runnable shelfIdle = () -> hideShelf(900);
 
     private float titleAlpha() {
-        return zone == Zone.TOP ? 0.55f : 1f;
+        return zone == Zone.TOP ? 0.9f : 1f;
     }
 
     private RectF targetRect() {
@@ -1226,13 +1290,12 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
             hlRadius = dp(15);
             return new RectF(x - o, y - o, x + card.getWidth() + o, y + card.getHeight() + o);
         }
-        RecyclerView rv = zone == Zone.DOCK ? dockRv : gridRv;
+        TileAdapter rv = zone == Zone.DOCK ? dockAdapter : gridAdapter;
         int pos = zone == Zone.DOCK ? dockIdx : gridIdx;
-        RecyclerView.ViewHolder vh = rv.findViewHolderForAdapterPosition(pos);
-        if (vh == null) return null;
-        View card = vh.itemView.findViewById(R.id.card);
-        float cx = rv.getLeft() + vh.itemView.getLeft() + card.getLeft() + card.getWidth() / 2f;
-        float cy = rv.getTop() + vh.itemView.getTop() + card.getTop() + card.getHeight() / 2f;
+        View card = rv.cardAt(pos);
+        if (card == null) return null;
+        float cx = rv.getLeft() + card.getLeft() + card.getWidth() / 2f;
+        float cy = rv.getTop() + card.getTop() + card.getHeight() / 2f;
         float hw = card.getWidth() * TileAdapter.FOCUS_SCALE / 2f + dp(5);
         float hh = card.getHeight() * TileAdapter.FOCUS_SCALE / 2f + dp(5);
         hlRadius = dp(10) * TileAdapter.FOCUS_SCALE + dp(5);
@@ -1241,6 +1304,7 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
 
     private void moveHighlight(RectF to, boolean animate) {
         if (hlAnim != null) hlAnim.cancel();
+        highlight.setMoving(animate);
         final RectF from = new RectF(hl);
         final float r0 = hlRadiusNow, r1 = hlRadius;
         if (!animate) {
@@ -1261,6 +1325,11 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
                     from.right + (to.right - from.right) * t, from.bottom + (to.bottom - from.bottom) * t);
             placeHighlight(hl, r0 + (r1 - r0) * Math.min(1f, t));
         });
+        hlAnim.addListener(new android.animation.AnimatorListenerAdapter() {
+            @Override public void onAnimationEnd(android.animation.Animator animation) {
+                highlight.setMoving(false);
+            }
+        });
         hlAnim.start();
     }
 
@@ -1269,23 +1338,4 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
         highlight.set(r, radius);
     }
 
-    private void setGlow(int color, boolean animate) {
-        if (glowAnim != null) glowAnim.cancel();
-        int from = glowColor == 0 ? (color & 0x00FFFFFF) : glowColor;
-        glowColor = color;
-        if (!animate) {
-            paintGlow(color);
-            return;
-        }
-        glowAnim = ValueAnimator.ofArgb(from, color);
-        glowAnim.setDuration(450);
-        glowAnim.addUpdateListener(va -> paintGlow((int) va.getAnimatedValue()));
-        glowAnim.start();
-    }
-
-    private void paintGlow(int c) {
-        int rgb = c & 0x00FFFFFF;
-        int a = (c >>> 24) * 0x5C / 0xFF;
-        glowBg.setColors(new int[]{(a << 24) | rgb, ((a / 3) << 24) | rgb, rgb});
-    }
 }

@@ -1,112 +1,120 @@
 package com.rox.controller.tv;
 
-import android.animation.ValueAnimator;
-import android.content.Context;
 import android.graphics.Bitmap;
+import android.graphics.BitmapShader;
 import android.graphics.Canvas;
+import android.graphics.ColorFilter;
+import android.graphics.LinearGradient;
+import android.graphics.Matrix;
 import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.PixelFormat;
+import android.graphics.Rect;
 import android.graphics.RectF;
+import android.graphics.Shader;
+import android.graphics.drawable.Drawable;
+import android.os.Build;
 import android.view.View;
 
 /**
- * Frosted glass for the dock tray. Live blur is too slow for this TV's GPU, so each background (a
- * photo or a Top Shelf picture) is blurred once, small (see {@link #blurred}), and this view draws the
- * part of it that lies behind the tray, stretched back to screen size, under a dark-then-light tint.
- * A new background crossfades in.
+ * A backdrop-only drawable. API 28 draws a small prefiltered texture and a cached rim;
+ * API 31+ filters a separate RenderNode. Menu labels, clock and app icons never enter it.
  */
-final class Frost extends View {
-    private final Paint image = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
-    private final Paint imageBefore = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
-    private final android.graphics.Matrix place = new android.graphics.Matrix();
-    private final Paint tint = new Paint(Paint.ANTI_ALIAS_FLAG);
+final class Frost extends Drawable {
+    private final TvTheme theme;
+    private final int tint;
+    private final float radius, density;
+    private final Paint texture = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+    private final Paint wash = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint edge = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RectF box = new RectF();
-    private final int[] loc = new int[2];
-    private final float radius;
-    private final int screenW, screenH;
-    private Bitmap now, before;
-    private float mix = 1f;
-    private ValueAnimator fade;
+    private final Matrix matrix = new Matrix();
+    private final Path clip = new Path();
+    private final int[] location = new int[2];
+    private Bitmap sample;
+    private TvOptics optics;
+    private boolean rejected;
 
-    Frost(Context c, float radius, int screenW, int screenH) {
-        super(c);
+    Frost(TvTheme theme, float radius, float density, int tint) {
+        this.theme = theme;
         this.radius = radius;
-        this.screenW = screenW;
-        this.screenH = screenH;
+        this.density = density;
+        this.tint = tint;
+        wash.setColor(tint);
         edge.setStyle(Paint.Style.STROKE);
-        edge.setStrokeWidth(Math.max(1, Ui.dp(c, 1)));
-        edge.setColor(0x38FFFFFF);
-    }
-
-    /** A small, blurred copy of a full-screen background (call off the main thread). */
-    static Bitmap blurred(Bitmap screen) {
-        if (screen == null) return null;
-        Bitmap small = Bitmap.createScaledBitmap(screen, Math.max(1, screen.getWidth() / 16),
-                Math.max(1, screen.getHeight() / 16), true);
-        if (small.getConfig() != Bitmap.Config.ARGB_8888) small = small.copy(Bitmap.Config.ARGB_8888, false);
-        return Ui.blur(small, 3, 3);
-    }
-
-    /** Shows a new blurred background; crossfades over {@code ms} (0 = at once). */
-    void setSource(Bitmap blurredScreen, long ms) {
-        if (blurredScreen == null || blurredScreen == now) return;
-        if (fade != null) fade.cancel();
-        before = ms > 0 ? now : null;
-        now = blurredScreen;
-        image.setShader(new android.graphics.BitmapShader(now,
-                android.graphics.Shader.TileMode.CLAMP, android.graphics.Shader.TileMode.CLAMP));
-        imageBefore.setShader(before == null ? null : new android.graphics.BitmapShader(before,
-                android.graphics.Shader.TileMode.CLAMP, android.graphics.Shader.TileMode.CLAMP));
-        if (before == null) {
-            mix = 1f;
-            invalidate();
-            return;
+        edge.setStrokeWidth(Math.max(1f, density * (theme.liquid ? 1.35f : .75f)));
+        edge.setColor(theme.dark ? 0x58FFFFFF : 0xADFFFFFF);
+        if (theme.liquid) {
+            edge.setShader(new LinearGradient(0, 0, 1, 1,
+                    new int[]{0xFFFFFFFF, 0xAFFFFFFF, 0x18FFFFFF, 0x80FFFFFF},
+                    new float[]{0, .16f, .55f, 1}, Shader.TileMode.CLAMP));
         }
-        mix = 0f;
-        fade = ValueAnimator.ofFloat(0f, 1f);
-        fade.setDuration(ms);
-        fade.addUpdateListener(a -> {
-            mix = (float) a.getAnimatedValue();
-            invalidate();
-        });
-        fade.start();
     }
 
-    @Override
-    protected void onSizeChanged(int w, int h, int ow, int oh) {
-        box.set(0, 0, w, h);
+    static Bitmap sample(Bitmap photo) {
+        if (photo == null) return null;
+        boolean nativeBlur = Build.VERSION.SDK_INT >= 31;
+        int width = Math.min(photo.getWidth(), nativeBlur ? 480 : 128);
+        int height = Math.max(1, Math.round((float) width * photo.getHeight() / photo.getWidth()));
+        Bitmap small = Bitmap.createScaledBitmap(photo, width, height, true);
+        return nativeBlur ? small : Ui.blur(small, 3, 2);
     }
 
-    @Override
-    protected void onDraw(Canvas c) {
-        // the blurred screen as a texture on the rounded tray (no clip path: cheap on this GPU),
-        // placed so the part behind the tray lines up with the real background
-        if (now != null) {
-            getLocationInWindow(loc);
-            if (before != null && mix < 1f) {
-                place(before);
-                imageBefore.getShader().setLocalMatrix(place);
-                c.drawRoundRect(box, radius, radius, imageBefore);
-                image.setAlpha((int) (255 * mix));
-            } else {
-                image.setAlpha(255);
+    void setSource(Bitmap bitmap) {
+        if (sample == bitmap) return;
+        sample = bitmap;
+        texture.setShader(bitmap == null ? null : new BitmapShader(bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP));
+        invalidateSelf();
+    }
+
+    @Override protected void onBoundsChange(Rect bounds) {
+        box.set(bounds);
+        clip.rewind();
+        clip.addRoundRect(box, radius, radius, Path.Direction.CW);
+        if (edge.getShader() != null) {
+            matrix.setScale(box.width(), box.height());
+            matrix.postTranslate(box.left, box.top);
+            edge.getShader().setLocalMatrix(matrix);
+        }
+    }
+
+    @Override public void draw(Canvas canvas) {
+        if (box.isEmpty()) return;
+        if (sample != null && getCallback() instanceof View host) {
+            host.getLocationInWindow(location);
+            View root = host.getRootView();
+            float scale = Math.max(root.getWidth() / (float) sample.getWidth(),
+                    root.getHeight() / (float) sample.getHeight());
+            float x = (root.getWidth() - sample.getWidth() * scale) / 2 - location[0] - box.left;
+            float y = (root.getHeight() - sample.getHeight() * scale) / 2 - location[1] - box.top;
+            boolean drawn = false;
+            if (Build.VERSION.SDK_INT >= 31 && canvas.isHardwareAccelerated() && !rejected) {
+                int saved = canvas.save();
+                try {
+                    canvas.clipPath(clip);
+                    canvas.translate(box.left, box.top);
+                    if (optics == null) optics = new TvOptics(theme.liquid, density);
+                    optics.draw(canvas, sample, getBounds(), radius, scale, x, y);
+                    drawn = true;
+                } catch (IllegalArgumentException | IllegalStateException unavailable) {
+                    android.util.Log.w("RoxTVGlass", "Using layered fallback", unavailable);
+                    rejected = true;
+                } finally {
+                    canvas.restoreToCount(saved);
+                }
             }
-            place(now);
-            image.getShader().setLocalMatrix(place);
-            c.drawRoundRect(box, radius, radius, image);
+            if (!drawn) {
+                matrix.setScale(scale, scale);
+                matrix.postTranslate(x + box.left, y + box.top);
+                texture.getShader().setLocalMatrix(matrix);
+                canvas.drawRoundRect(box, radius, radius, texture);
+            }
         }
-        // darken like the scrim behind the dock, then a light glass wash
-        tint.setColor(0x8C000000);
-        c.drawRoundRect(box, radius, radius, tint);
-        tint.setColor(0x24FFFFFF);
-        c.drawRoundRect(box, radius, radius, tint);
-        float h = edge.getStrokeWidth() / 2f;
-        c.drawRoundRect(box.left + h, box.top + h, box.right - h, box.bottom - h, radius, radius, edge);
+        canvas.drawRoundRect(box, radius, radius, wash);
+        canvas.drawRoundRect(box, radius, radius, edge);
     }
 
-    /** Maps a small blurred screen onto this view: stretched to screen size, shifted to our position. */
-    private void place(Bitmap b) {
-        place.setScale(screenW / (float) b.getWidth(), screenH / (float) b.getHeight());
-        place.postTranslate(-loc[0], -loc[1]);
-    }
+    @Override public void setAlpha(int alpha) { wash.setAlpha(alpha * (tint >>> 24) / 255); invalidateSelf(); }
+    @Override public void setColorFilter(ColorFilter filter) { wash.setColorFilter(filter); invalidateSelf(); }
+    @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
 }
