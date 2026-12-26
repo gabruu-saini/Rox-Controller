@@ -2,6 +2,13 @@
 
 All notable changes to **Rox Controller** are documented here.
 
+## [0.14.0] - 2026-12-27
+### Added, Redesigned & Hardened
+- **Opt-In Diagnostics & Pure-Android Bug Reports (#16):** Added per-action opt-in TV Config Export with redacted JSON preview, private pure-Android `BugReportProvider` (zero AndroidX `FileProvider`) bundling a redacted screenshot and bounded session log, and foreground-only default-OFF Shake-to-Report.
+- **Dual UI — Material 3 & iOS Glass with Frosted/Liquid Finishes (#17):** Added Material 3 (default) and iOS Glass themes with System/Light/Dark modes, Glass-only finish selector (`Liquid` default, `Frosted` native isolated blur, AGSL rim optics), live `More → Advanced → Appearance` controls, and Step 3 live TV + remote preview while keeping top-level `More` strictly 6 rows (`scrollable=false`).
+- **TV Display Sync, Wallpaper Slideshow & Foreground Screensaver (#18):** Added optional `/api/config` display/theme/wallpaper fields synced live from Phone to TV, native fixed-grid TV launcher tiles (removed RecyclerView dependency to keep `android.useAndroidX=false`), procedural & slideshow wallpaper modes (Own / Mixed / Stock), TV quick-settings tray, and lifecycle-aware inactivity screensaver.
+- **Wake-on-Share LocalSend 2.1 Receiver (#19):** Added non-exported foreground LocalSend receiver on TV (`More → Advanced → Receive Files on TV`, `POST /api/localsend/start|stop`), UDP discovery + unencrypted HTTP upload (trusted networks only), explicit TV approve/decline gate, size/storage checks, wallpaper import, idle timeout, and automatic socket release on stop/completion.
+
 ## [0.13.0] - 2026-12-26
 ### Added, Hardened & Polished
 - **Rust `tvd` Direct `/internal/*` Shell Primitives, Teardown Fixes & TV-Only Updater (Sub-PR 1, #11):** Synced `tv-daemon` to `0.13.0`, added typed zero-`sh -c` `/internal/*` endpoints in `tvd` (`TvdClient` bridge with graceful fallback when `tvd` is absent or older), fixed `kill_one`/`hasLocalAdb` ordering, guarded all 42 `MainActivity` executor dispatches against teardown `RejectedExecutionException` races, hardened `ApkUpdateInstaller` (fail-closed checks + cleanup), and added dedicated `TvQuickUpdater` for 1-tap TV Launcher & `tvd` updates.

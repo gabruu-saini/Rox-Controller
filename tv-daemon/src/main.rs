@@ -1073,7 +1073,7 @@ mod tests {
     #[test]
     fn test_ping_json_and_all_internal_routes_blocked_non_loopback_or_bad_secret() {
         let ping = build_ping_json(true, false);
-        assert!(ping.contains("\"version\":\"0.13.0\""));
+        assert!(ping.contains("\"version\":\"0.14.0\""));
         assert!(ping.contains("\"shellOps\":true"));
         assert!(ping.contains("\"inputReady\":true"));
         assert!(ping.contains("\"mouseReady\":false"));
