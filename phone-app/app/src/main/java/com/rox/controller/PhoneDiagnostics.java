@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
 import android.graphics.Typeface;
 import android.hardware.Sensor;
@@ -118,7 +119,7 @@ final class PhoneDiagnostics implements SensorEventListener {
     }
 
     private AlertDialog progress(String text) {
-        AlertDialog dialog = new AlertDialog.Builder(activity).setMessage(text)
+        AlertDialog dialog = RoxTheme.alert(activity).setMessage(text)
                 .setNegativeButton("Cancel", null).create();
         show(dialog);
         return dialog;
@@ -164,7 +165,11 @@ final class PhoneDiagnostics implements SensorEventListener {
             String text = log.report();
             LinearLayout attachments = new LinearLayout(activity);
             attachments.setOrientation(LinearLayout.VERTICAL);
+            UiKit.Colors colors = new UiKit.Colors(activity);
             CheckBox include = new CheckBox(activity);
+            include.setMinHeight(dp(activity, 48));
+            include.setButtonTintList(ColorStateList.valueOf(colors.primary));
+            include.setTextColor(image == null ? colors.onSurfaceMuted : colors.onSurface);
             include.setChecked(false);
             include.setEnabled(image != null);
             include.setText(image == null ? "Screenshot unavailable" : "Include Screenshot (PNG)");
@@ -204,6 +209,7 @@ final class PhoneDiagnostics implements SensorEventListener {
 
     static AlertDialog.Builder preview(Activity activity, String title, String note, String content,
                                        LinearLayout attachments) {
+        UiKit.Colors colors = new UiKit.Colors(activity);
         ScrollView scroll = new ScrollView(activity);
         LinearLayout body = new LinearLayout(activity);
         body.setOrientation(LinearLayout.VERTICAL);
@@ -211,16 +217,21 @@ final class PhoneDiagnostics implements SensorEventListener {
         body.setPadding(pad, pad / 2, pad, pad / 2);
         TextView explanation = new TextView(activity);
         explanation.setText(note);
+        explanation.setTextColor(colors.onSurfaceVariant);
+        explanation.setPadding(0, 0, 0, pad / 2);
         body.addView(explanation);
         if (attachments != null) body.addView(attachments);
         TextView text = new TextView(activity);
         text.setText(content);
         text.setTypeface(Typeface.MONOSPACE);
         text.setTextSize(13);
-        text.setPadding(0, pad / 2, 0, 0);
+        text.setTextColor(colors.onSurface);
+        text.setBackground(UiKit.shape(activity, colors.surfaceContainer, 16));
+        text.setPadding(pad / 2, pad / 2, pad / 2, pad / 2);
         body.addView(text);
         scroll.addView(body);
-        return new AlertDialog.Builder(activity).setTitle(title).setView(scroll).setNegativeButton("Cancel", null);
+        return RoxTheme.alert(activity)
+                .setTitle(title).setView(scroll).setNegativeButton("Cancel", null);
     }
 
     private static int dp(Activity activity, int value) {

@@ -2,7 +2,6 @@ package com.rox.controller;
 
 import android.Manifest;
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.app.Dialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
@@ -341,8 +340,7 @@ public final class MainActivity extends Activity {
     private TextView learnedSubView;
     private LearnedPlaybookStore learnedStore;
     private TextView connIpText;
-    private LinearLayout moreHealthView;
-    private LinearLayout moreAiView;
+
     private TextView moreAiSubView;
     private TextView moreSetupSubView;
     private TextView moreAdvancedSubView;
@@ -378,6 +376,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        setTheme(RoxTheme.fullscreenTheme(this));
         super.onCreate(savedInstanceState);
         colors = new UiKit.Colors(this);
         prefs = getSharedPreferences("tvremote", MODE_PRIVATE);
@@ -419,8 +418,7 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 30) {
             w.setDecorFitsSystemWindows(false);
         }
-        w.setNavigationBarColor(Color.TRANSPARENT);
-        w.setStatusBarColor(Color.TRANSPARENT);
+        RoxTheme.applyBars(w, colors);
 
         setContentView(buildRoot());
         safeNetExec(this::ensureChannelsLoaded);
@@ -571,11 +569,61 @@ public final class MainActivity extends Activity {
 
     // ------------------------------------------------------------ root & insets
 
+    UiKit.Colors palette() { return colors; }
+
+    @Override public void onConfigurationChanged(android.content.res.Configuration config) {
+        super.onConfigurationChanged(config);
+        if (colors.dark != RoxTheme.isDark(this)) applyAppearance();
+    }
+
+    // Replace only the view tree: keep the TV API, pairing session, services and dialog windows.
+    void applyAppearance() {
+        UiKit.Colors next = new UiKit.Colors(this);
+        if (next.dark == colors.dark && next.glass == colors.glass) return;
+        boolean pairing = pairScreen.getVisibility() == View.VISIBLE;
+        CharSequence address = pairIpInput.getText(), status = statusText.getText();
+        boolean offline = statusDot.getCurrentTextColor() == colors.error;
+        CharSequence photos = photosSub.getText(), inputTitle = imeTitle.getText();
+        fullNowCard.pauseAnimations();
+        simpleNowCard.pauseAnimations();
+        colors = next;
+        setTheme(RoxTheme.fullscreenTheme(this));
+        RoxTheme.applyBars(getWindow(), colors);
+        tabButtons.clear();
+        setContentView(buildRoot());
+        if (pairing) {
+            showPairScreen();
+            pairIpInput.setText(address);
+            pairBtn.setEnabled(!pairingBusy);
+        } else {
+            showAppShell();
+            statusText.setText(status);
+            statusDot.setTextColor(offline ? colors.error : colors.green);
+            photosSub.setText(photos);
+            renderInputs();
+            renderApps();
+            renderPhotos();
+            selectTab(currentTab);
+            if (simpleMode) loadNowPlaying();
+            volDragging = false;
+            if (lastVol >= 0) displayVolume(lastVol, lastMuted);
+            if (imeActive && !imeDismissed) {
+                imeBar.setVisibility(View.VISIBLE);
+                imeTitle.setText(inputTitle);
+                suppressKbWatcher = true;
+                if (imeIsPassword) kbInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+                kbInput.setText(kbPrev);
+                kbInput.setSelection(kbPrev.length());
+                suppressKbWatcher = false;
+            }
+        }
+    }
+
     private View buildRoot() {
         FrameLayout rootFrame = new FrameLayout(this);
         LinearLayout column = new LinearLayout(this);
         column.setOrientation(LinearLayout.VERTICAL);
-        column.setBackgroundColor(colors.surface);
+        column.setBackground(RoxTheme.backdrop(colors));
 
         rootHeader = buildHeader();
         column.addView(rootHeader);
@@ -637,7 +685,10 @@ public final class MainActivity extends Activity {
 
         TextView title = new TextView(this);
         title.setText("Living Room TV");
-        title.setTextSize(24);
+        title.setMaxLines(1);
+        title.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        title.setTextSize(19);
+        title.setAutoSizeTextTypeUniformWithConfiguration(14, 21, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
         title.setTextColor(colors.onSurface);
         title.setTypeface(UiKit.sansMedium());
         title.setLetterSpacing(-0.015f);
@@ -668,12 +719,15 @@ public final class MainActivity extends Activity {
         LinearLayout cctvBtn = new LinearLayout(this);
         cctvBtn.setOrientation(LinearLayout.HORIZONTAL);
         cctvBtn.setGravity(Gravity.CENTER_VERTICAL);
-        cctvBtn.setBackground(UiKit.ripple(this, colors.tertiaryContainer, 99, 0x26FFFFFF));
+        cctvBtn.setBackground(UiKit.ripple(this, colors.tertiaryContainer, 99, colors.ripple));
         cctvBtn.setPadding(dp(10), dp(7), dp(11), dp(7));
         quickToggleIconView = new UiKit.IconView(this, quickInputIcon, colors.onTertiaryContainer);
         cctvBtn.addView(quickToggleIconView, new LinearLayout.LayoutParams(dp(16), dp(16)));
         quickToggleLabelView = new TextView(this);
         quickToggleLabelView.setText(quickInputLabel);
+        quickToggleLabelView.setMaxWidth(dp(56));
+        quickToggleLabelView.setSingleLine(true);
+        quickToggleLabelView.setEllipsize(android.text.TextUtils.TruncateAt.END);
         quickToggleLabelView.setTextColor(colors.onTertiaryContainer);
         quickToggleLabelView.setTextSize(12f);
         quickToggleLabelView.setTypeface(UiKit.sansMedium());
@@ -687,27 +741,29 @@ public final class MainActivity extends Activity {
         });
         UiKit.attachExpressivePress(cctvBtn);
         LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(36));
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(48));
         clp.rightMargin = dp(6);
         cctvQuickBtn = cctvBtn;
         header.addView(cctvBtn, clp);
 
         // One-tap AI Voice Assistant button (available from every tab!)
         FrameLayout aiBtn = new FrameLayout(this);
-        aiBtn.setBackground(UiKit.ripple(this, colors.primaryContainer, 18, 0x26FFFFFF));
+        aiBtn.setBackground(UiKit.ripple(this, colors.primaryContainer, 18, colors.ripple));
         aiBtn.addView(new UiKit.IconView(this, UiKit.IconView.MIC, colors.onPrimaryContainer),
                 new FrameLayout.LayoutParams(dp(17), dp(17), Gravity.CENTER));
+        aiBtn.setContentDescription("AI voice assistant");
         aiBtn.setOnClickListener(v -> openAiVoice(true));
         UiKit.attachExpressivePress(aiBtn);
-        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(dp(36), dp(36));
+        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(dp(48), dp(48));
         alp.rightMargin = dp(6);
         aiQuickBtn = aiBtn;
         header.addView(aiBtn, alp);
 
         FrameLayout refreshWrap = new FrameLayout(this);
-        refreshWrap.setBackground(UiKit.ripple(this, colors.surfaceHigh, 18, 0x26FFFFFF));
+        refreshWrap.setBackground(UiKit.ripple(this, colors.surfaceHigh, 18, colors.ripple));
         refreshWrap.addView(new UiKit.IconView(this, UiKit.IconView.REFRESH, colors.onSurfaceVariant),
                 new FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER));
+        refreshWrap.setContentDescription("Refresh");
         refreshWrap.setOnClickListener(v -> {
             UiKit.haptic(this, hapticsEnabled, false);
             loadState();
@@ -719,7 +775,7 @@ public final class MainActivity extends Activity {
             }
         });
         UiKit.attachExpressivePress(refreshWrap);
-        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(dp(36), dp(36));
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(dp(48), dp(48));
         rlp.rightMargin = dp(6);
         refreshBtn = refreshWrap;
         header.addView(refreshWrap, rlp);
@@ -735,7 +791,7 @@ public final class MainActivity extends Activity {
                 openAiVoice(true);
             }
         });
-        LinearLayout.LayoutParams swbLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36));
+        LinearLayout.LayoutParams swbLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48));
         swbLp.rightMargin = dp(6);
         header.addView(simpleWakeBadge, swbLp);
 
@@ -743,14 +799,14 @@ public final class MainActivity extends Activity {
         simpleExitBtn.setTextSize(12.5f);
         simpleExitBtn.setVisibility(View.GONE);
         simpleExitBtn.setOnClickListener(v -> setSimpleMode(false));
-        LinearLayout.LayoutParams seLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36));
+        LinearLayout.LayoutParams seLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48));
         seLp.rightMargin = dp(6);
         header.addView(simpleExitBtn, seLp);
 
         // Hardware-style Power button (tap = sleep/wake toggle, long-press = confirm restart)
         FrameLayout powerWrap = new FrameLayout(this);
         powerWrap.setContentDescription("Power (long-press to restart TV)");
-        powerWrap.setBackground(UiKit.ripple(this, colors.errorContainer, 18, 0x33FFFFFF));
+        powerWrap.setBackground(UiKit.ripple(this, colors.errorContainer, 18, colors.ripple));
         powerWrap.addView(new UiKit.IconView(this, UiKit.IconView.POWER, colors.error),
                 new FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER));
         powerWrap.setOnClickListener(v -> {
@@ -770,7 +826,7 @@ public final class MainActivity extends Activity {
         powerWrap.setOnLongClickListener(v -> {
             UiKit.haptic(this, hapticsEnabled, true);
             UiKit.jellyPop(powerWrap, 0.78f, 0.78f, 360);
-            new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            RoxTheme.alert(MainActivity.this)
                     .setTitle("Restart TV?")
                     .setMessage("Long press detected — reboot the Living Room TV now?")
                     .setNegativeButton("Cancel", null)
@@ -780,7 +836,7 @@ public final class MainActivity extends Activity {
         });
         UiKit.attachExpressivePress(powerWrap);
         powerQuickBtn = powerWrap;
-        header.addView(powerWrap, new LinearLayout.LayoutParams(dp(36), dp(36)));
+        header.addView(powerWrap, new LinearLayout.LayoutParams(dp(48), dp(48)));
         return header;
     }
 
@@ -924,7 +980,7 @@ public final class MainActivity extends Activity {
             LinearLayout btn = new LinearLayout(this);
             btn.setOrientation(LinearLayout.HORIZONTAL);
             btn.setGravity(Gravity.CENTER);
-            btn.setBackground(UiKit.ripple(this, bg, 22, 0x26FFFFFF));
+            btn.setBackground(UiKit.ripple(this, bg, 22, colors.ripple));
             btn.setPadding(dp(12), dp(14), dp(12), dp(14));
             if (isCctv) {
                 simpleQuickIconView = new UiKit.IconView(this, quickInputIcon, fg);
@@ -1059,7 +1115,7 @@ public final class MainActivity extends Activity {
                 this::setPadMode
         );
         LinearLayout.LayoutParams segLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(42));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(48));
         segLp.bottomMargin = dp(10);
         root.addView(remoteSeg, segLp);
 
@@ -1095,10 +1151,10 @@ public final class MainActivity extends Activity {
             UiKit.haptic(this, hapticsEnabled, true);
             queueMouseClick(2);
         });
-        LinearLayout.LayoutParams lcbLp = new LinearLayout.LayoutParams(0, dp(42), 1.15f);
+        LinearLayout.LayoutParams lcbLp = new LinearLayout.LayoutParams(0, dp(48), 1.15f);
         lcbLp.rightMargin = dp(8);
         mouseBtns.addView(leftBtn, lcbLp);
-        mouseBtns.addView(rightBtn, new LinearLayout.LayoutParams(0, dp(42), 1f));
+        mouseBtns.addView(rightBtn, new LinearLayout.LayoutParams(0, dp(48), 1f));
         LinearLayout.LayoutParams mbRowLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         mbRowLp.topMargin = dp(8);
@@ -1134,17 +1190,19 @@ public final class MainActivity extends Activity {
         volRow.setOrientation(LinearLayout.HORIZONTAL);
         volRow.setGravity(Gravity.CENTER_VERTICAL);
         volRow.setBackground(UiKit.shape(this, colors.surfaceContainer, 99));
-        volRow.setPadding(dp(6), dp(4), dp(12), dp(4));
+        volRow.setPadding(dp(4), dp(4), dp(12), dp(4));
 
         volMuteBtn = new FrameLayout(this);
-        volMuteBtn.setBackground(UiKit.ripple(this, colors.surfaceHigh, 19, 0x26FFFFFF));
+        volMuteBtn.setBackground(UiKit.ripple(this, colors.surfaceHigh, 19, colors.ripple));
         volMuteIcon = new UiKit.IconView(this, UiKit.IconView.VOLUP, colors.onSurface);
         volMuteBtn.addView(volMuteIcon, new FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER));
+        volMuteBtn.setContentDescription("Mute or unmute");
         volMuteBtn.setOnClickListener(v -> pressKey("mute", true));
         UiKit.attachExpressivePress(volMuteBtn);
-        volRow.addView(volMuteBtn, new LinearLayout.LayoutParams(dp(38), dp(38)));
+        volRow.addView(volMuteBtn, new LinearLayout.LayoutParams(dp(48), dp(48)));
 
         volSeek = new SeekBar(this);
+        volSeek.setContentDescription("TV volume");
         volSeek.setMax(volMax);
         volSeek.setSplitTrack(false);
         styleM3SeekBar(volSeek);
@@ -1166,7 +1224,7 @@ public final class MainActivity extends Activity {
                 UiKit.haptic(MainActivity.this, hapticsEnabled, false);
             }
         });
-        volRow.addView(volSeek, new LinearLayout.LayoutParams(0, dp(40), 1f));
+        volRow.addView(volSeek, new LinearLayout.LayoutParams(0, dp(48), 1f));
 
         volValText = new TextView(this);
         volValText.setText("—");
@@ -1177,7 +1235,7 @@ public final class MainActivity extends Activity {
         volRow.addView(volValText, new LinearLayout.LayoutParams(dp(26), ViewGroup.LayoutParams.WRAP_CONTENT));
 
         LinearLayout.LayoutParams vsLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(48));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(56));
         vsLp.topMargin = dp(8);
         root.addView(volRow, vsLp);
 
@@ -1188,12 +1246,12 @@ public final class MainActivity extends Activity {
         mediaGroup.setPadding(dp(4), dp(4), dp(4), dp(4));
         mediaGroup.addView(groupIcon(UiKit.IconView.REW, colors.onSurface, () -> pressKey("rewind", false)), weightLp(1f));
         View pp = groupIcon(UiKit.IconView.PLAYPAUSE, colors.onSecondaryContainer, () -> pressKey("playpause", true));
-        pp.setBackground(UiKit.ripple(this, colors.secondaryContainer, 99, 0x26FFFFFF));
+        pp.setBackground(UiKit.ripple(this, colors.secondaryContainer, 99, colors.ripple));
         mediaGroup.addView(pp, weightLp(1.35f));
         mediaGroup.addView(groupIcon(UiKit.IconView.FWD, colors.onSurface, () -> pressKey("forward", false)), weightLp(1f));
 
         LinearLayout.LayoutParams mrLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(48));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(56));
         mrLp.topMargin = dp(10);
         root.addView(mediaGroup, mrLp);
 
@@ -1220,7 +1278,7 @@ public final class MainActivity extends Activity {
         head.addView(imeTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         FrameLayout closeBtn = new FrameLayout(this);
-        closeBtn.setBackground(UiKit.ripple(this, colors.surfaceHighest, 15, 0x26FFFFFF));
+        closeBtn.setBackground(UiKit.ripple(this, colors.surfaceHighest, 15, colors.ripple));
         closeBtn.addView(new UiKit.IconView(this, UiKit.IconView.CLOSE, colors.onSurfaceVariant),
                 new FrameLayout.LayoutParams(dp(14), dp(14), Gravity.CENTER));
         closeBtn.setOnClickListener(v -> {
@@ -1229,7 +1287,7 @@ public final class MainActivity extends Activity {
             imeBar.setVisibility(View.GONE);
             applyBottomInsets();
         });
-        head.addView(closeBtn, new LinearLayout.LayoutParams(dp(30), dp(30)));
+        head.addView(closeBtn, new LinearLayout.LayoutParams(dp(48), dp(48)));
         bar.addView(head);
 
         // Prominent 2-choice row: Speak (Voice-to-Text) | Type (Open Keyboard)
@@ -1239,7 +1297,7 @@ public final class MainActivity extends Activity {
         LinearLayout speakBtn = new LinearLayout(this);
         speakBtn.setOrientation(LinearLayout.HORIZONTAL);
         speakBtn.setGravity(Gravity.CENTER);
-        speakBtn.setBackground(UiKit.ripple(this, colors.primaryContainer, 99, 0x26FFFFFF));
+        speakBtn.setBackground(UiKit.ripple(this, colors.primaryContainer, 99, colors.ripple));
         speakBtn.addView(new UiKit.IconView(this, UiKit.IconView.MIC, colors.onPrimaryContainer),
                 new LinearLayout.LayoutParams(dp(19), dp(19)));
         imeSpeakBtn = new TextView(this);
@@ -1255,7 +1313,7 @@ public final class MainActivity extends Activity {
         LinearLayout typeBtn = new LinearLayout(this);
         typeBtn.setOrientation(LinearLayout.HORIZONTAL);
         typeBtn.setGravity(Gravity.CENTER);
-        typeBtn.setBackground(UiKit.ripple(this, colors.secondaryContainer, 99, 0x26FFFFFF));
+        typeBtn.setBackground(UiKit.ripple(this, colors.secondaryContainer, 99, colors.ripple));
         typeBtn.addView(new UiKit.IconView(this, UiKit.IconView.KEYBOARD, colors.onSecondaryContainer),
                 new LinearLayout.LayoutParams(dp(19), dp(19)));
         TextView typeLbl = new TextView(this);
@@ -1315,10 +1373,10 @@ public final class MainActivity extends Activity {
             }
             return false;
         });
-        kbRow.addView(kbInput, new LinearLayout.LayoutParams(0, dp(46), 1f));
+        kbRow.addView(kbInput, new LinearLayout.LayoutParams(0, dp(48), 1f));
 
         FrameLayout delBtn = new FrameLayout(this);
-        delBtn.setBackground(UiKit.ripple(this, colors.surfaceLow, 23, 0x26FFFFFF));
+        delBtn.setBackground(UiKit.ripple(this, colors.surfaceLow, 23, colors.ripple));
         delBtn.addView(new UiKit.IconView(this, UiKit.IconView.DEL, colors.onSurfaceVariant),
                 new FrameLayout.LayoutParams(dp(19), dp(19), Gravity.CENTER));
         delBtn.setOnClickListener(v -> {
@@ -1333,17 +1391,17 @@ public final class MainActivity extends Activity {
             }
         });
         UiKit.attachExpressivePress(delBtn);
-        LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(dp(46), dp(46));
+        LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(dp(48), dp(48));
         dLp.leftMargin = dp(8);
         kbRow.addView(delBtn, dLp);
 
         FrameLayout goBtn = new FrameLayout(this);
-        goBtn.setBackground(UiKit.ripple(this, colors.primary, 23, 0x26FFFFFF));
+        goBtn.setBackground(UiKit.ripple(this, colors.primary, 23, colors.ripple));
         goBtn.addView(new UiKit.IconView(this, UiKit.IconView.SEND, colors.onPrimary),
                 new FrameLayout.LayoutParams(dp(19), dp(19), Gravity.CENTER));
         goBtn.setOnClickListener(v -> submitImeEnter());
         UiKit.attachExpressivePress(goBtn);
-        LinearLayout.LayoutParams gLp = new LinearLayout.LayoutParams(dp(46), dp(46));
+        LinearLayout.LayoutParams gLp = new LinearLayout.LayoutParams(dp(48), dp(48));
         gLp.leftMargin = dp(8);
         kbRow.addView(goBtn, gLp);
 
@@ -1373,7 +1431,8 @@ public final class MainActivity extends Activity {
         LinearLayout chBtn = new LinearLayout(this);
         chBtn.setOrientation(LinearLayout.HORIZONTAL);
         chBtn.setGravity(Gravity.CENTER_VERTICAL);
-        chBtn.setBackground(UiKit.ripple(this, colors.secondaryContainer, 99, 0x26FFFFFF));
+        chBtn.setBackground(UiKit.ripple(this, colors.secondaryContainer, 99, colors.ripple));
+        chBtn.setMinimumHeight(dp(48));
         chBtn.setPadding(dp(13), dp(9), dp(14), dp(9));
         chBtn.addView(new UiKit.IconView(this, UiKit.IconView.LIST, colors.onSecondaryContainer),
                 new LinearLayout.LayoutParams(dp(16), dp(16)));
@@ -1408,7 +1467,7 @@ public final class MainActivity extends Activity {
                 3f,
                 idx -> setFastwaySubMode(isSimple, idx == 1)
         );
-        fwHeader.addView(fwSeg, new LinearLayout.LayoutParams(dp(isSimple ? 132 : 122), dp(34)));
+        fwHeader.addView(fwSeg, new LinearLayout.LayoutParams(dp(isSimple ? 132 : 122), dp(48)));
         slot.addView(fwHeader, fhLp);
 
         FrameLayout swapArea = new FrameLayout(this);
@@ -1477,7 +1536,7 @@ public final class MainActivity extends Activity {
                 View btn;
                 if ("del".equals(code)) {
                     FrameLayout f = new FrameLayout(this);
-                    f.setBackground(UiKit.ripple(this, colors.surfaceLow, 22, 0x26FFFFFF));
+                    f.setBackground(UiKit.ripple(this, colors.surfaceLow, 22, colors.ripple));
                     f.addView(new UiKit.IconView(this, UiKit.IconView.DEL, colors.onSurfaceVariant),
                             new FrameLayout.LayoutParams(dp(isSimple ? 24 : 22), dp(isSimple ? 24 : 22), Gravity.CENTER));
                     f.setOnClickListener(v -> {
@@ -1492,7 +1551,7 @@ public final class MainActivity extends Activity {
                     btn = f;
                 } else if ("ok".equals(code)) {
                     TextView tv = pillButton("OK", colors.primaryContainer, colors.onPrimaryContainer, 8, 8);
-                    tv.setBackground(UiKit.ripple(this, colors.primaryContainer, 22, 0x26FFFFFF));
+                    tv.setBackground(UiKit.ripple(this, colors.primaryContainer, 22, colors.ripple));
                     tv.setTextSize(isSimple ? 19f : 17.5f);
                     tv.setTypeface(UiKit.sansBold());
                     tv.setGravity(Gravity.CENTER);
@@ -1506,7 +1565,7 @@ public final class MainActivity extends Activity {
                     btn = tv;
                 } else {
                     TextView tv = pillButton(code, colors.surfaceHigh, colors.onSurface, 8, 8);
-                    tv.setBackground(UiKit.ripple(this, colors.surfaceHigh, 22, 0x26FFFFFF));
+                    tv.setBackground(UiKit.ripple(this, colors.surfaceHigh, 22, colors.ripple));
                     tv.setTextSize(isSimple ? 24f : 22f);
                     tv.setTypeface(UiKit.sansBold());
                     tv.setGravity(Gravity.CENTER);
@@ -1674,8 +1733,10 @@ public final class MainActivity extends Activity {
 
     private View groupIcon(String icon, int tint, Runnable action) {
         FrameLayout f = new FrameLayout(this);
-        f.setBackground(UiKit.ripple(this, Color.TRANSPARENT, 99, 0x26FFFFFF));
+        f.setBackground(UiKit.ripple(this, Color.TRANSPARENT, 99, colors.ripple));
         f.addView(new UiKit.IconView(this, icon, tint), new FrameLayout.LayoutParams(dp(21), dp(21), Gravity.CENTER));
+        f.setContentDescription(icon.equals(UiKit.IconView.REW) ? "Rewind" :
+                icon.equals(UiKit.IconView.FWD) ? "Fast forward" : "Play or pause");
         f.setOnClickListener(v -> action.run());
         UiKit.attachExpressivePress(f);
         return f;
@@ -1685,7 +1746,7 @@ public final class MainActivity extends Activity {
         LinearLayout btn = new LinearLayout(this);
         btn.setOrientation(LinearLayout.HORIZONTAL);
         btn.setGravity(Gravity.CENTER);
-        btn.setBackground(UiKit.ripple(this, bg, radiusDp, 0x26FFFFFF));
+        btn.setBackground(UiKit.ripple(this, bg, radiusDp, colors.ripple));
         btn.addView(new UiKit.IconView(this, icon, fg), new LinearLayout.LayoutParams(dp(19), dp(19)));
         TextView tv = new TextView(this);
         tv.setText(label);
@@ -1796,10 +1857,7 @@ public final class MainActivity extends Activity {
     }
 
     private ScrollView buildMoreTab() {
-        // Detached reusable sheets hosted inside MoreAdvancedSheet (keeps More zero-scroll with zero lost features).
-        moreHealthView = buildHealthSheetContent();
-        moreAiView = buildAiSheetContent();
-
+        // Hosted sheets build on open so an appearance change never redirects their callbacks.
         ScrollView sv = new ScrollView(this);
         sv.setFillViewport(false);
         LinearLayout box = new LinearLayout(this);
@@ -1821,11 +1879,11 @@ public final class MainActivity extends Activity {
                 () -> MoreAdvancedSheet.showHostedView(
                         this, colors, "AI Voice Assistant",
                         "Provider, keys, wake word & spoken replies",
-                        moreAiView, this::refreshAiSettingsUi));
+                        buildAiSheetContent(), this::refreshAiSettingsUi));
         moreAiSubView = (TextView) ((LinearLayout) aiRow.getChildAt(0)).getChildAt(1);
         LinearLayout.LayoutParams r2 = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        r2.topMargin = dp(2);
+        r2.topMargin = dp(colors.glass ? 8 : 2);
         box.addView(aiRow, r2);
 
         LinearLayout wallRow = MoreAdvancedSheet.buildCompactMoreRow(
@@ -1835,12 +1893,12 @@ public final class MainActivity extends Activity {
                 () -> selectTab(TAB_PHOTOS));
         LinearLayout.LayoutParams r3 = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        r3.topMargin = dp(2);
+        r3.topMargin = dp(colors.glass ? 8 : 2);
         box.addView(wallRow, r3);
 
         LinearLayout setupRow = MoreAdvancedSheet.buildCompactMoreRow(
                 this, colors,
-                "Setup & Pairing", "Living Room TV · " + api.getHost() + ":" + TvApi.PORT,
+                "Setup & Pairing", "Connection, quick input & simple mode",
                 "Open", colors.surfaceHigh, colors.onSurface, 6, 6,
                 () -> MoreAdvancedSheet.showSetupPairing(this, colors, new MoreAdvancedSheet.SetupPairingCallbacks() {
                     @Override public String connectionSummary() { return "Living Room TV · " + api.getHost() + ":" + TvApi.PORT; }
@@ -1861,7 +1919,7 @@ public final class MainActivity extends Activity {
                         if (on) UiKit.haptic(MainActivity.this, true, true);
                     }
                     @Override public void unpair() {
-                        new AlertDialog.Builder(MainActivity.this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                        RoxTheme.alert(MainActivity.this)
                                 .setTitle("Unpair this phone?")
                                 .setMessage("You'll need to approve pairing on the TV again next time.")
                                 .setNegativeButton("Cancel", null)
@@ -1872,7 +1930,7 @@ public final class MainActivity extends Activity {
         moreSetupSubView = (TextView) ((LinearLayout) setupRow.getChildAt(0)).getChildAt(1);
         LinearLayout.LayoutParams r4 = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        r4.topMargin = dp(2);
+        r4.topMargin = dp(colors.glass ? 8 : 2);
         box.addView(setupRow, r4);
 
         LinearLayout updRow = MoreAdvancedSheet.buildCompactMoreRow(
@@ -1882,12 +1940,12 @@ public final class MainActivity extends Activity {
                 () -> checkForAppUpdates(true));
         LinearLayout.LayoutParams r5 = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        r5.topMargin = dp(2);
+        r5.topMargin = dp(colors.glass ? 8 : 2);
         box.addView(updRow, r5);
 
         LinearLayout advRow = MoreAdvancedSheet.buildCompactMoreRow(
                 this, colors,
-                "Advanced ▸", "Bloatware scanner, shortcuts, undo & health",
+                "Advanced ▸", "Appearance, shortcuts, health & diagnostics",
                 "Open", colors.primaryContainer, colors.onPrimaryContainer, 6, 22,
                 () -> MoreAdvancedSheet.showAdvanced(this, colors, diagnostics, new MoreAdvancedSheet.AdvancedCallbacks() {
                     @Override public int learnedCount() { return learnedStore == null ? 0 : learnedStore.entryCount(); }
@@ -1917,7 +1975,7 @@ public final class MainActivity extends Activity {
                         MoreAdvancedSheet.showHostedView(
                                 MainActivity.this, colors, "TV Health & Quick Fixes",
                                 "RAM, storage, running apps & quick maintenance",
-                                moreHealthView, MainActivity.this::loadHealth);
+                                buildHealthSheetContent(), MainActivity.this::loadHealth);
                     }
                     @Override public void openAbout() { openAboutSheet(); }
                 }));
@@ -1925,7 +1983,7 @@ public final class MainActivity extends Activity {
         moreAdvancedBadgeView = (TextView) advRow.getChildAt(1);
         LinearLayout.LayoutParams r6 = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        r6.topMargin = dp(2);
+        r6.topMargin = dp(colors.glass ? 8 : 2);
         box.addView(advRow, r6);
 
         // Lightweight reference views kept for existing callbacks without cluttering More.
@@ -2048,7 +2106,7 @@ public final class MainActivity extends Activity {
         restartBtn.setOnClickListener(v -> applyHealthFix("restart_launcher", null, "Restarting TV Home…"));
         TextView rebootBtn = pillButton("Reboot TV", colors.errorContainer, colors.error, 12, 11);
         rebootBtn.setGravity(Gravity.CENTER);
-        rebootBtn.setOnClickListener(v -> new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        rebootBtn.setOnClickListener(v -> RoxTheme.alert(MainActivity.this)
                 .setTitle("Reboot the TV?")
                 .setMessage("The TV will restart and reconnect in about a minute.")
                 .setNegativeButton("Cancel", null)
@@ -2102,7 +2160,7 @@ public final class MainActivity extends Activity {
         aiProviderBtn = pillButton("", colors.surfaceHigh, colors.onSurface, 14, 10);
         aiProviderBtn.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
         aiProviderBtn.setOnClickListener(v -> showAiProviderDialog());
-        LinearLayout.LayoutParams pvLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42));
+        LinearLayout.LayoutParams pvLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48));
         pvLp.topMargin = dp(10);
         aiCard.addView(aiProviderBtn, pvLp);
 
@@ -2115,7 +2173,7 @@ public final class MainActivity extends Activity {
         aiLocalUrlInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         aiLocalUrlInput.setBackground(UiKit.outlined(this, colors.surfaceContainer, 99, colors.outlineVariant, 1));
         aiLocalUrlInput.setPadding(dp(14), dp(9), dp(14), dp(9));
-        LinearLayout.LayoutParams luLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42));
+        LinearLayout.LayoutParams luLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48));
         luLp.topMargin = dp(8);
         aiCard.addView(aiLocalUrlInput, luLp);
 
@@ -2126,7 +2184,7 @@ public final class MainActivity extends Activity {
         aiModelInput.setSingleLine(true);
         aiModelInput.setBackground(UiKit.outlined(this, colors.surfaceContainer, 99, colors.outlineVariant, 1));
         aiModelInput.setPadding(dp(14), dp(9), dp(14), dp(9));
-        LinearLayout.LayoutParams mmLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42));
+        LinearLayout.LayoutParams mmLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48));
         mmLp.topMargin = dp(8);
         aiCard.addView(aiModelInput, mmLp);
 
@@ -2141,7 +2199,7 @@ public final class MainActivity extends Activity {
         aiKeyInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         aiKeyInput.setBackground(UiKit.outlined(this, colors.surfaceContainer, 99, colors.outlineVariant, 1));
         aiKeyInput.setPadding(dp(14), dp(9), dp(14), dp(9));
-        keyRow.addView(aiKeyInput, new LinearLayout.LayoutParams(0, dp(42), 1f));
+        keyRow.addView(aiKeyInput, new LinearLayout.LayoutParams(0, dp(48), 1f));
 
         TextView saveKey = pillButton("Save", colors.primary, colors.onPrimary, 14, 9);
         saveKey.setGravity(Gravity.CENTER);
@@ -2173,7 +2231,7 @@ public final class MainActivity extends Activity {
                     ? (meta.label + " settings saved (existing key kept)")
                     : (meta.label + " settings saved"));
         });
-        LinearLayout.LayoutParams skLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(42));
+        LinearLayout.LayoutParams skLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48));
         skLp.leftMargin = dp(8);
         keyRow.addView(saveKey, skLp);
         aiCard.addView(keyRow);
@@ -2185,12 +2243,12 @@ public final class MainActivity extends Activity {
         aiTestKeyBtn = pillButton("Test Key", colors.surfaceHigh, colors.onSurface, 13, 8);
         aiTestKeyBtn.setGravity(Gravity.CENTER);
         aiTestKeyBtn.setOnClickListener(v -> runAiKeyTest());
-        aiKeyActionRow.addView(aiTestKeyBtn, new LinearLayout.LayoutParams(0, dp(38), 1f));
+        aiKeyActionRow.addView(aiTestKeyBtn, new LinearLayout.LayoutParams(0, dp(48), 1f));
 
         aiClearKeyBtn = pillButton("Clear Key", colors.errorContainer, colors.error, 13, 8);
         aiClearKeyBtn.setGravity(Gravity.CENTER);
         aiClearKeyBtn.setOnClickListener(v -> confirmClearAiKey());
-        LinearLayout.LayoutParams ckLp = new LinearLayout.LayoutParams(0, dp(38), 1f);
+        LinearLayout.LayoutParams ckLp = new LinearLayout.LayoutParams(0, dp(48), 1f);
         ckLp.leftMargin = dp(8);
         aiKeyActionRow.addView(aiClearKeyBtn, ckLp);
         aiCard.addView(aiKeyActionRow);
@@ -2232,6 +2290,7 @@ public final class MainActivity extends Activity {
         wsBox.addView(wsDesc);
         wakeSimpleCard.addView(wsBox, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         Switch wsSw = new Switch(this);
+        RoxTheme.styleSwitch(wsSw);
         wsSw.setChecked(wakeEnabledSimple);
         wsSw.setOnCheckedChangeListener((b, c) -> {
             wakeEnabledSimple = c;
@@ -2265,6 +2324,7 @@ public final class MainActivity extends Activity {
         wfBox.addView(wfDesc);
         wakeCard.addView(wfBox, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         Switch wfSw = new Switch(this);
+        RoxTheme.styleSwitch(wfSw);
         wfSw.setChecked(wakeEnabledFull);
         wfSw.setOnCheckedChangeListener((b, c) -> {
             wakeEnabledFull = c;
@@ -2290,6 +2350,7 @@ public final class MainActivity extends Activity {
         ttsLbl.setTypeface(UiKit.sansMedium());
         ttsCard.addView(ttsLbl, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         Switch ttsSw = new Switch(this);
+        RoxTheme.styleSwitch(ttsSw);
         ttsSw.setChecked(aiTtsEnabled);
         ttsSw.setOnCheckedChangeListener((b, c) -> {
             aiTtsEnabled = c;
@@ -2312,7 +2373,7 @@ public final class MainActivity extends Activity {
                     : "Instant offline mode · wake & TTS");
         }
         if (moreSetupSubView != null) {
-            moreSetupSubView.setText("Living Room TV · " + api.getHost() + ":" + TvApi.PORT);
+            moreSetupSubView.setText("Connection, quick input & simple mode");
         }
         boolean apkOut = AppUpdateChecker.isTvOutdated(connectedTvVersion, bundledTvVersion);
         boolean tvdOut = AppUpdateChecker.isTvdOutdated(connectedTvdVersion, bundledTvdVersion);
@@ -2323,13 +2384,13 @@ public final class MainActivity extends Activity {
                         ? ("TV update v" + bundledTvVersion + " ready · scanner & undo")
                         : ("Daemon update v" + bundledTvdVersion + " ready · scanner & undo"));
             } else {
-                moreAdvancedSubView.setText("Bloatware scanner, shortcuts, undo & health");
+                moreAdvancedSubView.setText("Appearance, shortcuts, health & diagnostics");
             }
         }
         if (moreAdvancedBadgeView != null) {
             moreAdvancedBadgeView.setText(upd ? "Update" : "Open");
             moreAdvancedBadgeView.setBackground(UiKit.ripple(this,
-                    upd ? colors.primary : colors.primaryContainer, 99, 0x22FFFFFF));
+                    upd ? colors.primary : colors.primaryContainer, 99, colors.ripple));
             moreAdvancedBadgeView.setTextColor(upd ? colors.onPrimary : colors.onPrimaryContainer);
         }
     }
@@ -2339,7 +2400,7 @@ public final class MainActivity extends Activity {
     private LinearLayout buildNavigationBar() {
         LinearLayout container = new LinearLayout(this);
         container.setOrientation(LinearLayout.VERTICAL);
-        container.setBackgroundColor(colors.surfaceLow);
+        if (!colors.glass) container.setBackgroundColor(colors.surfaceLow);
 
         navBarRow = new LinearLayout(this);
         navBarRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -2351,8 +2412,14 @@ public final class MainActivity extends Activity {
         addTab(row, TAB_PHOTOS, UiKit.IconView.PHOTOS, "Photos");
         addTab(row, TAB_MORE, UiKit.IconView.MORE, "More");
 
-        container.addView(row, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(76)));
+        LinearLayout.LayoutParams nav = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(76));
+        if (colors.glass) {
+            nav.setMargins(dp(14), dp(6), dp(14), dp(8));
+            row.setBackground(UiKit.shape(this, colors.surfaceContainer, 99));
+            row.setElevation(dp(3));
+        }
+        container.addView(row, nav);
         return container;
     }
 
@@ -2406,8 +2473,9 @@ public final class MainActivity extends Activity {
 
         for (TabButton tb : tabButtons) {
             boolean on = tb.id.equals(tab);
-            tb.pill.setBackground(on ? UiKit.shape(this, colors.secondaryContainer, 16) : null);
-            tb.icon.setTint(on ? colors.onSecondaryContainer : colors.onSurfaceVariant);
+            tb.pill.setBackground(on ? UiKit.shape(this, colors.glass ? colors.primary : colors.secondaryContainer, 99) : null);
+            tb.icon.setTint(on ? (colors.glass ? colors.onPrimary : colors.onSecondaryContainer) : colors.onSurfaceVariant);
+            tb.label.setSelected(on);
             tb.label.setTextColor(on ? colors.onSurface : colors.onSurfaceVariant);
             if (on && changed) {
                 UiKit.jellyPop(tb.pill, 0.58f, 0.82f, 400);
@@ -2548,7 +2616,7 @@ public final class MainActivity extends Activity {
         et.setText(api.getHost());
         et.setSingleLine(true);
         et.setPadding(dp(18), dp(14), dp(18), dp(14));
-        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        RoxTheme.alert(MainActivity.this)
                 .setTitle("TV IP Address")
                 .setView(et)
                 .setNegativeButton("Cancel", null)
@@ -2694,14 +2762,15 @@ public final class MainActivity extends Activity {
 
     private void showQuickToggleDialog() {
         UiKit.haptic(this, hapticsEnabled, false);
-        Dialog d = new Dialog(this, android.R.style.Theme_DeviceDefault_NoActionBar);
+        Dialog d = new Dialog(this, RoxTheme.fullscreenTheme(this));
+        RoxTheme.applyBars(d.getWindow(), colors);
         Window w = d.getWindow();
         if (w != null) {
             w.setBackgroundDrawableResource(android.R.color.transparent);
             w.setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT);
         }
         FrameLayout scrim = new FrameLayout(this);
-        scrim.setBackgroundColor(0xA6000000);
+        scrim.setBackgroundColor(colors.scrim);
         scrim.setPadding(dp(12), dp(12), dp(12), Math.max(dp(20), lastInsetBottom + dp(10)));
         scrim.setOnClickListener(v -> d.dismiss());
 
@@ -2792,7 +2861,7 @@ public final class MainActivity extends Activity {
         Runnable restyleInputs = () -> {
             for (TextView tv : inChips) {
                 boolean active = tv.getText().toString().equals(selInput[0]);
-                tv.setBackground(UiKit.ripple(this, active ? colors.primaryContainer : colors.surfaceHigh, 99, 0x26FFFFFF));
+                tv.setBackground(UiKit.ripple(this, active ? colors.primaryContainer : colors.surfaceHigh, 99, colors.ripple));
                 tv.setTextColor(active ? colors.onPrimaryContainer : colors.onSurface);
             }
         };
@@ -2832,7 +2901,7 @@ public final class MainActivity extends Activity {
         Runnable restyleIcons = () -> {
             for (int i = 0; i < iconIds.length; i++) {
                 boolean active = iconIds[i].equals(selIcon[0]);
-                icCards.get(i).setBackground(UiKit.ripple(this, active ? colors.primaryContainer : colors.surfaceContainer, 16, 0x26FFFFFF));
+                icCards.get(i).setBackground(UiKit.ripple(this, active ? colors.primaryContainer : colors.surfaceContainer, 16, colors.ripple));
                 icViews.get(i).setTint(active ? colors.onPrimaryContainer : colors.onSurfaceVariant);
                 icLabels.get(i).setTextColor(active ? colors.onPrimaryContainer : colors.onSurfaceVariant);
             }
@@ -2931,11 +3000,11 @@ public final class MainActivity extends Activity {
                 }
                 if (!r.isOk()) {
                     statusDot.setTextColor(colors.error);
-                    statusText.setText("Offline · " + api.getHost());
+                    statusText.setText("Offline");
                     return;
                 }
                 statusDot.setTextColor(colors.green);
-                statusText.setText("Connected · " + api.getHost());
+                statusText.setText("Connected");
                 cachedApps = r.json.optJSONArray("apps") != null ? r.json.optJSONArray("apps") : new JSONArray();
                 cachedInputs = r.json.optJSONArray("inputs") != null ? r.json.optJSONArray("inputs") : new JSONArray();
                 cachedPhotos = r.json.optJSONArray("photos") != null ? r.json.optJSONArray("photos") : new JSONArray();
@@ -2977,7 +3046,8 @@ public final class MainActivity extends Activity {
             chip.setGravity(Gravity.CENTER_VERTICAL);
             int bg = isCctv ? colors.tertiaryContainer : (conn ? colors.primaryContainer : colors.surfaceContainer);
             int fg = isCctv ? colors.onTertiaryContainer : (conn ? colors.onPrimaryContainer : colors.onSurfaceVariant);
-            chip.setBackground(UiKit.ripple(this, bg, 14, 0x26FFFFFF));
+            chip.setBackground(UiKit.ripple(this, bg, 14, colors.ripple));
+            chip.setMinimumHeight(dp(48));
             chip.setPadding(dp(14), dp(10), dp(15), dp(10));
             if (isCctv) {
                 UiKit.IconView cam = new UiKit.IconView(this, UiKit.IconView.CCTV, fg);
@@ -3006,8 +3076,19 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private TextView emptyMessage(String message) {
+        TextView label = new TextView(this);
+        label.setText(message);
+        label.setTextColor(colors.onSurfaceVariant);
+        label.setTextSize(14);
+        label.setPadding(dp(16), dp(18), dp(16), dp(18));
+        label.setBackground(UiKit.shape(this, colors.surfaceContainer, 16));
+        return label;
+    }
+
     private void renderApps() {
         appsGrid.removeAllViews();
+        if (cachedApps.length() == 0) appsGrid.addView(emptyMessage("No TV apps to show."));
         int screenW = getResources().getDisplayMetrics().widthPixels;
         int colW = (screenW - dp(16 * 2 + 12)) / 2;
         int bannerH = Math.round(colW * 9f / 16f);
@@ -3020,7 +3101,7 @@ public final class MainActivity extends Activity {
 
             LinearLayout card = new LinearLayout(this);
             card.setOrientation(LinearLayout.VERTICAL);
-            card.setBackground(UiKit.ripple(this, colors.surfaceContainer, 20, 0x26FFFFFF));
+            card.setBackground(UiKit.ripple(this, colors.surfaceContainer, 20, colors.ripple));
             card.setClipToOutline(true);
 
             ImageView img = new ImageView(this);
@@ -3080,6 +3161,7 @@ public final class MainActivity extends Activity {
 
     private void renderPhotos() {
         photosGrid.removeAllViews();
+        if (cachedPhotos.length() == 0) photosGrid.addView(emptyMessage("No photos yet. Add a TV wallpaper above."));
         int screenW = getResources().getDisplayMetrics().widthPixels;
         int cellW = (screenW - dp(16 * 2 + 12)) / 3;
         int cellH = Math.round(cellW * 9f / 16f);
@@ -3359,7 +3441,8 @@ public final class MainActivity extends Activity {
      */
     private void showSimpleChannelListDialog() {
         ensureChannelsLoaded();
-        Dialog d = new Dialog(this, android.R.style.Theme_DeviceDefault_NoActionBar);
+        Dialog d = new Dialog(this, RoxTheme.fullscreenTheme(this));
+        RoxTheme.applyBars(d.getWindow(), colors);
         Window w = d.getWindow();
         if (w != null) {
             w.setBackgroundDrawableResource(android.R.color.transparent);
@@ -3368,7 +3451,7 @@ public final class MainActivity extends Activity {
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(colors.surface);
+        root.setBackground(RoxTheme.backdrop(colors));
         root.setPadding(dp(16), dp(40), dp(16), Math.max(dp(18), lastInsetBottom + dp(10)));
 
         // Top bar: bold "Channels" title + big chunky "Done" pill (just like "Full" in Simple Mode)
@@ -3418,7 +3501,7 @@ public final class MainActivity extends Activity {
         LinearLayout speakBtn = new LinearLayout(this);
         speakBtn.setOrientation(LinearLayout.HORIZONTAL);
         speakBtn.setGravity(Gravity.CENTER);
-        speakBtn.setBackground(UiKit.ripple(this, colors.primaryContainer, 24, 0x26FFFFFF));
+        speakBtn.setBackground(UiKit.ripple(this, colors.primaryContainer, 24, colors.ripple));
         speakBtn.setPadding(dp(15), 0, dp(16), 0);
         speakBtn.addView(new UiKit.IconView(this, UiKit.IconView.MIC, colors.onPrimaryContainer),
                 new LinearLayout.LayoutParams(dp(20), dp(20)));
@@ -3480,14 +3563,14 @@ public final class MainActivity extends Activity {
             cv.setTypeface(UiKit.sansBold());
             cv.setGravity(Gravity.CENTER);
             cv.setPadding(dp(18), dp(11), dp(18), dp(11));
-            cv.setBackground(UiKit.ripple(this, on ? colors.primaryContainer : colors.surfaceContainer, 22, 0x26FFFFFF));
+            cv.setBackground(UiKit.ripple(this, on ? colors.primaryContainer : colors.surfaceContainer, 22, colors.ripple));
             cv.setTextColor(on ? colors.onPrimaryContainer : colors.onSurface);
             cv.setOnClickListener(v -> {
                 activeCat[0] = key;
                 for (int i = 0; i < cats.length; i++) {
                     boolean act = cats[i][0].equals(key);
                     TextView t = chipViews.get(i);
-                    t.setBackground(UiKit.ripple(this, act ? colors.primaryContainer : colors.surfaceContainer, 22, 0x26FFFFFF));
+                    t.setBackground(UiKit.ripple(this, act ? colors.primaryContainer : colors.surfaceContainer, 22, colors.ripple));
                     t.setTextColor(act ? colors.onPrimaryContainer : colors.onSurface);
                 }
                 UiKit.haptic(this, hapticsEnabled, false);
@@ -3586,7 +3669,7 @@ public final class MainActivity extends Activity {
                 int cardFg = isFav ? colors.onPrimaryContainer : colors.onSurface;
                 int badgeBg = isFav ? colors.surface : colors.surfaceHigh;
                 int badgeFg = isFav ? colors.primary : colors.onSurface;
-                row.setBackground(UiKit.ripple(MainActivity.this, cardBg, 24, 0x26FFFFFF));
+                row.setBackground(UiKit.ripple(MainActivity.this, cardBg, 24, colors.ripple));
                 badge.setBackground(UiKit.shape(MainActivity.this, badgeBg, 16));
                 badge.setTextColor(badgeFg);
                 badge.setText(String.valueOf(ch.num));
@@ -3594,7 +3677,7 @@ public final class MainActivity extends Activity {
                 nameTv.setText(ch.name);
                 starWrap.setBackground(UiKit.ripple(MainActivity.this,
                         isFav ? UiKit.Colors.applyAlpha(colors.onPrimaryContainer, 0x1A) : colors.surfaceHigh,
-                        26, 0x26FFFFFF));
+                        26, colors.ripple));
                 starIcon.setIconAndTint(isFav ? UiKit.IconView.STAR_FILLED : UiKit.IconView.STAR,
                         isFav ? colors.onPrimaryContainer : colors.onSurfaceMuted);
 
@@ -3668,7 +3751,8 @@ public final class MainActivity extends Activity {
 
     private void showChannelListDialog() {
         ensureChannelsLoaded();
-        Dialog d = new Dialog(this, android.R.style.Theme_DeviceDefault_NoActionBar);
+        Dialog d = new Dialog(this, RoxTheme.fullscreenTheme(this));
+        RoxTheme.applyBars(d.getWindow(), colors);
         Window w = d.getWindow();
         if (w != null) {
             w.setBackgroundDrawableResource(android.R.color.transparent);
@@ -3676,7 +3760,7 @@ public final class MainActivity extends Activity {
         }
 
         FrameLayout scrim = new FrameLayout(this);
-        scrim.setBackgroundColor(0xA6000000);
+        scrim.setBackgroundColor(colors.scrim);
         scrim.setPadding(dp(10), dp(42), dp(10), dp(18));
 
         LinearLayout sheet = new LinearLayout(this);
@@ -3709,11 +3793,11 @@ public final class MainActivity extends Activity {
         head.addView(addBtn);
 
         FrameLayout closeBtn = new FrameLayout(this);
-        closeBtn.setBackground(UiKit.ripple(this, colors.surfaceHigh, 18, 0x26FFFFFF));
+        closeBtn.setBackground(UiKit.ripple(this, colors.surfaceHigh, 18, colors.ripple));
         closeBtn.addView(new UiKit.IconView(this, UiKit.IconView.CLOSE, colors.onSurfaceVariant),
                 new FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER));
         closeBtn.setOnClickListener(v -> d.dismiss());
-        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(dp(36), dp(36));
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(dp(48), dp(48));
         clp.leftMargin = dp(8);
         head.addView(closeBtn, clp);
         sheet.addView(head);
@@ -3728,7 +3812,7 @@ public final class MainActivity extends Activity {
         search.setBackground(UiKit.shape(this, colors.surfaceHigh, 99));
         search.setPadding(dp(16), dp(10), dp(16), dp(10));
         LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(44));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(48));
         sLp.topMargin = dp(12);
         sheet.addView(search, sLp);
 
@@ -3753,14 +3837,14 @@ public final class MainActivity extends Activity {
                 for (int i = 0; i < cats.length; i++) {
                     boolean on = cats[i].equals(cat);
                     TextView t = chipViews.get(i);
-                    t.setBackground(UiKit.ripple(this, on ? colors.primaryContainer : colors.surfaceContainer, 99, 0x26FFFFFF));
+                    t.setBackground(UiKit.ripple(this, on ? colors.primaryContainer : colors.surfaceContainer, 99, colors.ripple));
                     t.setTextColor(on ? colors.onPrimaryContainer : colors.onSurfaceVariant);
                 }
                 UiKit.haptic(this, hapticsEnabled, false);
                 if (rebuildRef[0] != null) rebuildRef[0].run();
             });
             boolean on = "All".equals(cat);
-            cv.setBackground(UiKit.ripple(this, on ? colors.primaryContainer : colors.surfaceContainer, 99, 0x26FFFFFF));
+            cv.setBackground(UiKit.ripple(this, on ? colors.primaryContainer : colors.surfaceContainer, 99, colors.ripple));
             cv.setTextColor(on ? colors.onPrimaryContainer : colors.onSurfaceVariant);
             LinearLayout.LayoutParams chlp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -3828,7 +3912,7 @@ public final class MainActivity extends Activity {
                     badge.setTextSize(13.5f);
                     badge.setTypeface(UiKit.sansBold());
                     badge.setGravity(Gravity.CENTER);
-                    LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(dp(50), dp(36));
+                    LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(dp(50), dp(48));
                     blp.rightMargin = dp(12);
                     row.addView(badge, blp);
 
@@ -3851,12 +3935,12 @@ public final class MainActivity extends Activity {
                     starWrap = new FrameLayout(MainActivity.this);
                     starIcon = new UiKit.IconView(MainActivity.this, UiKit.IconView.STAR, colors.onSurfaceMuted);
                     starWrap.addView(starIcon, new FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER));
-                    row.addView(starWrap, new LinearLayout.LayoutParams(dp(42), dp(42)));
+                    row.addView(starWrap, new LinearLayout.LayoutParams(dp(48), dp(48)));
 
                     row.setTag(new View[]{badge, nameTv, genreTv, starWrap, starIcon});
                 }
 
-                row.setBackground(UiKit.ripple(MainActivity.this, colors.surfaceContainer, 16, 0x26FFFFFF));
+                row.setBackground(UiKit.ripple(MainActivity.this, colors.surfaceContainer, 16, colors.ripple));
                 badge.setBackground(UiKit.shape(MainActivity.this, isFav ? colors.primaryContainer : colors.surfaceHigh, 11));
                 badge.setTextColor(isFav ? colors.onPrimaryContainer : colors.onSurface);
                 badge.setText(String.valueOf(ch.num));
@@ -3951,7 +4035,7 @@ public final class MainActivity extends Activity {
         form.addView(numEt);
         form.addView(nameEt);
 
-        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        RoxTheme.alert(MainActivity.this)
                 .setTitle("Add / Update Channel")
                 .setView(form)
                 .setNegativeButton("Cancel", null)
@@ -4066,6 +4150,10 @@ public final class MainActivity extends Activity {
             volMax = max;
             volSeek.setMax(max);
         }
+        displayVolume(cur, muted);
+    }
+
+    private void displayVolume(int cur, boolean muted) {
         if (!volDragging && cur >= 0 && cur <= volMax) {
             volSeek.setProgress(cur);
             volValText.setText(muted ? "0" : String.valueOf(cur));
@@ -4073,7 +4161,7 @@ public final class MainActivity extends Activity {
         volMuteIcon.setIconAndTint(muted ? UiKit.IconView.MUTE : UiKit.IconView.VOLUP,
                 muted ? colors.error : colors.onSurface);
         volMuteBtn.setBackground(UiKit.ripple(this,
-                muted ? colors.errorContainer : colors.surfaceHigh, 19, 0x26FFFFFF));
+                muted ? colors.errorContainer : colors.surfaceHigh, 19, colors.ripple));
     }
 
     private void scheduleVolumeSend(int v, boolean immediate) {
@@ -4383,14 +4471,15 @@ public final class MainActivity extends Activity {
     // ------------------------------------------------------------ photos flow
 
     private void showPhotoSheet(String id) {
-        Dialog d = new Dialog(this, android.R.style.Theme_DeviceDefault_NoActionBar);
+        Dialog d = new Dialog(this, RoxTheme.fullscreenTheme(this));
+        RoxTheme.applyBars(d.getWindow(), colors);
         Window w = d.getWindow();
         if (w != null) {
             w.setBackgroundDrawableResource(android.R.color.transparent);
             w.setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT);
         }
         FrameLayout scrim = new FrameLayout(this);
-        scrim.setBackgroundColor(0x99000000);
+        scrim.setBackgroundColor(colors.scrim);
         scrim.setPadding(dp(12), dp(12), dp(12), dp(28));
         scrim.setOnClickListener(v -> d.dismiss());
 
@@ -4434,7 +4523,7 @@ public final class MainActivity extends Activity {
         }));
         group.addView(sheetAction("Remove from TV", colors.error, false, () -> {
             d.dismiss();
-            new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            RoxTheme.alert(MainActivity.this)
                     .setTitle("Remove this photo?")
                     .setNegativeButton("Cancel", null)
                     .setPositiveButton("Remove", (dlg, which) -> safeNetExec(() -> {
@@ -4449,7 +4538,7 @@ public final class MainActivity extends Activity {
         panel.addView(group);
 
         TextView cancel = sheetAction("Cancel", colors.onSurface, true, d::dismiss);
-        cancel.setBackground(UiKit.ripple(this, colors.surfaceHigh, 20, 0x26FFFFFF));
+        cancel.setBackground(UiKit.ripple(this, colors.surfaceHigh, 20, colors.ripple));
         LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         clp.topMargin = dp(8);
@@ -4479,7 +4568,7 @@ public final class MainActivity extends Activity {
         tv.setGravity(Gravity.CENTER);
         tv.setTypeface(bold ? UiKit.sansBold() : UiKit.sansMedium());
         tv.setPadding(dp(16), dp(16), dp(16), dp(16));
-        tv.setBackground(UiKit.ripple(this, Color.TRANSPARENT, 0, 0x22FFFFFF));
+        tv.setBackground(UiKit.ripple(this, Color.TRANSPARENT, 0, colors.ripple));
         tv.setOnClickListener(v -> action.run());
         return tv;
     }
@@ -4747,8 +4836,10 @@ public final class MainActivity extends Activity {
         tv.setTextColor(fg);
         tv.setTextSize(14);
         tv.setTypeface(UiKit.sansMedium());
+        tv.setMinHeight(dp(48));
+        tv.setGravity(Gravity.CENTER);
         tv.setPadding(dp(hPadDp), dp(vPadDp), dp(hPadDp), dp(vPadDp));
-        tv.setBackground(UiKit.ripple(this, bg, 99, 0x26FFFFFF));
+        tv.setBackground(UiKit.ripple(this, bg, 99, colors.ripple));
         UiKit.attachExpressivePress(tv);
         return tv;
     }
@@ -4808,7 +4899,7 @@ public final class MainActivity extends Activity {
         boolean permOk = hasAudioPerm();
         if (!permOk && wakeEnabledSimple) {
             simpleWakeBadge.setText("Enable Mic");
-            simpleWakeBadge.setBackground(UiKit.ripple(this, colors.tertiaryContainer, 19, 0x26FFFFFF));
+            simpleWakeBadge.setBackground(UiKit.ripple(this, colors.tertiaryContainer, 19, colors.ripple));
             simpleWakeBadge.setTextColor(colors.onTertiaryContainer);
             simpleWakeBadge.animate().cancel();
             simpleWakeBadge.setAlpha(1f);
@@ -4816,7 +4907,7 @@ public final class MainActivity extends Activity {
         }
         simpleWakeBadge.setText(listening ? "● Rox" : "Rox");
         simpleWakeBadge.setBackground(UiKit.ripple(this,
-                listening ? colors.primaryContainer : colors.surfaceHigh, 19, 0x26FFFFFF));
+                listening ? colors.primaryContainer : colors.surfaceHigh, 19, colors.ripple));
         simpleWakeBadge.setTextColor(listening ? colors.onPrimaryContainer : colors.onSurfaceVariant);
         if (listening && !UiKit.motionReduced(this)) {
             UiKit.jellyPop(simpleWakeBadge, 0.90f, 0.90f, 260);
@@ -4859,7 +4950,7 @@ public final class MainActivity extends Activity {
             toast("No saved TV rollback snapshot yet.");
             return;
         }
-        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        RoxTheme.alert(MainActivity.this)
                 .setTitle("Undo TV Setup Changes?")
                 .setMessage("Restores your previous launcher layout, animation scales, Private DNS, default browser, Quick HDMI shortcut, re-enables disabled apps, and uninstalls any optional apps added by setup.")
                 .setNegativeButton("Cancel", null)
@@ -4921,7 +5012,7 @@ public final class MainActivity extends Activity {
                     "Downloading more RAM from downloadmoreram.com…\n\nJust kidding, Chrome already ate 94% of it. Good luck hosting Llama just to personalize a TV!"
                 };
                 String joke = memes[ramMemeIdx++ % memes.length];
-                new AlertDialog.Builder(MainActivity.this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                RoxTheme.alert(MainActivity.this)
                         .setTitle("Big Money RAM Alert")
                         .setMessage(joke)
                         .setNegativeButton("I'm broke, use Cloud AI", null)
@@ -5224,7 +5315,7 @@ public final class MainActivity extends Activity {
 
     private void confirmClearAiKey() {
         final AiAssistant.ProviderMeta meta = AiAssistant.metaFor(aiProvider);
-        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        RoxTheme.alert(MainActivity.this)
                 .setTitle("Clear " + meta.label + " key?")
                 .setMessage("Removes the stored API key for " + meta.label + " from this phone.")
                 .setNegativeButton("Cancel", null)
@@ -5253,7 +5344,7 @@ public final class MainActivity extends Activity {
             if (AiAssistant.PROVIDERS[i].id.equals(aiProvider)) checked = i;
         }
         final String prevProvider = aiProvider;
-        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        RoxTheme.alert(MainActivity.this)
                 .setTitle("Choose AI Provider")
                 .setSingleChoiceItems(labels, checked, (d, which) -> {
                     String chosen = AiAssistant.PROVIDERS[which].id;
@@ -5281,7 +5372,7 @@ public final class MainActivity extends Activity {
         };
         String joke = memes[ramMemeIdx % memes.length];
         ramMemeIdx++;
-        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        RoxTheme.alert(MainActivity.this)
                 .setTitle("Big Money RAM Alert")
                 .setMessage(joke)
                 .setNegativeButton("I'm broke, use Cloud AI", (d, w) -> {
@@ -5308,14 +5399,15 @@ public final class MainActivity extends Activity {
 
     private void openAboutSheet() {
         UiKit.haptic(this, hapticsEnabled, false);
-        Dialog d = new Dialog(this, android.R.style.Theme_DeviceDefault_NoActionBar);
+        Dialog d = new Dialog(this, RoxTheme.fullscreenTheme(this));
+        RoxTheme.applyBars(d.getWindow(), colors);
         Window w = d.getWindow();
         if (w != null) {
             w.setBackgroundDrawableResource(android.R.color.transparent);
             w.setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT);
         }
         FrameLayout scrim = new FrameLayout(this);
-        scrim.setBackgroundColor(0xA6000000);
+        scrim.setBackgroundColor(colors.scrim);
         scrim.setPadding(dp(12), dp(12), dp(12), Math.max(dp(20), lastInsetBottom + dp(10)));
         scrim.setOnClickListener(v -> d.dismiss());
 
@@ -5345,11 +5437,11 @@ public final class MainActivity extends Activity {
         head.addView(tBox, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         FrameLayout closeBtn = new FrameLayout(this);
-        closeBtn.setBackground(UiKit.ripple(this, colors.surfaceHigh, 18, 0x26FFFFFF));
+        closeBtn.setBackground(UiKit.ripple(this, colors.surfaceHigh, 18, colors.ripple));
         closeBtn.addView(new UiKit.IconView(this, UiKit.IconView.CLOSE, colors.onSurfaceVariant),
                 new FrameLayout.LayoutParams(dp(15), dp(15), Gravity.CENTER));
         closeBtn.setOnClickListener(v -> d.dismiss());
-        head.addView(closeBtn, new LinearLayout.LayoutParams(dp(36), dp(36)));
+        head.addView(closeBtn, new LinearLayout.LayoutParams(dp(48), dp(48)));
         sheet.addView(head);
 
         TextView bio = new TextView(this);
@@ -5374,7 +5466,7 @@ public final class MainActivity extends Activity {
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setBackground(UiKit.ripple(this, highlight ? colors.primaryContainer : colors.surfaceContainer, 18, 0x26FFFFFF));
+            row.setBackground(UiKit.ripple(this, highlight ? colors.primaryContainer : colors.surfaceContainer, 18, colors.ripple));
             row.setPadding(dp(15), dp(12), dp(15), dp(12));
 
             LinearLayout lText = new LinearLayout(this);
@@ -5481,7 +5573,8 @@ public final class MainActivity extends Activity {
             }
             return;
         }
-        Dialog d = new Dialog(this, android.R.style.Theme_DeviceDefault_NoActionBar);
+        Dialog d = new Dialog(this, RoxTheme.fullscreenTheme(this));
+        RoxTheme.applyBars(d.getWindow(), colors);
         aiDialog = d;
         syncWakeWord();
         Window w = d.getWindow();
@@ -5496,7 +5589,7 @@ public final class MainActivity extends Activity {
         }
         // Full edge-to-edge scrim so RoxAuraView glows smoothly along the actual screen glass edges
         FrameLayout scrim = new FrameLayout(this);
-        scrim.setBackgroundColor(0xA6000000);
+        scrim.setBackgroundColor(colors.scrim);
         scrim.setOnClickListener(v -> d.dismiss());
 
         FrameLayout sheetWrap = new FrameLayout(this);
@@ -5553,11 +5646,11 @@ public final class MainActivity extends Activity {
         head.addView(clearBtn, cbLp);
 
         FrameLayout closeBtn = new FrameLayout(this);
-        closeBtn.setBackground(UiKit.ripple(this, colors.surfaceHigh, 18, 0x26FFFFFF));
+        closeBtn.setBackground(UiKit.ripple(this, colors.surfaceHigh, 18, colors.ripple));
         closeBtn.addView(new UiKit.IconView(this, UiKit.IconView.CLOSE, colors.onSurfaceVariant),
                 new FrameLayout.LayoutParams(dp(15), dp(15), Gravity.CENTER));
         closeBtn.setOnClickListener(v -> d.dismiss());
-        head.addView(closeBtn, new LinearLayout.LayoutParams(dp(36), dp(36)));
+        head.addView(closeBtn, new LinearLayout.LayoutParams(dp(48), dp(48)));
         sheet.addView(head);
 
         // Clean tonal M3 voice orb (live audio-reactive RMS, thinking dots, checkmark settle)
@@ -5650,10 +5743,10 @@ public final class MainActivity extends Activity {
             }
             return true;
         });
-        inputRow.addView(cmdEt, new LinearLayout.LayoutParams(0, dp(46), 1f));
+        inputRow.addView(cmdEt, new LinearLayout.LayoutParams(0, dp(48), 1f));
 
         FrameLayout sendBtn = new FrameLayout(this);
-        sendBtn.setBackground(UiKit.ripple(this, colors.secondaryContainer, 23, 0x26FFFFFF));
+        sendBtn.setBackground(UiKit.ripple(this, colors.secondaryContainer, 23, colors.ripple));
         sendBtn.addView(new UiKit.IconView(this, UiKit.IconView.SEND, colors.onSecondaryContainer),
                 new FrameLayout.LayoutParams(dp(19), dp(19), Gravity.CENTER));
         sendBtn.setOnClickListener(v -> {
@@ -5664,7 +5757,7 @@ public final class MainActivity extends Activity {
             }
         });
         UiKit.attachExpressivePress(sendBtn);
-        LinearLayout.LayoutParams sndLp = new LinearLayout.LayoutParams(dp(46), dp(46));
+        LinearLayout.LayoutParams sndLp = new LinearLayout.LayoutParams(dp(48), dp(48));
         sndLp.leftMargin = dp(8);
         inputRow.addView(sendBtn, sndLp);
 
@@ -5677,7 +5770,7 @@ public final class MainActivity extends Activity {
         LinearLayout micBtn = new LinearLayout(this);
         micBtn.setOrientation(LinearLayout.HORIZONTAL);
         micBtn.setGravity(Gravity.CENTER);
-        micBtn.setBackground(UiKit.ripple(this, colors.primary, 99, 0x26FFFFFF));
+        micBtn.setBackground(UiKit.ripple(this, colors.primary, 99, colors.ripple));
         micBtn.addView(new UiKit.IconView(this, UiKit.IconView.MIC, colors.onPrimary),
                 new LinearLayout.LayoutParams(dp(20), dp(20)));
         aiMicLabel = new TextView(this);
@@ -6896,7 +6989,7 @@ public final class MainActivity extends Activity {
             }
         }
         if (needRebootConfirm) {
-            main.post(() -> new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            main.post(() -> RoxTheme.alert(MainActivity.this)
                     .setTitle("Reboot the TV?")
                     .setMessage("Rox requested a TV reboot. Confirm to restart.")
                     .setNegativeButton("Cancel", null)

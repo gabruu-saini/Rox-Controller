@@ -1,7 +1,6 @@
 package com.rox.controller;
 
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.app.Dialog;
 import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
@@ -76,7 +75,7 @@ final class TvBloatScannerDialog {
     }
 
     private void open() {
-        dialog = new Dialog(activity, android.R.style.Theme_DeviceDefault_Dialog_NoActionBar);
+        dialog = new Dialog(activity, RoxTheme.sheetTheme(activity));
         dialog.setOnDismissListener(d -> {
             closed = true;
             worker.shutdownNow();
@@ -106,12 +105,13 @@ final class TvBloatScannerDialog {
 
         TextView closeBtn = new TextView(activity);
         closeBtn.setText("✕");
+        closeBtn.setContentDescription("Close");
         closeBtn.setTextColor(colors.onSurfaceVariant);
         closeBtn.setTextSize(16f);
         closeBtn.setGravity(Gravity.CENTER);
-        closeBtn.setBackground(UiKit.ripple(activity, colors.surfaceHigh, 99, 0x22FFFFFF));
+        closeBtn.setBackground(UiKit.ripple(activity, colors.surfaceHigh, 99, colors.ripple));
         closeBtn.setOnClickListener(v -> dialog.dismiss());
-        head.addView(closeBtn, new LinearLayout.LayoutParams(dp(34), dp(34)));
+        head.addView(closeBtn, new LinearLayout.LayoutParams(dp(48), dp(48)));
         root.addView(head);
 
         noteTv = new TextView(activity);
@@ -122,6 +122,7 @@ final class TvBloatScannerDialog {
         root.addView(noteTv);
 
         spinner = new ProgressBar(activity);
+        spinner.setIndeterminateTintList(ColorStateList.valueOf(colors.primary));
         LinearLayout.LayoutParams spLp = new LinearLayout.LayoutParams(dp(32), dp(32));
         spLp.gravity = Gravity.CENTER_HORIZONTAL;
         spLp.topMargin = dp(18);
@@ -141,7 +142,7 @@ final class TvBloatScannerDialog {
 
         TextView rescanBtn = pill("Rescan", colors.surfaceHigh, colors.onSurface);
         rescanBtn.setOnClickListener(v -> runScan());
-        LinearLayout.LayoutParams rsLp = new LinearLayout.LayoutParams(0, dp(44), 1f);
+        LinearLayout.LayoutParams rsLp = new LinearLayout.LayoutParams(0, dp(48), 1f);
         rsLp.rightMargin = dp(8);
         footer.addView(rescanBtn, rsLp);
 
@@ -149,7 +150,7 @@ final class TvBloatScannerDialog {
         applyBtn.setEnabled(false);
         applyBtn.setAlpha(0.45f);
         applyBtn.setOnClickListener(v -> confirmApply());
-        footer.addView(applyBtn, new LinearLayout.LayoutParams(0, dp(44), 1.6f));
+        footer.addView(applyBtn, new LinearLayout.LayoutParams(0, dp(48), 1.6f));
         root.addView(footer);
 
         dialog.setContentView(root);
@@ -276,10 +277,8 @@ final class TvBloatScannerDialog {
             top.addView(chip("KEEP", colors.surfaceHigh, colors.onSurfaceVariant));
         } else {
             Switch sw = new Switch(activity);
-            int[][] states = {{android.R.attr.state_checked}, {}};
-            sw.setThumbTintList(new ColorStateList(states, new int[]{colors.primary, colors.onSurfaceMuted}));
-            sw.setTrackTintList(new ColorStateList(states, new int[]{
-                    UiKit.Colors.applyAlpha(colors.primary, 0x66), colors.surfaceHighest}));
+            sw.setContentDescription(item.label);
+            RoxTheme.styleSwitch(sw);
             sw.setChecked(item.selected);
             sw.setOnCheckedChangeListener((b, checked) -> {
                 item.setSelected(checked);
@@ -303,7 +302,7 @@ final class TvBloatScannerDialog {
     private void confirmApply() {
         List<String> selected = TvBloatScanner.selectedPackages(currentItems, scannedProfile);
         if (selected.isEmpty()) return;
-        new AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        RoxTheme.alert(activity)
                 .setTitle("Disable " + selected.size() + " package" + (selected.size() == 1 ? "" : "s") + "?")
                 .setMessage("Uses reversible pm disable-user --user 0 and merges into your Undo rollback snapshot.")
                 .setNegativeButton("Cancel", null)
@@ -377,7 +376,7 @@ final class TvBloatScannerDialog {
         tv.setTextSize(13f);
         tv.setTypeface(UiKit.sansBold());
         tv.setGravity(Gravity.CENTER);
-        tv.setBackground(UiKit.ripple(activity, bg, 99, 0x22FFFFFF));
+        tv.setBackground(UiKit.ripple(activity, bg, 99, colors.ripple));
         return tv;
     }
 

@@ -1,8 +1,6 @@
 package com.rox.controller;
 
 import android.animation.ValueAnimator;
-import android.app.Activity;
-import android.app.AlertDialog;
 import android.app.Dialog;
 import android.content.Context;
 import android.content.res.ColorStateList;
@@ -12,9 +10,7 @@ import android.graphics.Path;
 import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
-import android.graphics.drawable.GradientDrawable;
-import android.graphics.drawable.InsetDrawable;
-import android.graphics.drawable.StateListDrawable;
+import android.graphics.drawable.Drawable;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
@@ -49,11 +45,13 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
+import java.util.function.IntSupplier;
+import java.util.function.Supplier;
 
 /**
  * Guided 5-step full-screen setup wizard for one-tap ADB TV provisioning,
  * zero-typing GUI personalization, mandatory plan review, live apply, and rollback.
- * Styled with Material 3 Expressive + live Dynamic Color tokens from {@link UiKit}.
+ * Keeps the same session, form fields and progress callbacks across appearance changes.
  */
 final class TvSetupWizard {
     private static final int TOTAL_STEPS = 5;
@@ -266,7 +264,7 @@ final class TvSetupWizard {
         }
     }
 
-    static void show(Activity activity, UiKit.Colors colors, Host host) {
+    static void show(MainActivity activity, UiKit.Colors colors, Host host) {
         if (activity == null || host == null) return;
         try {
             if (activity.isFinishing() || activity.isDestroyed()) return;
@@ -316,8 +314,11 @@ final class TvSetupWizard {
                 "Rollback saved for one-tap Undo"
         };
 
-        private final Activity activity;
-        private final UiKit.Colors colors;
+        private final MainActivity activity;
+        private UiKit.Colors colors;
+        private LinearLayout root;
+        private FrameLayout appearanceControls;
+        private ThemePreviewView themePreview;
         private final Host host;
         private final Handler ui = new Handler(Looper.getMainLooper());
         private final Dialog dialog;
@@ -458,12 +459,12 @@ final class TvSetupWizard {
         private TextView applyRetryBtn;
         private TextView applyFinishBtn;
 
-        WizardSession(Activity activity, UiKit.Colors colors, Host host) {
+        WizardSession(MainActivity activity, UiKit.Colors colors, Host host) {
             this.activity = activity;
             this.colors = colors;
             this.host = host;
 
-            this.dialog = new Dialog(activity, android.R.style.Theme_DeviceDefault_NoActionBar) {
+            this.dialog = new Dialog(activity, RoxTheme.fullscreenTheme(activity)) {
                 @Override
                 public void onBackPressed() {
                     handleBackNavigation();
@@ -493,8 +494,7 @@ final class TvSetupWizard {
             if (w != null) {
                 w.setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT);
                 w.setBackgroundDrawable(new ColorDrawable(colors.surface));
-                w.setStatusBarColor(colors.surface);
-                w.setNavigationBarColor(colors.surface);
+                RoxTheme.applyBars(w, colors);
                 if (Build.VERSION.SDK_INT >= 28) {
                     WindowManager.LayoutParams lp = w.getAttributes();
                     lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
@@ -508,9 +508,17 @@ final class TvSetupWizard {
                 w.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             }
 
-            LinearLayout root = new LinearLayout(activity);
+            root = new LinearLayout(activity) {
+                @Override protected void onConfigurationChanged(android.content.res.Configuration config) {
+                    super.onConfigurationChanged(config);
+                    // Finish dispatching the configuration before replacing the selector children.
+                    post(() -> {
+                        if (alive() && new UiKit.Colors(activity).dark != colors.dark) refreshTheme();
+                    });
+                }
+            };
             root.setOrientation(LinearLayout.VERTICAL);
-            root.setBackgroundColor(colors.surface);
+            backdrop(root, () -> RoxTheme.backdrop(colors));
             root.setFocusableInTouchMode(true);
 
             final int hPad = dp(16);
@@ -576,6 +584,81 @@ final class TvSetupWizard {
             updateHeader(0, false);
             rebuildBottomBarForStep(0);
             UiKit.jellyEnter(stepViews[0], 40, 14f);
+        }
+
+        private void bindAppearanceControls() {
+            appearanceControls.removeAllViews();
+            appearanceControls.addView(AppearanceControls.create(activity, this::refreshTheme));
+        }
+
+        // Retint the existing hierarchy rather than relaunching the wizard. This preserves form
+        // drafts (including masked fields), focus, logs and live provisioning/apply callbacks.
+        private void refreshTheme() {
+            if (!alive()) return;
+            colors = new UiKit.Colors(activity);
+            Window window = dialog.getWindow();
+            if (window != null) {
+                window.setBackgroundDrawable(new ColorDrawable(colors.surface));
+                RoxTheme.applyBars(window, colors);
+            }
+            refreshColors(root);
+            themePreview.setColors(colors);
+            bindAppearanceControls();
+        }
+
+        private void refreshColors(View view) {
+            if (view == appearanceControls) return;
+            if (view.getTag() instanceof StyleBinding style) {
+                if (style.foreground != null && view instanceof TextView text) {
+                    text.setTextColor(style.foreground.getAsInt());
+                }
+                if (style.background != null) view.setBackground(style.background.get());
+            }
+            if (view instanceof EditText field) field.setHintTextColor(colors.onSurfaceMuted);
+            if (view instanceof Switch sw) RoxTheme.styleSwitch(sw);
+            if (view instanceof SeekBar seek) styleSeekBar(seek);
+            if (view instanceof SlidingSegView segments) {
+                segments.setColors(colors.surfaceHighest, colors.primary, colors.onPrimary, colors.onSurfaceVariant);
+            }
+            if (view instanceof UiKit.IconView icon) icon.setTint(colors.onSurface);
+            if (view instanceof PaletteView artwork) {
+                artwork.colors = colors;
+                artwork.invalidate();
+            }
+            if (view instanceof StepDotPulseView) view.invalidate();
+            if (view instanceof ViewGroup group) {
+                for (int i = 0; i < group.getChildCount(); i++) refreshColors(group.getChildAt(i));
+            }
+        }
+
+        // Store semantic suppliers on each wizard-owned view; detached review rows can be
+        // collected immediately, and equal-valued tones can diverge in a different palette.
+        private static final class StyleBinding {
+            IntSupplier foreground;
+            Supplier<Drawable> background;
+
+            static StyleBinding of(View view) {
+                if (view.getTag() instanceof StyleBinding style) return style;
+                StyleBinding style = new StyleBinding();
+                view.setTag(style);
+                return style;
+            }
+        }
+
+        private static void tint(TextView text, IntSupplier role) {
+            StyleBinding.of(text).foreground = role;
+            text.setTextColor(role.getAsInt());
+        }
+
+        private static void backdrop(View view, Supplier<Drawable> factory) {
+            StyleBinding.of(view).background = factory;
+            view.setBackground(factory.get());
+        }
+
+        private void styleSeekBar(SeekBar seek) {
+            seek.setProgressTintList(ColorStateList.valueOf(colors.primary));
+            seek.setThumbTintList(ColorStateList.valueOf(colors.primary));
+            seek.setProgressBackgroundTintList(ColorStateList.valueOf(colors.surfaceHighest));
         }
 
         private boolean alive() {
@@ -655,7 +738,7 @@ final class TvSetupWizard {
         private void confirmAndClose() {
             if (!alive()) return;
             if (provisioning || applying) {
-                new AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                RoxTheme.alert(activity)
                         .setTitle(provisioning ? "Stop TV setup?" : "Stop applying changes?")
                         .setMessage("Closing now stops waiting for the TV. You can safely re-run setup anytime.")
                         .setPositiveButton("Close Wizard", (d, w) -> safeDismiss())
@@ -723,17 +806,16 @@ final class TvSetupWizard {
             LinearLayout left = new LinearLayout(activity);
             left.setOrientation(LinearLayout.VERTICAL);
 
-            stepDots = new StepDotsView(activity, TOTAL_STEPS, colors.primary, colors.green,
-                    UiKit.Colors.applyAlpha(colors.outlineVariant, 0xCC));
+            stepDots = new StepDotsView(activity, TOTAL_STEPS, colors);
             left.addView(stepDots, new LinearLayout.LayoutParams(dp(118), dp(14)));
 
-            stepCounterTv = makeText("Step 1 of 5", 12.5f, colors.onSurfaceVariant, true);
+            stepCounterTv = makeText("Step 1 of 5", 12.5f, () -> colors.onSurfaceVariant, true);
             stepCounterTv.setPadding(dp(2), dp(4), 0, 0);
             left.addView(stepCounterTv);
 
             row.addView(left, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-            headerUndoBtn = pillButton("Undo TV", colors.warningBg, colors.warningFg, 12f, 13, 7);
+            headerUndoBtn = pillButton("Undo TV", () -> colors.warningBg, () -> colors.warningFg, 12f, 13, 7);
             headerUndoBtn.setVisibility(View.GONE);
             headerUndoBtn.setOnClickListener(v -> confirmAndRunUndo());
             LinearLayout.LayoutParams undoLp = new LinearLayout.LayoutParams(
@@ -742,13 +824,13 @@ final class TvSetupWizard {
             row.addView(headerUndoBtn, undoLp);
 
             FrameLayout closeBtn = new FrameLayout(activity);
-            closeBtn.setBackground(UiKit.shape(activity, colors.surfaceHigh, 20));
+            backdrop(closeBtn, () -> UiKit.shape(activity, colors.surfaceHigh, 20));
             UiKit.attachExpressivePress(closeBtn);
             closeBtn.setContentDescription("Close setup wizard");
             UiKit.IconView closeIcon = new UiKit.IconView(activity, UiKit.IconView.CLOSE, colors.onSurface);
             closeBtn.addView(closeIcon, new FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER));
             closeBtn.setOnClickListener(v -> confirmAndClose());
-            row.addView(closeBtn, new LinearLayout.LayoutParams(dp(38), dp(38)));
+            row.addView(closeBtn, new LinearLayout.LayoutParams(dp(48), dp(48)));
 
             wrap.addView(row);
             return wrap;
@@ -771,14 +853,14 @@ final class TvSetupWizard {
             logoLp.bottomMargin = dp(14);
             hero.addView(logo, logoLp);
 
-            TextView title = makeText("One-Tap TV Setup", 26f, colors.onSurface, true);
+            TextView title = makeText("One-Tap TV Setup", 26f, () -> colors.onSurface, true);
             title.setGravity(Gravity.CENTER);
             hero.addView(title);
 
             TextView sub = makeText(
                     "Connect over Wi-Fi to install the lightweight Rox launcher and helper daemon. "
                             + "Enable Network/ADB debugging on your TV and tap Allow once when prompted.",
-                    13.5f, colors.onSurfaceVariant, false);
+                    13.5f, () -> colors.onSurfaceVariant, false);
             sub.setGravity(Gravity.CENTER);
             sub.setLineSpacing(dp(2), 1.05f);
             sub.setPadding(dp(8), dp(8), dp(8), 0);
@@ -790,21 +872,21 @@ final class TvSetupWizard {
             LinearLayout safePill = new LinearLayout(activity);
             safePill.setOrientation(LinearLayout.HORIZONTAL);
             safePill.setGravity(Gravity.CENTER_VERTICAL);
-            safePill.setBackground(UiKit.outlined(activity,
+            backdrop(safePill, () -> UiKit.outlined(activity,
                     UiKit.Colors.applyAlpha(colors.primaryContainer, 0x55), 16,
                     UiKit.Colors.applyAlpha(colors.primary, 0x40), 1f));
             safePill.setPadding(dp(12), dp(9), dp(12), dp(9));
             TextView safeText = makeText(
                     "Re-running setup keeps your existing pairings & favorites safe.",
-                    12.5f, colors.onSurface, false);
+                    12.5f, () -> colors.onSurface, false);
             safePill.addView(safeText);
             LinearLayout.LayoutParams safeLp = matchWrap();
             safeLp.bottomMargin = dp(14);
             body.addView(safePill, safeLp);
 
             // TV Address Card
-            LinearLayout addrCard = makeCard(22, colors.surfaceContainer);
-            TextView addrTitle = makeText("TV IP Address", 13.5f, colors.onSurface, true);
+            LinearLayout addrCard = makeCard(22, () -> colors.surfaceContainer);
+            TextView addrTitle = makeText("TV IP Address", 13.5f, () -> colors.onSurface, true);
             addrCard.addView(addrTitle);
 
             LinearLayout inputRow = new LinearLayout(activity);
@@ -816,7 +898,7 @@ final class TvSetupWizard {
             ipInput.setText(formatEndpointForField());
             inputRow.addView(ipInput, new LinearLayout.LayoutParams(0, dp(48), 1f));
 
-            findTvBtn = pillButton("Find TV", colors.secondaryContainer, colors.onSecondaryContainer, 13f, 15, 11);
+            findTvBtn = pillButton("Find TV", () -> colors.secondaryContainer, () -> colors.onSecondaryContainer, 13f, 15, 11);
             findTvBtn.setOnClickListener(v -> triggerFindTv());
             LinearLayout.LayoutParams findLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, dp(48));
@@ -824,7 +906,7 @@ final class TvSetupWizard {
             inputRow.addView(findTvBtn, findLp);
             addrCard.addView(inputRow);
 
-            step0StatusTv = makeText("", 12.5f, colors.onSurfaceVariant, false);
+            step0StatusTv = makeText("", 12.5f, () -> colors.onSurfaceVariant, false);
             step0StatusTv.setVisibility(View.GONE);
             step0StatusTv.setPadding(dp(4), dp(8), dp(4), 0);
             addrCard.addView(step0StatusTv);
@@ -832,8 +914,10 @@ final class TvSetupWizard {
             body.addView(addrCard, cardMargin(12));
 
             // Collapsible Android 11+ / Google TV card
-            LinearLayout infoCard = makeCard(20, colors.surfaceContainer);
-            android11Toggle = makeText("Using Android 11+ / Google TV?  ▾", 13.5f, colors.primary, true);
+            LinearLayout infoCard = makeCard(20, () -> colors.surfaceContainer);
+            android11Toggle = makeText("Using Android 11+ / Google TV?  ▾", 13.5f, () -> colors.primary, true);
+            android11Toggle.setGravity(Gravity.CENTER_VERTICAL);
+            android11Toggle.setMinimumHeight(dp(48));
             android11Toggle.setPadding(0, dp(2), 0, dp(2));
             infoCard.addView(android11Toggle);
 
@@ -845,7 +929,7 @@ final class TvSetupWizard {
             TextView infoTxt = makeText(
                     "• Classic Android TV (port 5555): Enable Developer Options → USB / Network Debugging, then enter the TV IP above.\n"
                             + "• Already installed Rox Controller on your TV? Tap \"Scan TV QR\" below to connect without ADB.",
-                    12.5f, colors.onSurfaceVariant, false);
+                    12.5f, () -> colors.onSurfaceVariant, false);
             infoTxt.setLineSpacing(dp(2), 1.08f);
             android11Body.addView(infoTxt);
 
@@ -854,21 +938,21 @@ final class TvSetupWizard {
             wlHeader.setOrientation(LinearLayout.HORIZONTAL);
             wlHeader.setGravity(Gravity.CENTER_VERTICAL);
             wlHeader.setPadding(0, dp(12), 0, dp(6));
-            TextView wlTitle = makeText("Wireless Debugging (6-Digit Code)", 13f, colors.onSurface, true);
+            TextView wlTitle = makeText("Wireless Debugging (6-Digit Code)", 13f, () -> colors.onSurface, true);
             wlHeader.addView(wlTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
             android11Body.addView(wlHeader);
 
             if (!TlsKeyExporter.isWirelessPairingSupported()) {
                 TextView unsupportedTv = makeText(
-                        TlsKeyExporter.unsupportedApiMessage(), 12f, colors.warningFg, false);
+                        TlsKeyExporter.unsupportedApiMessage(), 12f, () -> colors.warningFg, false);
                 unsupportedTv.setPadding(dp(10), dp(8), dp(10), dp(8));
-                unsupportedTv.setBackground(UiKit.shape(activity, colors.warningBg, 12));
+                backdrop(unsupportedTv, () -> UiKit.shape(activity, colors.warningBg, 12));
                 android11Body.addView(unsupportedTv, matchWrap());
             } else {
-                TextView scanMdnsBtn = pillButton("Scan Wi-Fi (mDNS)", colors.secondaryContainer, colors.onSecondaryContainer, 12f, 12, 8);
+                TextView scanMdnsBtn = pillButton("Scan Wi-Fi (mDNS)", () -> colors.secondaryContainer, () -> colors.onSecondaryContainer, 12f, 12, 8);
                 wlHeader.addView(scanMdnsBtn);
 
-                mdnsStatusTv = makeText("Tap Scan Wi-Fi to auto-discover pairing & connect services.", 11.5f, colors.onSurfaceMuted, false);
+                mdnsStatusTv = makeText("Tap Scan Wi-Fi to auto-discover pairing & connect services.", 11.5f, () -> colors.onSurfaceMuted, false);
                 mdnsStatusTv.setPadding(0, 0, 0, dp(6));
                 android11Body.addView(mdnsStatusTv);
 
@@ -878,38 +962,38 @@ final class TvSetupWizard {
 
                 scanMdnsBtn.setOnClickListener(v -> triggerMdnsScan());
 
-                TextView manualLbl = makeText("Or enter manually:", 12f, colors.onSurfaceVariant, true);
+                TextView manualLbl = makeText("Or enter manually:", 12f, () -> colors.onSurfaceVariant, true);
                 manualLbl.setPadding(0, dp(10), 0, dp(6));
                 android11Body.addView(manualLbl);
 
                 pairEndpointInput = makeInput("Pairing IP:port (e.g. 192.168.1.50:37123)",
                         InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
                 android11Body.addView(pairEndpointInput, new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, dp(44)));
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
 
                 LinearLayout codeRow = new LinearLayout(activity);
                 codeRow.setOrientation(LinearLayout.HORIZONTAL);
                 codeRow.setPadding(0, dp(8), 0, 0);
                 pairCodeInput = makeInput("6-digit code", InputType.TYPE_CLASS_NUMBER);
                 pairCodeInput.setFilters(new InputFilter[]{new InputFilter.LengthFilter(6)});
-                LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(0, dp(44), 1f);
+                LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(0, dp(48), 1f);
                 cLp.rightMargin = dp(8);
                 codeRow.addView(pairCodeInput, cLp);
 
                 connectPortInput = makeInput("Connect port", InputType.TYPE_CLASS_NUMBER);
                 connectPortInput.setFilters(new InputFilter[]{new InputFilter.LengthFilter(5)});
-                codeRow.addView(connectPortInput, new LinearLayout.LayoutParams(0, dp(44), 1f));
+                codeRow.addView(connectPortInput, new LinearLayout.LayoutParams(0, dp(48), 1f));
                 android11Body.addView(codeRow);
 
                 pairSubmitBtn = secondaryButton("Pair & Connect");
                 pairSubmitBtn.setGravity(Gravity.CENTER);
                 LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, dp(44));
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(48));
                 pLp.topMargin = dp(8);
                 pairSubmitBtn.setOnClickListener(v -> triggerWirelessPairing());
                 android11Body.addView(pairSubmitBtn, pLp);
 
-                pairStatusTv = makeText("", 12f, colors.onSurfaceVariant, false);
+                pairStatusTv = makeText("", 12f, () -> colors.onSurfaceVariant, false);
                 pairStatusTv.setVisibility(View.GONE);
                 pairStatusTv.setPadding(0, dp(6), 0, 0);
                 android11Body.addView(pairStatusTv);
@@ -919,12 +1003,12 @@ final class TvSetupWizard {
             portRow.setOrientation(LinearLayout.HORIZONTAL);
             portRow.setGravity(Gravity.CENTER_VERTICAL);
             portRow.setPadding(0, dp(10), 0, 0);
-            TextView portLbl = makeText("Custom ADB port", 12.5f, colors.onSurfaceVariant, true);
+            TextView portLbl = makeText("Custom ADB port", 12.5f, () -> colors.onSurfaceVariant, true);
             portRow.addView(portLbl, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
             portInput = makeInput(String.valueOf(DEFAULT_ADB_PORT), InputType.TYPE_CLASS_NUMBER);
             portInput.setText(String.valueOf(activePort));
             portInput.setFilters(new InputFilter[]{new InputFilter.LengthFilter(5)});
-            portRow.addView(portInput, new LinearLayout.LayoutParams(dp(96), dp(42)));
+            portRow.addView(portInput, new LinearLayout.LayoutParams(dp(96), dp(48)));
             android11Body.addView(portRow);
 
             infoCard.addView(android11Body);
@@ -951,12 +1035,13 @@ final class TvSetupWizard {
             scanQrStep0.setGravity(Gravity.CENTER);
             scanQrStep0.setOnClickListener(v -> triggerQrScanFromWizard());
             LinearLayout.LayoutParams qrLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(46));
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(48));
             qrLp.topMargin = dp(12);
             body.addView(scanQrStep0, qrLp);
 
             // Skip ADB subtle text action
-            TextView skipBtn = makeText("Skip ADB & Configure Remote", 13.5f, colors.onSurfaceVariant, true);
+            TextView skipBtn = makeText("Skip ADB & Configure Remote", 13.5f, () -> colors.onSurfaceVariant, true);
+            skipBtn.setMinimumHeight(dp(48));
             skipBtn.setGravity(Gravity.CENTER);
             skipBtn.setPadding(dp(16), dp(12), dp(16), dp(12));
             UiKit.attachExpressivePress(skipBtn);
@@ -982,7 +1067,7 @@ final class TvSetupWizard {
             findTvBtn.setEnabled(false);
             findTvBtn.setAlpha(0.65f);
             findTvBtn.setText("Searching…");
-            showStep0Status("Scanning Wi-Fi for your TV…", colors.onSurfaceVariant);
+            showStep0Status("Scanning Wi-Fi for your TV…", () -> colors.onSurfaceVariant);
             try {
                 host.findTv(
                         found -> safeUi(() -> {
@@ -996,10 +1081,10 @@ final class TvSetupWizard {
                                 ipInput.setText(formatEndpointForField());
                                 if (portInput != null) portInput.setText(String.valueOf(activePort));
                                 UiKit.jellyPop(ipInput, 0.98f, 0.95f, 240);
-                                showStep0Status("Found TV at " + clean, colors.green);
+                                showStep0Status("Found TV at " + clean, () -> colors.green);
                                 probeRemoteForActiveHost();
                             } else {
-                                showStep0Status("No TV found automatically. Type the TV IP above.", colors.warningFg);
+                                showStep0Status("No TV found automatically. Type the TV IP above.", () -> colors.warningFg);
                             }
                         }),
                         err -> safeUi(() -> {
@@ -1010,7 +1095,7 @@ final class TvSetupWizard {
                             String msg = safe(err).trim();
                             showStep0Status(msg.isEmpty()
                                     ? "Couldn't find a TV automatically. Check both devices share Wi-Fi or type its IP."
-                                    : msg, colors.warningFg);
+                                    : msg, () -> colors.warningFg);
                         })
                 );
             } catch (Exception e) {
@@ -1018,13 +1103,13 @@ final class TvSetupWizard {
                 findTvBtn.setEnabled(true);
                 findTvBtn.setAlpha(1f);
                 findTvBtn.setText("Find TV");
-                showStep0Status("Scan unavailable. Enter your TV IP address above.", colors.warningFg);
+                showStep0Status("Scan unavailable. Enter your TV IP address above.", () -> colors.warningFg);
             }
         }
 
-        private void showStep0Status(String msg, int color) {
+        private void showStep0Status(String msg, IntSupplier color) {
             step0StatusTv.setText(msg);
-            step0StatusTv.setTextColor(color);
+            tint(step0StatusTv, color);
             step0StatusTv.setVisibility(View.VISIBLE);
         }
 
@@ -1063,11 +1148,11 @@ final class TvSetupWizard {
                 row.setOrientation(LinearLayout.HORIZONTAL);
                 row.setGravity(Gravity.CENTER_VERTICAL);
                 row.setPadding(dp(10), dp(8), dp(10), dp(8));
-                row.setBackground(UiKit.ripple(activity, colors.surfaceHigh, 12, 0x1AFFFFFF));
+                backdrop(row, () -> UiKit.ripple(activity, colors.surfaceHigh, 12, colors.ripple));
 
                 TextView lbl = makeText(
                         (svc.isPairing() ? "PAIR · " : "CONNECT · ") + svc.endpoint(),
-                        12.5f, svc.isPairing() ? colors.primary : colors.green, true);
+                        12.5f, () -> svc.isPairing() ? colors.primary : colors.green, true);
                 row.addView(lbl, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
                 row.setOnClickListener(v -> {
                     if (svc.isPairing()) {
@@ -1093,14 +1178,14 @@ final class TvSetupWizard {
             AdbTransport.Endpoint ep = AdbMdnsDiscovery.parseHostAndPortStrict(epRaw);
             if (ep == null) {
                 pairStatusTv.setText("Enter pairing IP:port (e.g. 192.168.1.50:37123).");
-                pairStatusTv.setTextColor(colors.error);
+                tint(pairStatusTv, () -> colors.error);
                 pairStatusTv.setVisibility(View.VISIBLE);
                 return;
             }
             String code = pairCodeInput.getText() == null ? "" : pairCodeInput.getText().toString().trim();
             if (code.length() != 6) {
                 pairStatusTv.setText("Enter the 6-digit pairing code shown on your TV.");
-                pairStatusTv.setTextColor(colors.error);
+                tint(pairStatusTv, () -> colors.error);
                 pairStatusTv.setVisibility(View.VISIBLE);
                 return;
             }
@@ -1121,7 +1206,7 @@ final class TvSetupWizard {
             pairSubmitBtn.setEnabled(false);
             pairSubmitBtn.setAlpha(0.65f);
             pairStatusTv.setText("Pairing with " + ep.host + ":" + ep.port + "…");
-            pairStatusTv.setTextColor(colors.onSurfaceVariant);
+            tint(pairStatusTv, () -> colors.onSurfaceVariant);
             pairStatusTv.setVisibility(View.VISIBLE);
 
             final int finalConnectPort = connectPort;
@@ -1140,7 +1225,7 @@ final class TvSetupWizard {
                         }
                         if (pairStatusTv != null) {
                             pairStatusTv.setText(message);
-                            pairStatusTv.setTextColor(ok ? colors.green : colors.error);
+                            tint(pairStatusTv, () -> ok ? colors.green : colors.error);
                             pairStatusTv.setVisibility(View.VISIBLE);
                         }
                         if (ok) {
@@ -1162,13 +1247,13 @@ final class TvSetupWizard {
         private void startSetupFromStep0() {
             String raw = ipInput.getText() != null ? ipInput.getText().toString().trim() : "";
             if (raw.isEmpty()) {
-                showStep0Status("Enter your TV's IP address or tap Find TV first.", colors.error);
+                showStep0Status("Enter your TV's IP address or tap Find TV first.", () -> colors.error);
                 UiKit.jellyPop(ipInput, 1.03f, 0.95f, 220);
                 return;
             }
             parseAndStoreEndpoint(raw, readPortField());
             if (activeHost.isEmpty() || activeHost.contains(" ")) {
-                showStep0Status("That doesn't look like a valid IP or hostname (e.g. 192.168.1.50).", colors.error);
+                showStep0Status("That doesn't look like a valid IP or hostname (e.g. tv.local).", () -> colors.error);
                 UiKit.jellyPop(ipInput, 1.03f, 0.95f, 220);
                 return;
             }
@@ -1210,7 +1295,7 @@ final class TvSetupWizard {
             // Glowing live banner
             LinearLayout banner = new LinearLayout(activity);
             banner.setOrientation(LinearLayout.VERTICAL);
-            banner.setBackground(UiKit.outlined(activity,
+            backdrop(banner, () -> UiKit.outlined(activity,
                     colors.surfaceContainer, 22,
                     UiKit.Colors.applyAlpha(colors.primary, 0x66), 1.2f));
             banner.setPadding(dp(16), dp(14), dp(16), dp(14));
@@ -1219,23 +1304,23 @@ final class TvSetupWizard {
             bTop.setOrientation(LinearLayout.HORIZONTAL);
             bTop.setGravity(Gravity.CENTER_VERTICAL);
 
-            provPulseDot = new StepDotPulseView(activity, colors.primary);
+            provPulseDot = new StepDotPulseView(activity, () -> colors.primary);
             LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(14), dp(14));
             dotLp.rightMargin = dp(10);
             bTop.addView(provPulseDot, dotLp);
 
-            provBannerTitle = makeText("Preparing setup…", 16f, colors.onSurface, true);
+            provBannerTitle = makeText("Preparing setup…", 16f, () -> colors.onSurface, true);
             bTop.addView(provBannerTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-            provPercentTv = makeText("0%", 14f, colors.primary, true);
+            provPercentTv = makeText("0%", 14f, () -> colors.primary, true);
             bTop.addView(provPercentTv);
             banner.addView(bTop);
 
-            provBannerSub = makeText("Target: " + formatEndpointForField(), 12.5f, colors.onSurfaceVariant, false);
+            provBannerSub = makeText("Target: " + formatEndpointForField(), 12.5f, () -> colors.onSurfaceVariant, false);
             provBannerSub.setPadding(dp(24), dp(3), 0, dp(10));
             banner.addView(provBannerSub);
 
-            provProgressBar = new AnimatedProgressBar(activity, colors.surfaceHighest, colors.primary, colors.green, colors.error);
+            provProgressBar = new AnimatedProgressBar(activity, colors);
             banner.addView(provProgressBar, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, dp(8)));
 
@@ -1245,7 +1330,7 @@ final class TvSetupWizard {
             provDirectCard = new LinearLayout(activity);
             provDirectCard.setOrientation(LinearLayout.HORIZONTAL);
             provDirectCard.setGravity(Gravity.CENTER_VERTICAL);
-            provDirectCard.setBackground(UiKit.outlined(activity,
+            backdrop(provDirectCard, () -> UiKit.outlined(activity,
                     colors.surfaceContainer, 18,
                     UiKit.Colors.applyAlpha(colors.green, 0x77), 1.1f));
             provDirectCard.setPadding(dp(14), dp(12), dp(12), dp(12));
@@ -1253,9 +1338,9 @@ final class TvSetupWizard {
 
             LinearLayout directTextCol = new LinearLayout(activity);
             directTextCol.setOrientation(LinearLayout.VERTICAL);
-            TextView directTitle = makeText("Rox Launcher detected", 13.5f, colors.onSurface, true);
+            TextView directTitle = makeText("Rox Launcher detected", 13.5f, () -> colors.onSurface, true);
             directTextCol.addView(directTitle);
-            TextView directSub = makeText("Skip ADB and pair straight to the remote.", 12f, colors.onSurfaceVariant, false);
+            TextView directSub = makeText("Skip ADB and pair straight to the remote.", 12f, () -> colors.onSurfaceVariant, false);
             directSub.setPadding(0, dp(2), dp(8), 0);
             directTextCol.addView(directSub);
             provDirectCard.addView(directTextCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -1265,13 +1350,13 @@ final class TvSetupWizard {
             provDirectBtn.setPadding(dp(12), dp(8), dp(12), dp(8));
             provDirectBtn.setOnClickListener(v -> connectDirectFromStep1());
             provDirectCard.addView(provDirectBtn, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)));
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)));
             TextView directQrBtn = secondaryButton("QR");
             directQrBtn.setTextSize(12.5f);
             directQrBtn.setPadding(dp(12), dp(8), dp(12), dp(8));
             directQrBtn.setOnClickListener(v -> triggerQrScanFromWizard());
             LinearLayout.LayoutParams dqrLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(40));
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(48));
             dqrLp.leftMargin = dp(6);
             provDirectCard.addView(directQrBtn, dqrLp);
             body.addView(provDirectCard, cardMargin(10));
@@ -1288,14 +1373,14 @@ final class TvSetupWizard {
             body.addView(provHwChips, cardMargin(12));
 
             // Friendly error hint card
-            provErrorCard = makeCard(18, colors.errorContainer);
+            provErrorCard = makeCard(18, () -> colors.errorContainer);
             provErrorCard.setVisibility(View.GONE);
-            provErrorTitle = makeText("Setup paused", 14.5f, colors.error, true);
+            provErrorTitle = makeText("Setup paused", 14.5f, () -> colors.error, true);
             provErrorCard.addView(provErrorTitle);
-            provErrorMsg = makeText("", 13f, colors.onSurface, false);
+            provErrorMsg = makeText("", 13f, () -> colors.onSurface, false);
             provErrorMsg.setPadding(0, dp(4), 0, 0);
             provErrorCard.addView(provErrorMsg);
-            provErrorHint = makeText("", 12.5f, colors.warningFg, true);
+            provErrorHint = makeText("", 12.5f, () -> colors.warningFg, true);
             provErrorHint.setPadding(0, dp(8), 0, 0);
             provErrorCard.addView(provErrorHint);
             body.addView(provErrorCard, cardMargin(12));
@@ -1328,11 +1413,11 @@ final class TvSetupWizard {
             markStepActive(provRows, 0, PROVISION_DEFAULT_LABELS[0], "Connecting to " + activeHost + ":" + activePort);
             provBannerTitle.setText("Connecting ADB…");
             provBannerSub.setText("Watch your TV screen and tap Allow if prompted");
-            provBannerTitle.setTextColor(colors.onSurface);
-            provPulseDot.setColor(colors.primary);
+            tint(provBannerTitle, () -> colors.onSurface);
+            provPulseDot.setColor(() -> colors.primary);
             provPulseDot.start();
             provPercentTv.setText("2%");
-            provPercentTv.setTextColor(colors.primary);
+            tint(provPercentTv, () -> colors.primary);
             provProgressBar.setIndeterminate(true);
             provProgressBar.setCompleteState(false, false);
             provProgressBar.setProgress(2, true);
@@ -1376,8 +1461,8 @@ final class TvSetupWizard {
                             provProgressBar.setCompleteState(true, false);
                             provProgressBar.setProgress(100, true);
                             provPercentTv.setText("100%");
-                            provPercentTv.setTextColor(colors.green);
-                            provPulseDot.setColor(colors.green);
+                            tint(provPercentTv, () -> colors.green);
+                            provPulseDot.setColor(() -> colors.green);
                             provBannerTitle.setText("TV Ready for Personalization");
                             provBannerSub.setText("All components verified and paired smoothly.");
                             populateHwChips(provHwChips, summary);
@@ -1389,8 +1474,8 @@ final class TvSetupWizard {
                         } else {
                             markActiveAsError(provRows);
                             provProgressBar.setCompleteState(false, true);
-                            provPercentTv.setTextColor(colors.error);
-                            provPulseDot.setColor(colors.error);
+                            tint(provPercentTv, () -> colors.error);
+                            provPulseDot.setColor(() -> colors.error);
                             provBannerTitle.setText("Setup needs a quick check");
                             String err = summary != null && !summary.error.isEmpty()
                                     ? summary.error : "Could not finish provisioning on the TV.";
@@ -1434,7 +1519,7 @@ final class TvSetupWizard {
             }
             provPulseDot.stop();
             provProgressBar.setIndeterminate(false);
-            provPulseDot.setColor(colors.warningFg);
+            provPulseDot.setColor(() -> colors.warningFg);
             provBannerTitle.setText("Setup cancelled");
             provBannerSub.setText("Tap Retry Setup whenever you're ready.");
             markActiveAsError(provRows);
@@ -1499,7 +1584,7 @@ final class TvSetupWizard {
             } catch (Exception ignored) {
             }
             provErrorCard.setVisibility(View.GONE);
-            provPulseDot.setColor(colors.primary);
+            provPulseDot.setColor(() -> colors.primary);
             provPulseDot.start();
             provProgressBar.setIndeterminate(true);
             provBannerTitle.setText("Pairing directly over Wi-Fi…");
@@ -1525,7 +1610,7 @@ final class TvSetupWizard {
                                 connectingDirect = false;
                                 provPulseDot.stop();
                                 provProgressBar.setIndeterminate(false);
-                                provPulseDot.setColor(colors.warningFg);
+                                provPulseDot.setColor(() -> colors.warningFg);
                                 provBannerTitle.setText("Direct pairing didn't finish");
                                 provBannerSub.setText("Tap Allow on your TV and retry Connect to Remote.");
                                 updateDirectConnectUi();
@@ -1543,21 +1628,21 @@ final class TvSetupWizard {
 
         private void populateHwChips(ChipFlowLayout flow, ProvisionSummary s) {
             flow.removeAllViews();
-            if (!s.tvModel.isEmpty()) flow.addView(infoChip(s.tvModel, colors.surfaceHigh, colors.onSurface));
-            if (!s.abi.isEmpty()) flow.addView(infoChip(s.abi, colors.surfaceHigh, colors.onSurface));
-            if (!s.androidRelease.isEmpty()) flow.addView(infoChip("Android " + s.androidRelease, colors.surfaceHigh, colors.onSurface));
+            if (!s.tvModel.isEmpty()) flow.addView(infoChip(s.tvModel, () -> colors.surfaceHigh, () -> colors.onSurface));
+            if (!s.abi.isEmpty()) flow.addView(infoChip(s.abi, () -> colors.surfaceHigh, () -> colors.onSurface));
+            if (!s.androidRelease.isEmpty()) flow.addView(infoChip("Android " + s.androidRelease, () -> colors.surfaceHigh, () -> colors.onSurface));
             if (s.ramMb > 0) {
                 String ram = s.ramMb >= 950 && s.ramMb <= 1150 ? "1 GB RAM" : (s.ramMb + " MB RAM");
-                flow.addView(infoChip(ram, colors.surfaceHigh, colors.onSurface));
+                flow.addView(infoChip(ram, () -> colors.surfaceHigh, () -> colors.onSurface));
             }
             if (!s.artifactSource.isEmpty()) {
                 String src = "github".equalsIgnoreCase(s.artifactSource) ? "GitHub"
                         : "bundled".equalsIgnoreCase(s.artifactSource) ? "Offline Bundled"
                         : "Mixed";
-                flow.addView(infoChip(src, colors.primaryContainer, colors.onPrimaryContainer));
+                flow.addView(infoChip(src, () -> colors.primaryContainer, () -> colors.onPrimaryContainer));
             }
-            if (s.tvdRunning) flow.addView(infoChip("tvd Running", UiKit.Colors.applyAlpha(colors.green, 0x2A), colors.green));
-            if (s.healthOk) flow.addView(infoChip("Health OK", UiKit.Colors.applyAlpha(colors.green, 0x2A), colors.green));
+            if (s.tvdRunning) flow.addView(infoChip("tvd Running", () -> UiKit.Colors.applyAlpha(colors.green, 0x2A), () -> colors.green));
+            if (s.healthOk) flow.addView(infoChip("Health OK", () -> UiKit.Colors.applyAlpha(colors.green, 0x2A), () -> colors.green));
         }
 
         // ------------------------------------------------------------ Step 2: Personalize Preferences
@@ -1566,13 +1651,22 @@ final class TvSetupWizard {
             ScrollView sv = makeScroll();
             LinearLayout body = makeScrollBody();
 
-            body.addView(makeText("Personalize Your TV", 22f, colors.onSurface, true));
-            TextView intro = makeText("Tap presets & switches — zero prompt typing needed.", 13f, colors.onSurfaceVariant, false);
+            body.addView(makeText("Personalize Your TV", 22f, () -> colors.onSurface, true));
+            TextView intro = makeText("Choose your phone’s appearance and a TV preset.", 13f, () -> colors.onSurfaceVariant, false);
             intro.setPadding(0, dp(3), 0, dp(12));
             body.addView(intro);
 
+            LinearLayout appearance = makeCard(22, () -> colors.surfaceContainer);
+            themePreview = new ThemePreviewView(activity, colors);
+            appearance.addView(themePreview, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(144)));
+            appearanceControls = new FrameLayout(activity);
+            bindAppearanceControls();
+            appearance.addView(appearanceControls, matchWrap());
+            body.addView(appearance, cardMargin(14));
+
             // Style Presets 2x2 Grid
-            body.addView(sectionLabel("Style Preset"));
+            body.addView(sectionLabel("TV Style Preset"));
             String[][] presets = {
                     {"minimal", "Minimal", "Clean dock, calm wall"},
                     {"family", "Family", "Big icons, safe DNS"},
@@ -1592,24 +1686,24 @@ final class TvSetupWizard {
             body.addView(rowB, cardMargin(14));
 
             // Greeting Name Card
-            LinearLayout greetCard = makeCard(20, colors.surfaceContainer);
-            greetCard.addView(makeText("Greeting Name", 13.5f, colors.onSurface, true));
+            LinearLayout greetCard = makeCard(20, () -> colors.surfaceContainer);
+            greetCard.addView(makeText("Greeting Name", 13.5f, () -> colors.onSurface, true));
             greetingInput = makeInput("e.g., Ashween", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_WORDS);
             greetingInput.setFilters(new InputFilter[]{new InputFilter.LengthFilter(24)});
             LinearLayout.LayoutParams gLp = matchWrap();
-            gLp.height = dp(46);
+            gLp.height = dp(48);
             gLp.topMargin = dp(8);
             greetCard.addView(greetingInput, gLp);
             body.addView(greetCard, cardMargin(12));
 
             // Voice Language Card
-            LinearLayout langCard = makeCard(20, colors.surfaceContainer);
+            LinearLayout langCard = makeCard(20, () -> colors.surfaceContainer);
             LinearLayout langHead = new LinearLayout(activity);
             langHead.setOrientation(LinearLayout.HORIZONTAL);
             langHead.setGravity(Gravity.CENTER_VERTICAL);
-            langHead.addView(makeText("Voice Language", 13.5f, colors.onSurface, true),
+            langHead.addView(makeText("Voice Language", 13.5f, () -> colors.onSurface, true),
                     new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            micPermBtn = pillButton("Enable Mic", colors.primaryContainer, colors.onPrimaryContainer, 11.5f, 12, 6);
+            micPermBtn = pillButton("Enable Mic", () -> colors.primaryContainer, () -> colors.onPrimaryContainer, 11.5f, 12, 6);
             micPermBtn.setOnClickListener(v -> {
                 try {
                     host.requestMicPermission();
@@ -1643,10 +1737,10 @@ final class TvSetupWizard {
             body.addView(langCard, cardMargin(12));
 
             // Launcher Look Card
-            LinearLayout lookCard = makeCard(20, colors.surfaceContainer);
-            lookCard.addView(makeText("Launcher Look", 13.5f, colors.onSurface, true));
+            LinearLayout lookCard = makeCard(20, () -> colors.surfaceContainer);
+            lookCard.addView(makeText("Launcher Look", 13.5f, () -> colors.onSurface, true));
 
-            TextView colLbl = makeText("Grid Columns", 12.5f, colors.onSurfaceVariant, true);
+            TextView colLbl = makeText("Grid Columns", 12.5f, () -> colors.onSurfaceVariant, true);
             colLbl.setPadding(0, dp(10), 0, dp(6));
             lookCard.addView(colLbl);
 
@@ -1657,7 +1751,7 @@ final class TvSetupWizard {
                     13.5f, 4f,
                     idx -> prefs.columns = 4 + idx);
             lookCard.addView(colSeg, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(42)));
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
 
             wallpaperSwitch = makeSwitchRow(lookCard, "Wallpapers", "Rotate background photos on TV Home",
                     prefs.useWallpaper, (checked) -> {
@@ -1669,17 +1763,16 @@ final class TvSetupWizard {
             timerHead.setOrientation(LinearLayout.HORIZONTAL);
             timerHead.setGravity(Gravity.CENTER_VERTICAL);
             timerHead.setPadding(0, dp(8), 0, 0);
-            timerHead.addView(makeText("Wallpaper Timer", 12.5f, colors.onSurfaceVariant, true),
+            timerHead.addView(makeText("Wallpaper Timer", 12.5f, () -> colors.onSurfaceVariant, true),
                     new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            wallpaperSecVal = makeText(prefs.wallpaperSeconds + "s", 12.5f, colors.primary, true);
+            wallpaperSecVal = makeText(prefs.wallpaperSeconds + "s", 12.5f, () -> colors.primary, true);
             timerHead.addView(wallpaperSecVal);
             lookCard.addView(timerHead);
 
             wallpaperSeek = new SeekBar(activity);
+            wallpaperSeek.setMinimumHeight(dp(48));
             wallpaperSeek.setMax(22); // 10s + step * 5s -> 10..120s
-            wallpaperSeek.setProgressTintList(ColorStateList.valueOf(colors.primary));
-            wallpaperSeek.setThumbTintList(ColorStateList.valueOf(colors.primary));
-            wallpaperSeek.setProgressBackgroundTintList(ColorStateList.valueOf(colors.surfaceHighest));
+            styleSeekBar(wallpaperSeek);
             wallpaperSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
                 @Override
                 public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
@@ -1700,9 +1793,9 @@ final class TvSetupWizard {
             body.addView(lookCard, cardMargin(12));
 
             // Quick HDMI Toggle Card
-            LinearLayout hdmiCard = makeCard(20, colors.surfaceContainer);
-            hdmiCard.addView(makeText("Quick HDMI Toggle", 13.5f, colors.onSurface, true));
-            TextView hdmiSub = makeText("Adds a 1-tap input shortcut (e.g. CCTV or console).", 12f, colors.onSurfaceVariant, false);
+            LinearLayout hdmiCard = makeCard(20, () -> colors.surfaceContainer);
+            hdmiCard.addView(makeText("Quick HDMI Toggle", 13.5f, () -> colors.onSurface, true));
+            TextView hdmiSub = makeText("Adds a 1-tap input shortcut (e.g. CCTV or console).", 12f, () -> colors.onSurfaceVariant, false);
             hdmiSub.setPadding(0, dp(2), 0, dp(8));
             hdmiCard.addView(hdmiSub);
 
@@ -1713,17 +1806,17 @@ final class TvSetupWizard {
             hdmiNameRow.setOrientation(LinearLayout.HORIZONTAL);
             hdmiNameRow.setGravity(Gravity.CENTER_VERTICAL);
             hdmiNameRow.setPadding(0, dp(10), 0, 0);
-            hdmiNameRow.addView(makeText("Short label (max 5 chars)", 12.5f, colors.onSurfaceVariant, true),
+            hdmiNameRow.addView(makeText("Short label (max 5 chars)", 12.5f, () -> colors.onSurfaceVariant, true),
                     new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
             hdmiLabelInput = makeInput("CCTV", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS);
             hdmiLabelInput.setFilters(new InputFilter[]{new InputFilter.LengthFilter(5)});
-            hdmiNameRow.addView(hdmiLabelInput, new LinearLayout.LayoutParams(dp(96), dp(42)));
+            hdmiNameRow.addView(hdmiLabelInput, new LinearLayout.LayoutParams(dp(96), dp(48)));
             hdmiCard.addView(hdmiNameRow);
             body.addView(hdmiCard, cardMargin(12));
 
             // Optimization & Privacy Card
-            LinearLayout optCard = makeCard(20, colors.surfaceContainer);
-            optCard.addView(makeText("Optimization & Privacy", 13.5f, colors.onSurface, true));
+            LinearLayout optCard = makeCard(20, () -> colors.surfaceContainer);
+            optCard.addView(makeText("Optimization & Privacy", 13.5f, () -> colors.onSurface, true));
             defaultHomeSwitch = makeSwitchRow(optCard,
                     "Set Rox Launcher as default home",
                     "Reversibly disables competing stock launchers if needed (can be undone anytime)",
@@ -1765,9 +1858,9 @@ final class TvSetupWizard {
             body.addView(optCard, cardMargin(12));
 
             // AI Provider Card
-            LinearLayout aiCard = makeCard(20, colors.surfaceContainer);
-            aiCard.addView(makeText("AI Planner Provider", 13.5f, colors.onSurface, true));
-            TextView aiNote = makeText("Keys stay private on this phone — never sent to your TV.", 12f, colors.onSurfaceVariant, false);
+            LinearLayout aiCard = makeCard(20, () -> colors.surfaceContainer);
+            aiCard.addView(makeText("AI Planner Provider", 13.5f, () -> colors.onSurface, true));
+            TextView aiNote = makeText("Keys stay private on this phone — never sent to your TV.", 12f, () -> colors.onSurfaceVariant, false);
             aiNote.setPadding(0, dp(2), 0, dp(8));
             aiCard.addView(aiNote);
 
@@ -1790,8 +1883,8 @@ final class TvSetupWizard {
             keyRow.setGravity(Gravity.CENTER_VERTICAL);
             aiKeyInput = makeInput("Paste API key…", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
             aiKeyInput.setTransformationMethod(PasswordTransformationMethod.getInstance());
-            keyRow.addView(aiKeyInput, new LinearLayout.LayoutParams(0, dp(46), 1f));
-            aiKeyToggleBtn = pillButton("Show", colors.surfaceHigh, colors.onSurfaceVariant, 11.5f, 12, 10);
+            keyRow.addView(aiKeyInput, new LinearLayout.LayoutParams(0, dp(48), 1f));
+            aiKeyToggleBtn = pillButton("Show", () -> colors.surfaceHigh, () -> colors.onSurfaceVariant, 11.5f, 12, 10);
             aiKeyToggleBtn.setOnClickListener(v -> {
                 aiKeyVisible = !aiKeyVisible;
                 aiKeyInput.setTransformationMethod(aiKeyVisible ? null : PasswordTransformationMethod.getInstance());
@@ -1799,33 +1892,34 @@ final class TvSetupWizard {
                 aiKeyToggleBtn.setText(aiKeyVisible ? "Hide" : "Show");
             });
             LinearLayout.LayoutParams ktLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(46));
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(48));
             ktLp.leftMargin = dp(8);
             keyRow.addView(aiKeyToggleBtn, ktLp);
             aiFieldsBox.addView(keyRow);
 
-            aiLocalUrlLabel = makeText("Local Server URL", 12f, colors.onSurfaceVariant, true);
+            aiLocalUrlLabel = makeText("Local Server URL", 12f, () -> colors.onSurfaceVariant, true);
             aiLocalUrlLabel.setPadding(0, dp(8), 0, dp(4));
             aiFieldsBox.addView(aiLocalUrlLabel);
 
             aiLocalUrlInput = makeInput("http://192.168.1.100:11434/v1/chat/completions",
                     InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
             LinearLayout.LayoutParams luLp = matchWrap();
-            luLp.height = dp(46);
+            luLp.height = dp(48);
             aiFieldsBox.addView(aiLocalUrlInput, luLp);
 
-            TextView modelLbl = makeText("Custom Model (optional)", 12f, colors.onSurfaceVariant, true);
+            TextView modelLbl = makeText("Custom Model (optional)", 12f, () -> colors.onSurfaceVariant, true);
             modelLbl.setPadding(0, dp(8), 0, dp(4));
             aiFieldsBox.addView(modelLbl);
 
             aiModelInput = makeInput("", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
             LinearLayout.LayoutParams mdLp = matchWrap();
-            mdLp.height = dp(46);
+            mdLp.height = dp(48);
             aiFieldsBox.addView(aiModelInput, mdLp);
 
             aiCard.addView(aiFieldsBox);
 
-            TextView skipAiBtn = makeText("Skip AI (use smart offline defaults)", 12.5f, colors.primary, true);
+            TextView skipAiBtn = makeText("Skip AI (use smart offline defaults)", 12.5f, () -> colors.primary, true);
+            skipAiBtn.setMinimumHeight(dp(48));
             skipAiBtn.setGravity(Gravity.CENTER);
             skipAiBtn.setPadding(dp(8), dp(12), dp(8), dp(4));
             UiKit.attachExpressivePress(skipAiBtn);
@@ -1837,23 +1931,23 @@ final class TvSetupWizard {
 
             aiInlineErrorBox = new LinearLayout(activity);
             aiInlineErrorBox.setOrientation(LinearLayout.VERTICAL);
-            aiInlineErrorBox.setBackground(UiKit.shape(activity, colors.errorContainer, 14));
+            backdrop(aiInlineErrorBox, () -> UiKit.shape(activity, colors.errorContainer, 14));
             aiInlineErrorBox.setPadding(dp(12), dp(10), dp(12), dp(10));
             aiInlineErrorBox.setVisibility(View.GONE);
 
-            aiInlineErrorTv = makeText("", 12.5f, colors.error, false);
+            aiInlineErrorTv = makeText("", 12.5f, () -> colors.error, false);
             aiInlineErrorBox.addView(aiInlineErrorTv);
 
             LinearLayout errActions = new LinearLayout(activity);
             errActions.setOrientation(LinearLayout.HORIZONTAL);
             errActions.setPadding(0, dp(8), 0, 0);
 
-            TextView retryAiBtn = pillButton("Retry", colors.surfaceHigh, colors.onSurface, 11.5f, 12, 6);
+            TextView retryAiBtn = pillButton("Retry", () -> colors.surfaceHigh, () -> colors.onSurface, 11.5f, 12, 6);
             retryAiBtn.setOnClickListener(v -> triggerGeneratePlan(false));
             errActions.addView(retryAiBtn);
 
-            TextView offlineBtn = pillButton("Use Offline Defaults", colors.primaryContainer,
-                    colors.onPrimaryContainer, 11.5f, 12, 6);
+            TextView offlineBtn = pillButton("Use Offline Defaults", () -> colors.primaryContainer,
+                    () -> colors.onPrimaryContainer, 11.5f, 12, 6);
             offlineBtn.setOnClickListener(v -> triggerGeneratePlan(true));
             LinearLayout.LayoutParams obLp = wrapWrap();
             obLp.leftMargin = dp(8);
@@ -1881,8 +1975,8 @@ final class TvSetupWizard {
             card.setPadding(dp(12), dp(12), dp(12), dp(12));
             UiKit.attachExpressivePress(card);
 
-            TextView t = makeText(spec[1], 14f, colors.onSurface, true);
-            TextView s = makeText(spec[2], 11.5f, colors.onSurfaceVariant, false);
+            TextView t = makeText(spec[1], 14f, () -> colors.onSurface, true);
+            TextView s = makeText(spec[2], 11.5f, () -> colors.onSurfaceVariant, false);
             s.setPadding(0, dp(2), 0, 0);
             card.addView(t);
             card.addView(s);
@@ -1946,13 +2040,13 @@ final class TvSetupWizard {
         private void syncPrefsWidgets() {
             for (Map.Entry<String, View> e : presetCards.entrySet()) {
                 boolean active = e.getKey().equals(prefs.preset);
-                e.getValue().setBackground(active
+                backdrop(e.getValue(), () -> active
                         ? UiKit.outlined(activity, colors.primaryContainer, 18, colors.primary, 1.5f)
                         : UiKit.outlined(activity, colors.surfaceContainer, 18,
                                 UiKit.Colors.applyAlpha(colors.outlineVariant, 0x66), 1f));
-                presetTitles.get(e.getKey()).setTextColor(active ? colors.onPrimaryContainer : colors.onSurface);
-                presetSubs.get(e.getKey()).setTextColor(active
-                        ? UiKit.Colors.applyAlpha(colors.onPrimaryContainer, 0xCC)
+                tint(presetTitles.get(e.getKey()), () -> active ? colors.onPrimaryContainer : colors.onSurface);
+                tint(presetSubs.get(e.getKey()), () -> active
+                        ? colors.onPrimaryContainer
                         : colors.onSurfaceVariant);
             }
             updateChipGroup(langChips, prefs.voiceLang);
@@ -2206,31 +2300,31 @@ final class TvSetupWizard {
 
         private FrameLayout buildThinkingOverlay() {
             FrameLayout overlay = new FrameLayout(activity);
-            overlay.setBackgroundColor(UiKit.Colors.applyAlpha(colors.surface, 0xE6));
+            backdrop(overlay, () -> new ColorDrawable(UiKit.Colors.applyAlpha(colors.surface, 0xE6)));
             overlay.setClickable(true);
             overlay.setFocusable(true);
 
-            LinearLayout card = makeCard(24, colors.surfaceContainer);
+            LinearLayout card = makeCard(24, () -> colors.surfaceContainer);
             card.setGravity(Gravity.CENTER_HORIZONTAL);
             card.setPadding(dp(26), dp(26), dp(26), dp(22));
-            card.setBackground(UiKit.outlined(activity, colors.surfaceContainer, 24,
+            backdrop(card, () -> UiKit.outlined(activity, colors.surfaceContainer, 24,
                     UiKit.Colors.applyAlpha(colors.primary, 0x55), 1.2f));
 
-            thinkingRing = new ProgressRingView(activity, colors.surfaceHighest, colors.primary);
+            thinkingRing = new ProgressRingView(activity, colors);
             LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(dp(56), dp(56));
             rLp.bottomMargin = dp(16);
             card.addView(thinkingRing, rLp);
 
-            thinkingStatusTv = makeText("Building your TV plan…", 16f, colors.onSurface, true);
+            thinkingStatusTv = makeText("Building your TV plan…", 16f, () -> colors.onSurface, true);
             thinkingStatusTv.setGravity(Gravity.CENTER);
             card.addView(thinkingStatusTv);
 
-            thinkingSubTv = makeText("Checking installed apps & safety rules", 12.5f, colors.onSurfaceVariant, false);
+            thinkingSubTv = makeText("Checking installed apps & safety rules", 12.5f, () -> colors.onSurfaceVariant, false);
             thinkingSubTv.setGravity(Gravity.CENTER);
             thinkingSubTv.setPadding(0, dp(5), 0, dp(16));
             card.addView(thinkingSubTv);
 
-            TextView cancelBtn = pillButton("Cancel", colors.surfaceHigh, colors.onSurface, 12.5f, 18, 9);
+            TextView cancelBtn = pillButton("Cancel", () -> colors.surfaceHigh, () -> colors.onSurface, 12.5f, 18, 9);
             cancelBtn.setOnClickListener(v -> cancelPlanGeneration());
             card.addView(cancelBtn);
 
@@ -2259,7 +2353,7 @@ final class TvSetupWizard {
             LinearLayout headRow = new LinearLayout(activity);
             headRow.setOrientation(LinearLayout.HORIZONTAL);
             headRow.setGravity(Gravity.CENTER_VERTICAL);
-            headRow.addView(makeText("Review Your Plan", 22f, colors.onSurface, true),
+            headRow.addView(makeText("Review Your Plan", 22f, () -> colors.onSurface, true),
                     new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
             boolean isAi = plan.source != null && plan.source.toLowerCase(Locale.US).startsWith("ai");
@@ -2267,35 +2361,35 @@ final class TvSetupWizard {
                     ? ("✨ " + formatAiSource(plan.source))
                     : "⚡ Offline Smart Defaults";
             TextView srcBadge = infoChip(badgeTxt,
-                    isAi ? colors.primaryContainer : colors.secondaryContainer,
-                    isAi ? colors.onPrimaryContainer : colors.onSecondaryContainer);
+                    () -> isAi ? colors.primaryContainer : colors.secondaryContainer,
+                    () -> isAi ? colors.onPrimaryContainer : colors.onSecondaryContainer);
             headRow.addView(srcBadge);
             reviewContent.addView(headRow, cardMargin(10));
 
             // Summary Card
-            LinearLayout sumCard = makeCard(20, colors.surfaceContainer);
+            LinearLayout sumCard = makeCard(20, () -> colors.surfaceContainer);
             String sumText = nonEmpty(plan.summary,
                     "Ready to apply your personalized launcher layout and safe performance tweaks.");
-            TextView sumTv = makeText(sumText, 13.5f, colors.onSurface, false);
+            TextView sumTv = makeText(sumText, 13.5f, () -> colors.onSurface, false);
             sumTv.setLineSpacing(dp(2), 1.08f);
             sumCard.addView(sumTv);
 
             ChipFlowLayout metaChips = new ChipFlowLayout(activity, dp(6), dp(6));
             if (!safe(plan.greetingName).isEmpty()) {
-                metaChips.addView(infoChip("Hi " + plan.greetingName, colors.surfaceHigh, colors.onSurfaceVariant));
+                metaChips.addView(infoChip("Hi " + plan.greetingName, () -> colors.surfaceHigh, () -> colors.onSurfaceVariant));
             }
-            metaChips.addView(infoChip(plan.columns + "-col Grid", colors.surfaceHigh, colors.onSurfaceVariant));
+            metaChips.addView(infoChip(plan.columns + "-col Grid", () -> colors.surfaceHigh, () -> colors.onSurfaceVariant));
             metaChips.addView(infoChip(plan.useWallpaper
                     ? ("Wallpapers " + plan.wallpaperSeconds + "s")
-                    : "Wallpapers Off", colors.surfaceHigh, colors.onSurfaceVariant));
+                    : "Wallpapers Off", () -> colors.surfaceHigh, () -> colors.onSurfaceVariant));
             metaChips.addView(infoChip(plan.setDefaultHome
                     ? "Default Home: Rox"
                     : "Default Home: Keep current",
-                    plan.setDefaultHome ? colors.primaryContainer : colors.surfaceHigh,
-                    plan.setDefaultHome ? colors.onPrimaryContainer : colors.onSurfaceVariant));
+                    () -> plan.setDefaultHome ? colors.primaryContainer : colors.surfaceHigh,
+                    () -> plan.setDefaultHome ? colors.onPrimaryContainer : colors.onSurfaceVariant));
             if (!safe(plan.quickHdmiInput).isEmpty()) {
                 String lbl = safe(plan.quickHdmiName).isEmpty() ? plan.quickHdmiInput : plan.quickHdmiName;
-                metaChips.addView(infoChip("Quick " + lbl, colors.surfaceHigh, colors.onSurfaceVariant));
+                metaChips.addView(infoChip("Quick " + lbl, () -> colors.surfaceHigh, () -> colors.onSurfaceVariant));
             }
             LinearLayout.LayoutParams mcLp = matchWrap();
             mcLp.topMargin = dp(10);
@@ -2311,11 +2405,11 @@ final class TvSetupWizard {
                 final TextView warnChip = pillButton(
                         "🛡 " + n + " unsafe suggestion" + (n == 1 ? "" : "s")
                                 + (rejectedExpanded ? " blocked  ▴" : " blocked  ▾"),
-                        colors.warningBg, colors.warningFg, 12f, 13, 8);
-                final LinearLayout notesList = makeCard(16, UiKit.Colors.applyAlpha(colors.warningBg, 0xCC));
+                        () -> colors.warningBg, () -> colors.warningFg, 12f, 13, 8);
+                final LinearLayout notesList = makeCard(16, () -> UiKit.Colors.applyAlpha(colors.warningBg, 0xCC));
                 notesList.setVisibility(rejectedExpanded ? View.VISIBLE : View.GONE);
                 for (String note : plan.rejectedNotes) {
-                    TextView nt = makeText("• " + note, 12f, colors.warningFg, false);
+                    TextView nt = makeText("• " + note, 12f, () -> colors.warningFg, false);
                     nt.setPadding(0, dp(2), 0, dp(2));
                     notesList.addView(nt);
                 }
@@ -2334,19 +2428,19 @@ final class TvSetupWizard {
             }
 
             // Inline export / feedback banner
-            reviewToastTv = makeText("", 12.5f, colors.green, true);
+            reviewToastTv = makeText("", 12.5f, () -> colors.green, true);
             reviewToastTv.setVisibility(View.GONE);
             reviewToastTv.setPadding(dp(4), 0, dp(4), dp(8));
             reviewContent.addView(reviewToastTv);
 
             // Dock Order Card
-            LinearLayout dockCard = makeCard(20, colors.surfaceContainer);
+            LinearLayout dockCard = makeCard(20, () -> colors.surfaceContainer);
             LinearLayout dockHead = new LinearLayout(activity);
             dockHead.setOrientation(LinearLayout.HORIZONTAL);
             dockHead.setGravity(Gravity.CENTER_VERTICAL);
-            dockHead.addView(makeText("Dock Apps (" + plan.dockPackages.size() + ")", 14f, colors.onSurface, true),
+            dockHead.addView(makeText("Dock Apps (" + plan.dockPackages.size() + ")", 14f, () -> colors.onSurface, true),
                     new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            TextView addDockBtn = pillButton("+ Add App", colors.primaryContainer, colors.onPrimaryContainer, 11.5f, 12, 6);
+            TextView addDockBtn = pillButton("+ Add App", () -> colors.primaryContainer, () -> colors.onPrimaryContainer, 11.5f, 12, 6);
             addDockBtn.setOnClickListener(v -> openAppPicker("Add App to Dock", plan.dockPackages, pkg -> {
                 plan.dockPackages.add(pkg);
                 plan.hiddenPackages.remove(pkg);
@@ -2357,7 +2451,7 @@ final class TvSetupWizard {
 
             if (plan.dockPackages.isEmpty()) {
                 TextView emptyDock = makeText("No apps pinned yet. Tap + Add App to pin favorites.",
-                        12.5f, colors.onSurfaceVariant, false);
+                        12.5f, () -> colors.onSurfaceVariant, false);
                 emptyDock.setPadding(0, dp(10), 0, dp(2));
                 dockCard.addView(emptyDock);
             } else {
@@ -2374,10 +2468,12 @@ final class TvSetupWizard {
             reviewContent.addView(dockCard, cardMargin(12));
 
             // Hidden Grid Apps Card (collapsible)
-            LinearLayout hiddenCard = makeCard(20, colors.surfaceContainer);
+            LinearLayout hiddenCard = makeCard(20, () -> colors.surfaceContainer);
             final TextView hiddenToggle = makeText(
                     "Hidden from Grid (" + plan.hiddenPackages.size() + (hiddenExpanded ? ")  ▴" : ")  ▾"),
-                    14f, colors.onSurface, true);
+                    14f, () -> colors.onSurface, true);
+            hiddenToggle.setGravity(Gravity.CENTER_VERTICAL);
+            hiddenToggle.setMinimumHeight(dp(48));
             hiddenCard.addView(hiddenToggle);
 
             final LinearLayout hiddenBody = new LinearLayout(activity);
@@ -2386,14 +2482,14 @@ final class TvSetupWizard {
             hiddenBody.setPadding(0, dp(10), 0, 0);
 
             TextView hiddenHint = makeText("Tap a chip to show it again on the TV Home grid.",
-                    12f, colors.onSurfaceVariant, false);
+                    12f, () -> colors.onSurfaceVariant, false);
             hiddenHint.setPadding(0, 0, 0, dp(8));
             hiddenBody.addView(hiddenHint);
 
             ChipFlowLayout hiddenFlow = new ChipFlowLayout(activity, dp(7), dp(7));
             for (String pkg : new ArrayList<>(plan.hiddenPackages)) {
                 TextView chip = pillButton(resolveLabel(plan, pkg) + "  ✕",
-                        colors.surfaceHigh, colors.onSurface, 12f, 11, 7);
+                        () -> colors.surfaceHigh, () -> colors.onSurface, 12f, 11, 7);
                 chip.setOnClickListener(v -> {
                     plan.hiddenPackages.remove(pkg);
                     rebuildReviewContent();
@@ -2401,7 +2497,7 @@ final class TvSetupWizard {
                 hiddenFlow.addView(chip);
             }
             TextView addHiddenBtn = pillButton("+ Hide App",
-                    colors.secondaryContainer, colors.onSecondaryContainer, 11.5f, 11, 7);
+                    () -> colors.secondaryContainer, () -> colors.onSecondaryContainer, 11.5f, 11, 7);
             addHiddenBtn.setOnClickListener(v -> openAppPicker("Hide App from Grid", plan.hiddenPackages, pkg -> {
                 plan.hiddenPackages.add(pkg);
                 plan.dockPackages.remove(pkg);
@@ -2420,10 +2516,10 @@ final class TvSetupWizard {
             reviewContent.addView(hiddenCard, cardMargin(12));
 
             // System Optimizations Preview Card
-            LinearLayout sysCard = makeCard(20, colors.surfaceContainer);
-            sysCard.addView(makeText("System Optimizations", 14f, colors.onSurface, true));
+            LinearLayout sysCard = makeCard(20, () -> colors.surfaceContainer);
+            sysCard.addView(makeText("System Optimizations", 14f, () -> colors.onSurface, true));
 
-            TextView animLbl = makeText("Animation Scale", 12.5f, colors.onSurfaceVariant, true);
+            TextView animLbl = makeText("Animation Scale", 12.5f, () -> colors.onSurfaceVariant, true);
             animLbl.setPadding(0, dp(10), 0, dp(6));
             sysCard.addView(animLbl);
 
@@ -2436,7 +2532,7 @@ final class TvSetupWizard {
             int animIdx = plan.animScale <= 0.1f ? 0 : (plan.animScale <= 0.75f ? 1 : 2);
             animSeg.setSelectedIndex(animIdx, false);
             sysCard.addView(animSeg, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(40)));
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
 
             makeSwitchRow(sysCard, "Clear App Caches", "Frees temporary space safely without signing you out",
                     plan.trimCaches, checked -> plan.trimCaches = checked);
@@ -2468,10 +2564,10 @@ final class TvSetupWizard {
             reviewContent.addView(sysCard, cardMargin(12));
 
             // Optional TV Apps Card (on-demand download; keeps phone APK compact)
-            LinearLayout optAppsCard = makeCard(20, colors.surfaceContainer);
-            optAppsCard.addView(makeText("Optional TV Apps", 14f, colors.onSurface, true));
+            LinearLayout optAppsCard = makeCard(20, () -> colors.surfaceContainer);
+            optAppsCard.addView(makeText("Optional TV Apps", 14f, () -> colors.onSurface, true));
             TextView optAppsSub = makeText("Downloaded on-demand over HTTPS during setup (never bundled in phone APK).",
-                    12f, colors.onSurfaceVariant, false);
+                    12f, () -> colors.onSurfaceVariant, false);
             optAppsSub.setPadding(0, dp(2), 0, dp(4));
             optAppsCard.addView(optAppsSub);
 
@@ -2484,11 +2580,11 @@ final class TvSetupWizard {
             String mrowserAiBadge = AppPlaybookStore.badgeFor(activity, TvPersonalizePlan.MROWSER_PKG);
             boolean mrowserFull = AppPlaybookStore.BADGE_FULL_AI.equals(mrowserAiBadge);
             mrowserChips.addView(infoChip(mrowserAiBadge,
-                    mrowserFull ? colors.primaryContainer : colors.surfaceHigh,
-                    mrowserFull ? colors.onPrimaryContainer : colors.onSurfaceVariant));
+                    () -> mrowserFull ? colors.primaryContainer : colors.surfaceHigh,
+                    () -> mrowserFull ? colors.onPrimaryContainer : colors.onSurfaceVariant));
             if (!plan.mrowserAlreadyInstalled) {
                 mrowserChips.addView(infoChip(TvProvisioner.BADGE_HASH_UNVERIFIED,
-                        colors.warningBg, colors.warningFg));
+                        () -> colors.warningBg, () -> colors.warningFg));
             }
             LinearLayout.LayoutParams mrcLp = matchWrap();
             mrcLp.bottomMargin = dp(6);
@@ -2509,22 +2605,22 @@ final class TvSetupWizard {
             String kodiAiBadge = AppPlaybookStore.badgeFor(activity, TvPersonalizePlan.KODI_PKG);
             boolean kodiFull = AppPlaybookStore.BADGE_FULL_AI.equals(kodiAiBadge);
             kodiChips.addView(infoChip(kodiAiBadge,
-                    kodiFull ? colors.primaryContainer : colors.surfaceHigh,
-                    kodiFull ? colors.onPrimaryContainer : colors.onSurfaceVariant));
+                    () -> kodiFull ? colors.primaryContainer : colors.surfaceHigh,
+                    () -> kodiFull ? colors.onPrimaryContainer : colors.onSurfaceVariant));
             if (!plan.kodiAlreadyInstalled) {
                 kodiChips.addView(infoChip(TvProvisioner.BADGE_HASH_UNVERIFIED,
-                        colors.warningBg, colors.warningFg));
+                        () -> colors.warningBg, () -> colors.warningFg));
             }
             optAppsCard.addView(kodiChips, matchWrap());
             reviewContent.addView(optAppsCard, cardMargin(12));
 
             // Detected Pre-installed TV Apps · Rox AI Compatibility Card (zero duplicate package lists)
             if (lastSummary != null && !lastSummary.installedApps.isEmpty()) {
-                LinearLayout compatCard = makeCard(20, colors.surfaceContainer);
+                LinearLayout compatCard = makeCard(20, () -> colors.surfaceContainer);
                 LinearLayout compatHead = new LinearLayout(activity);
                 compatHead.setOrientation(LinearLayout.HORIZONTAL);
                 compatHead.setGravity(Gravity.CENTER_VERTICAL);
-                compatHead.addView(makeText("TV Apps · AI Compatibility", 14f, colors.onSurface, true),
+                compatHead.addView(makeText("TV Apps · AI Compatibility", 14f, () -> colors.onSurface, true),
                         new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
                 int fullCount = 0;
                 for (UiApp app : lastSummary.installedApps) {
@@ -2533,7 +2629,7 @@ final class TvSetupWizard {
                     }
                 }
                 compatHead.addView(infoChip(fullCount + " " + AppPlaybookStore.BADGE_FULL_AI,
-                        colors.primaryContainer, colors.onPrimaryContainer));
+                        () -> colors.primaryContainer, () -> colors.onPrimaryContainer));
                 compatCard.addView(compatHead);
 
                 List<UiApp> displayApps = new ArrayList<>();
@@ -2560,12 +2656,12 @@ final class TvSetupWizard {
                     LinearLayout crow = new LinearLayout(activity);
                     crow.setOrientation(LinearLayout.HORIZONTAL);
                     crow.setGravity(Gravity.CENTER_VERTICAL);
-                    crow.setBackground(UiKit.shape(activity, colors.surfaceLow, 12));
+                    backdrop(crow, () -> UiKit.shape(activity, colors.surfaceLow, 12));
                     crow.setPadding(dp(10), dp(7), dp(10), dp(7));
                     LinearLayout cmeta = new LinearLayout(activity);
                     cmeta.setOrientation(LinearLayout.VERTICAL);
-                    cmeta.addView(makeText(app.label, 12.5f, colors.onSurface, true));
-                    TextView cp = makeText(app.pkg, 10.5f, colors.onSurfaceMuted, false);
+                    cmeta.addView(makeText(app.label, 12.5f, () -> colors.onSurface, true));
+                    TextView cp = makeText(app.pkg, 10.5f, () -> colors.onSurfaceMuted, false);
                     cp.setSingleLine(true);
                     cp.setEllipsize(TextUtils.TruncateAt.MIDDLE);
                     cmeta.addView(cp);
@@ -2573,8 +2669,8 @@ final class TvSetupWizard {
                     String ab = AppPlaybookStore.badgeFor(activity, app.pkg);
                     boolean isFull = AppPlaybookStore.BADGE_FULL_AI.equals(ab);
                     crow.addView(infoChip(ab,
-                            isFull ? colors.primaryContainer : colors.surfaceHigh,
-                            isFull ? colors.onPrimaryContainer : colors.onSurfaceVariant));
+                            () -> isFull ? colors.primaryContainer : colors.surfaceHigh,
+                            () -> isFull ? colors.onPrimaryContainer : colors.onSurfaceVariant));
                     compatList.addView(crow, itemSpacing(5));
                 }
                 compatCard.addView(compatList);
@@ -2582,7 +2678,7 @@ final class TvSetupWizard {
                     TextView toggleSys = pillButton(
                             compatShowAllSystem ? "Show user & supported apps only"
                                     : ("Show all " + lastSummary.installedApps.size() + " TV packages"),
-                            colors.surfaceHigh, colors.onSurfaceVariant, 11.5f, 12, 7);
+                            () -> colors.surfaceHigh, () -> colors.onSurfaceVariant, 11.5f, 12, 7);
                     toggleSys.setGravity(Gravity.CENTER);
                     toggleSys.setOnClickListener(v -> {
                         compatShowAllSystem = !compatShowAllSystem;
@@ -2596,26 +2692,26 @@ final class TvSetupWizard {
             }
 
             // Reversible App Disable List
-            LinearLayout disCard = makeCard(20, colors.surfaceContainer);
+            LinearLayout disCard = makeCard(20, () -> colors.surfaceContainer);
             LinearLayout disHead = new LinearLayout(activity);
             disHead.setOrientation(LinearLayout.HORIZONTAL);
             disHead.setGravity(Gravity.CENTER_VERTICAL);
-            disHead.addView(makeText("Apps to Disable", 14f, colors.onSurface, true),
+            disHead.addView(makeText("Apps to Disable", 14f, () -> colors.onSurface, true),
                     new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
             TextView scanBloatBtn = pillButton("Scan Bloatware",
-                    colors.secondaryContainer, colors.onSecondaryContainer, 11.5f, 11, 6);
+                    () -> colors.secondaryContainer, () -> colors.onSecondaryContainer, 11.5f, 11, 6);
             scanBloatBtn.setOnClickListener(v -> host.openBloatScanner(activeHost, activePort, () -> {}));
             LinearLayout.LayoutParams sbBtnLp = wrapWrap();
             sbBtnLp.rightMargin = dp(6);
             disHead.addView(scanBloatBtn, sbBtnLp);
             final TextView disCountTv = makeText(countSelectedDisables(plan) + " selected",
-                    11.5f, colors.onSurfaceVariant, true);
+                    11.5f, () -> colors.onSurfaceVariant, true);
             disHead.addView(disCountTv);
             disCard.addView(disHead);
 
             if (plan.disableItems.isEmpty()) {
                 TextView none = makeText("No apps suggested to disable — existing apps stay untouched.",
-                        12.5f, colors.onSurfaceVariant, false);
+                        12.5f, () -> colors.onSurfaceVariant, false);
                 none.setPadding(0, dp(8), 0, dp(2));
                 disCard.addView(none);
             } else {
@@ -2634,13 +2730,13 @@ final class TvSetupWizard {
             // Quick utility row (Regenerate & Export)
             LinearLayout utilRow = new LinearLayout(activity);
             utilRow.setOrientation(LinearLayout.HORIZONTAL);
-            TextView regenBtn = pillButton("Regenerate Plan", colors.surfaceHigh, colors.onSurface, 12.5f, 14, 10);
+            TextView regenBtn = pillButton("Regenerate Plan", () -> colors.surfaceHigh, () -> colors.onSurface, 12.5f, 14, 10);
             regenBtn.setGravity(Gravity.CENTER);
             regenBtn.setOnClickListener(v -> goToStep(2));
             utilRow.addView(regenBtn, weightLp(0, 5));
 
-            TextView exportBtn = pillButton("Export Profile", colors.secondaryContainer,
-                    colors.onSecondaryContainer, 12.5f, 14, 10);
+            TextView exportBtn = pillButton("Export Profile", () -> colors.secondaryContainer,
+                    () -> colors.onSecondaryContainer, 12.5f, 14, 10);
             exportBtn.setGravity(Gravity.CENTER);
             exportBtn.setOnClickListener(v -> runExportProfile(reviewToastTv));
             utilRow.addView(exportBtn, weightLp(5, 0));
@@ -2651,13 +2747,13 @@ final class TvSetupWizard {
             LinearLayout row = new LinearLayout(activity);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setBackground(UiKit.shape(activity, colors.surfaceLow, 14));
+            backdrop(row, () -> UiKit.shape(activity, colors.surfaceLow, 14));
             row.setPadding(dp(12), dp(9), dp(8), dp(9));
 
             LinearLayout meta = new LinearLayout(activity);
             meta.setOrientation(LinearLayout.VERTICAL);
-            meta.addView(makeText(resolveLabel(plan, pkg), 13.5f, colors.onSurface, true));
-            TextView pkTv = makeText(pkg, 11f, colors.onSurfaceMuted, false);
+            meta.addView(makeText(resolveLabel(plan, pkg), 13.5f, () -> colors.onSurface, true));
+            TextView pkTv = makeText(pkg, 11f, () -> colors.onSurfaceMuted, false);
             pkTv.setSingleLine(true);
             pkTv.setEllipsize(TextUtils.TruncateAt.MIDDLE);
             meta.addView(pkTv);
@@ -2666,13 +2762,14 @@ final class TvSetupWizard {
             String dockBadge = AppPlaybookStore.badgeFor(activity, pkg);
             boolean dockFull = AppPlaybookStore.BADGE_FULL_AI.equals(dockBadge);
             TextView badgeTv = infoChip(dockBadge,
-                    dockFull ? colors.primaryContainer : colors.surfaceHigh,
-                    dockFull ? colors.onPrimaryContainer : colors.onSurfaceVariant);
+                    () -> dockFull ? colors.primaryContainer : colors.surfaceHigh,
+                    () -> dockFull ? colors.onPrimaryContainer : colors.onSurfaceVariant);
             LinearLayout.LayoutParams bdLp = wrapWrap();
             bdLp.rightMargin = dp(4);
-            row.addView(badgeTv, bdLp);
+            meta.addView(badgeTv, bdLp);
 
             TextView upBtn = miniActionBtn("▲", idx > 0);
+            upBtn.setContentDescription("Move app up");
             upBtn.setOnClickListener(v -> {
                 if (idx <= 0) return;
                 Collections.swap(plan.dockPackages, idx, idx - 1);
@@ -2681,6 +2778,7 @@ final class TvSetupWizard {
             row.addView(upBtn, miniLp());
 
             TextView downBtn = miniActionBtn("▼", idx < plan.dockPackages.size() - 1);
+            downBtn.setContentDescription("Move app down");
             downBtn.setOnClickListener(v -> {
                 if (idx >= plan.dockPackages.size() - 1) return;
                 Collections.swap(plan.dockPackages, idx, idx + 1);
@@ -2689,7 +2787,8 @@ final class TvSetupWizard {
             row.addView(downBtn, miniLp());
 
             TextView rmBtn = miniActionBtn("✕", true);
-            rmBtn.setTextColor(colors.error);
+            rmBtn.setContentDescription("Remove from dock");
+            tint(rmBtn, () -> colors.error);
             rmBtn.setOnClickListener(v -> {
                 plan.dockPackages.remove(idx);
                 rebuildReviewContent();
@@ -2701,7 +2800,7 @@ final class TvSetupWizard {
         private View buildDisableRow(UiDisableItem item, Runnable onToggle) {
             LinearLayout card = new LinearLayout(activity);
             card.setOrientation(LinearLayout.VERTICAL);
-            card.setBackground(UiKit.shape(activity, colors.surfaceLow, 14));
+            backdrop(card, () -> UiKit.shape(activity, colors.surfaceLow, 14));
             card.setPadding(dp(12), dp(10), dp(10), dp(10));
 
             LinearLayout top = new LinearLayout(activity);
@@ -2710,8 +2809,8 @@ final class TvSetupWizard {
 
             LinearLayout meta = new LinearLayout(activity);
             meta.setOrientation(LinearLayout.VERTICAL);
-            meta.addView(makeText(item.label, 13.5f, colors.onSurface, true));
-            TextView pkTv = makeText(item.pkg, 11f, colors.onSurfaceMuted, false);
+            meta.addView(makeText(item.label, 13.5f, () -> colors.onSurface, true));
+            TextView pkTv = makeText(item.pkg, 11f, () -> colors.onSurfaceMuted, false);
             pkTv.setSingleLine(true);
             pkTv.setEllipsize(TextUtils.TruncateAt.MIDDLE);
             meta.addView(pkTv);
@@ -2719,11 +2818,12 @@ final class TvSetupWizard {
 
             if (item.locked) {
                 item.selected = false;
-                TextView lockBadge = infoChip("🛡 LOCKED", colors.primaryContainer, colors.onPrimaryContainer);
+                TextView lockBadge = infoChip("🛡 LOCKED", () -> colors.primaryContainer, () -> colors.onPrimaryContainer);
                 top.addView(lockBadge);
             } else {
                 Switch sw = new Switch(activity);
-                styleSwitch(sw);
+                RoxTheme.styleSwitch(sw);
+                sw.setContentDescription(item.label);
                 sw.setChecked(item.selected);
                 sw.setOnCheckedChangeListener((btn, checked) -> {
                     item.selected = checked;
@@ -2736,10 +2836,10 @@ final class TvSetupWizard {
             ChipFlowLayout chips = new ChipFlowLayout(activity, dp(6), dp(4));
             boolean isMed = "medium".equalsIgnoreCase(item.risk) || "med".equalsIgnoreCase(item.risk);
             chips.addView(infoChip(isMed ? "MED" : "LOW",
-                    isMed ? colors.warningBg : UiKit.Colors.applyAlpha(colors.green, 0x26),
-                    isMed ? colors.warningFg : colors.green));
+                    () -> isMed ? colors.warningBg : UiKit.Colors.applyAlpha(colors.green, 0x26),
+                    () -> isMed ? colors.warningFg : colors.green));
             if (!item.reason.isEmpty()) {
-                chips.addView(infoChip(item.reason, colors.surfaceHigh, colors.onSurfaceVariant));
+                chips.addView(infoChip(item.reason, () -> colors.surfaceHigh, () -> colors.onSurfaceVariant));
             }
             LinearLayout.LayoutParams chLp = matchWrap();
             chLp.topMargin = dp(6);
@@ -2767,7 +2867,7 @@ final class TvSetupWizard {
                 String ab = AppPlaybookStore.badgeFor(activity, app.pkg);
                 labels[i] = app.label + "  [" + ab + "]" + (app.isSystem ? " (system)" : "");
             }
-            new AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            RoxTheme.alert(activity)
                     .setTitle(title)
                     .setItems(labels, (d, which) -> {
                         if (which >= 0 && which < candidates.size()) {
@@ -2789,7 +2889,7 @@ final class TvSetupWizard {
                     String msg = nonEmpty(res, "Profile exported.");
                     if (targetBanner != null) {
                         targetBanner.setText("✓ " + msg);
-                        targetBanner.setTextColor(colors.green);
+                        tint(targetBanner, () -> colors.green);
                         targetBanner.setVisibility(View.VISIBLE);
                         UiKit.jellyEnter(targetBanner, 0, 5f);
                     } else {
@@ -2799,7 +2899,7 @@ final class TvSetupWizard {
             } catch (Exception e) {
                 if (targetBanner != null) {
                     targetBanner.setText("Export failed: " + safe(e.getMessage()));
-                    targetBanner.setTextColor(colors.error);
+                    tint(targetBanner, () -> colors.error);
                     targetBanner.setVisibility(View.VISIBLE);
                 }
             }
@@ -2814,7 +2914,7 @@ final class TvSetupWizard {
             // Live status banner
             LinearLayout banner = new LinearLayout(activity);
             banner.setOrientation(LinearLayout.VERTICAL);
-            banner.setBackground(UiKit.outlined(activity,
+            backdrop(banner, () -> UiKit.outlined(activity,
                     colors.surfaceContainer, 22,
                     UiKit.Colors.applyAlpha(colors.primary, 0x66), 1.2f));
             banner.setPadding(dp(16), dp(14), dp(16), dp(14));
@@ -2823,24 +2923,24 @@ final class TvSetupWizard {
             bTop.setOrientation(LinearLayout.HORIZONTAL);
             bTop.setGravity(Gravity.CENTER_VERTICAL);
 
-            applyPulseDot = new StepDotPulseView(activity, colors.primary);
+            applyPulseDot = new StepDotPulseView(activity, () -> colors.primary);
             LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(14), dp(14));
             dotLp.rightMargin = dp(10);
             bTop.addView(applyPulseDot, dotLp);
 
-            applyBannerTitle = makeText("Applying to TV…", 16f, colors.onSurface, true);
+            applyBannerTitle = makeText("Applying to TV…", 16f, () -> colors.onSurface, true);
             bTop.addView(applyBannerTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-            applyPercentTv = makeText("0%", 14f, colors.primary, true);
+            applyPercentTv = makeText("0%", 14f, () -> colors.primary, true);
             bTop.addView(applyPercentTv);
             banner.addView(bTop);
 
             applyBannerSub = makeText("Keeping a rollback snapshot so every change stays reversible.",
-                    12.5f, colors.onSurfaceVariant, false);
+                    12.5f, () -> colors.onSurfaceVariant, false);
             applyBannerSub.setPadding(dp(24), dp(3), 0, dp(10));
             banner.addView(applyBannerSub);
 
-            applyProgressBar = new AnimatedProgressBar(activity, colors.surfaceHighest, colors.primary, colors.green, colors.error);
+            applyProgressBar = new AnimatedProgressBar(activity, colors);
             banner.addView(applyProgressBar, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, dp(8)));
 
@@ -2853,21 +2953,21 @@ final class TvSetupWizard {
             body.addView(applyStepsCard, cardMargin(12));
 
             // Joyful completion / error summary card
-            applyResultCard = makeCard(22, colors.surfaceContainer);
+            applyResultCard = makeCard(22, () -> colors.surfaceContainer);
             applyResultCard.setVisibility(View.GONE);
-            applyResultBadge = infoChip("✓ Complete", UiKit.Colors.applyAlpha(colors.green, 0x2A), colors.green);
+            applyResultBadge = infoChip("✓ Complete", () -> UiKit.Colors.applyAlpha(colors.green, 0x2A), () -> colors.green);
             applyResultCard.addView(applyResultBadge, wrapWrap());
 
-            applyResultTitle = makeText("TV Ready!", 22f, colors.onSurface, true);
+            applyResultTitle = makeText("TV Ready!", 22f, () -> colors.onSurface, true);
             applyResultTitle.setPadding(0, dp(10), 0, 0);
             applyResultCard.addView(applyResultTitle);
 
-            applyResultMsg = makeText("", 13.5f, colors.onSurfaceVariant, false);
+            applyResultMsg = makeText("", 13.5f, () -> colors.onSurfaceVariant, false);
             applyResultMsg.setPadding(0, dp(4), 0, 0);
             applyResultMsg.setLineSpacing(dp(2), 1.08f);
             applyResultCard.addView(applyResultMsg);
 
-            applyResultHint = makeText("", 12.5f, colors.warningFg, true);
+            applyResultHint = makeText("", 12.5f, () -> colors.warningFg, true);
             applyResultHint.setPadding(0, dp(8), 0, 0);
             applyResultHint.setVisibility(View.GONE);
             applyResultCard.addView(applyResultHint);
@@ -2879,10 +2979,10 @@ final class TvSetupWizard {
             body.addView(applyResultCard, cardMargin(12));
 
             // Post-apply actions card (Undo, Export, Launch Mode)
-            applyActionsCard = makeCard(20, colors.surfaceContainer);
+            applyActionsCard = makeCard(20, () -> colors.surfaceContainer);
             applyActionsCard.setVisibility(View.GONE);
 
-            TextView modeLbl = makeText("Open Rox Controller in", 12.5f, colors.onSurfaceVariant, true);
+            TextView modeLbl = makeText("Open Rox Controller in", 12.5f, () -> colors.onSurfaceVariant, true);
             modeLbl.setPadding(0, 0, 0, dp(6));
             applyActionsCard.addView(modeLbl);
 
@@ -2893,25 +2993,25 @@ final class TvSetupWizard {
                     13.5f, 4f,
                     idx -> launchSimpleMode = (idx == 1));
             applyActionsCard.addView(launchModeSeg, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(42)));
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
 
             LinearLayout btnRow = new LinearLayout(activity);
             btnRow.setOrientation(LinearLayout.HORIZONTAL);
             btnRow.setPadding(0, dp(12), 0, 0);
 
-            applyUndoBtn = pillButton("Undo TV Changes", colors.warningBg, colors.warningFg, 12.5f, 12, 10);
+            applyUndoBtn = pillButton("Undo TV Changes", () -> colors.warningBg, () -> colors.warningFg, 12.5f, 12, 10);
             applyUndoBtn.setGravity(Gravity.CENTER);
             applyUndoBtn.setOnClickListener(v -> confirmAndRunUndo());
             btnRow.addView(applyUndoBtn, weightLp(0, 5));
 
-            applyExportBtn = pillButton("Export Profile", colors.secondaryContainer,
-                    colors.onSecondaryContainer, 12.5f, 12, 10);
+            applyExportBtn = pillButton("Export Profile", () -> colors.secondaryContainer,
+                    () -> colors.onSecondaryContainer, 12.5f, 12, 10);
             applyExportBtn.setGravity(Gravity.CENTER);
             applyExportBtn.setOnClickListener(v -> runExportProfile(applyToastTv));
             btnRow.addView(applyExportBtn, weightLp(5, 0));
             applyActionsCard.addView(btnRow);
 
-            applyToastTv = makeText("", 12.5f, colors.green, true);
+            applyToastTv = makeText("", 12.5f, () -> colors.green, true);
             applyToastTv.setVisibility(View.GONE);
             applyToastTv.setPadding(dp(2), dp(8), dp(2), 0);
             applyActionsCard.addView(applyToastTv);
@@ -2944,10 +3044,10 @@ final class TvSetupWizard {
 
             applyBannerTitle.setText("Applying plan to TV…");
             applyBannerSub.setText("Please keep your TV powered on for a few seconds.");
-            applyPulseDot.setColor(colors.primary);
+            applyPulseDot.setColor(() -> colors.primary);
             applyPulseDot.start();
             applyPercentTv.setText("4%");
-            applyPercentTv.setTextColor(colors.primary);
+            tint(applyPercentTv, () -> colors.primary);
             applyProgressBar.setCompleteState(false, false);
             applyProgressBar.setIndeterminate(true);
             applyProgressBar.setProgress(4, true);
@@ -2964,7 +3064,7 @@ final class TvSetupWizard {
 
         private void confirmAndRunUndo() {
             if (!alive() || applying || provisioning) return;
-            new AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            RoxTheme.alert(activity)
                     .setTitle("Undo TV Changes?")
                     .setMessage("This restores the TV's previous app states, DNS, and animation scale from the saved rollback snapshot.")
                     .setPositiveButton("Restore TV", (d, w) -> beginUndo())
@@ -2993,10 +3093,10 @@ final class TvSetupWizard {
 
             applyBannerTitle.setText("Restoring TV…");
             applyBannerSub.setText("Undoing previous setup optimizations.");
-            applyPulseDot.setColor(colors.warningFg);
+            applyPulseDot.setColor(() -> colors.warningFg);
             applyPulseDot.start();
             applyPercentTv.setText("10%");
-            applyPercentTv.setTextColor(colors.warningFg);
+            tint(applyPercentTv, () -> colors.warningFg);
             applyProgressBar.setCompleteState(false, false);
             applyProgressBar.setIndeterminate(true);
             applyProgressBar.setProgress(10, true);
@@ -3053,17 +3153,17 @@ final class TvSetupWizard {
                             applyProgressBar.setCompleteState(true, false);
                             applyProgressBar.setProgress(100, true);
                             applyPercentTv.setText("100%");
-                            applyPercentTv.setTextColor(colors.green);
-                            applyPulseDot.setColor(colors.green);
+                            tint(applyPercentTv, () -> colors.green);
+                            applyPulseDot.setColor(() -> colors.green);
                             applyBannerTitle.setText(undo ? "TV Restored" : "All Set!");
                             applyBannerSub.setText(undo
                                     ? "Your previous TV configuration is back."
                                     : "Your personalized TV setup is live.");
 
                             applyResultBadge.setText(undo ? "↺ Restored" : "✓ Complete");
-                            applyResultBadge.setBackground(UiKit.shape(activity,
+                            backdrop(applyResultBadge, () -> UiKit.shape(activity,
                                     UiKit.Colors.applyAlpha(colors.green, 0x2A), 99));
-                            applyResultBadge.setTextColor(colors.green);
+                            tint(applyResultBadge, () -> colors.green);
                             applyResultTitle.setText(undo ? "Changes Undone" : "TV Ready!");
                             applyResultMsg.setText(nonEmpty(summary, undo
                                     ? "Previous settings and app states have been restored."
@@ -3073,14 +3173,14 @@ final class TvSetupWizard {
                             if (!undo && currentPlan != null) {
                                 String src = lastSummary != null && !lastSummary.artifactSource.isEmpty()
                                         ? lastSummary.artifactSource : "bundled";
-                                applyResultChips.addView(infoChip("Source: " + src, colors.surfaceHigh, colors.onSurface));
+                                applyResultChips.addView(infoChip("Source: " + src, () -> colors.surfaceHigh, () -> colors.onSurface));
                                 applyResultChips.addView(infoChip(countSelectedDisables(currentPlan) + " apps disabled",
-                                        colors.surfaceHigh, colors.onSurface));
+                                        () -> colors.surfaceHigh, () -> colors.onSurface));
                                 applyResultChips.addView(infoChip(currentPlan.animScale + "x anims",
-                                        colors.surfaceHigh, colors.onSurface));
+                                        () -> colors.surfaceHigh, () -> colors.onSurface));
                                 if (currentPlan.enableAdBlockDns && !safe(currentPlan.privateDnsHost).isEmpty()) {
                                     applyResultChips.addView(infoChip("DNS: " + currentPlan.privateDnsHost,
-                                            colors.primaryContainer, colors.onPrimaryContainer));
+                                            () -> colors.primaryContainer, () -> colors.onPrimaryContainer));
                                 }
                             }
 
@@ -3097,14 +3197,14 @@ final class TvSetupWizard {
                         } else {
                             markActiveAsError(applyRows);
                             applyProgressBar.setCompleteState(false, true);
-                            applyPercentTv.setTextColor(colors.error);
-                            applyPulseDot.setColor(colors.error);
+                            tint(applyPercentTv, () -> colors.error);
+                            applyPulseDot.setColor(() -> colors.error);
                             applyBannerTitle.setText(undo ? "Undo hit a snag" : "Apply hit a snag");
                             applyBannerSub.setText("Review details below or retry safely.");
 
                             applyResultBadge.setText("Needs Attention");
-                            applyResultBadge.setBackground(UiKit.shape(activity, colors.errorContainer, 99));
-                            applyResultBadge.setTextColor(colors.error);
+                            backdrop(applyResultBadge, () -> UiKit.shape(activity, colors.errorContainer, 99));
+                            tint(applyResultBadge, () -> colors.error);
                             applyResultTitle.setText(undo ? "Couldn't Restore Yet" : "Apply Paused");
                             applyResultMsg.setText(nonEmpty(summary, "Some steps didn't finish."));
                             String tip = nonEmpty(hint, "Make sure the TV stays awake on Wi-Fi, then tap Retry.");
@@ -3255,7 +3355,7 @@ final class TvSetupWizard {
                 StepRowHolder row = createStepRow(lbl, det, 6f, 20f);
                 if (i > 0) {
                     float prevTop = (i - 1 == 0) ? 20f : 6f;
-                    holders.get(i - 1).root.setBackground(UiKit.shapeRadii(activity, colors.surfaceContainer, prevTop, 6f));
+                    backdrop(holders.get(i - 1).root, () -> UiKit.shapeRadii(activity, colors.surfaceContainer, prevTop, 6f));
                     LinearLayout.LayoutParams prevLp = (LinearLayout.LayoutParams) holders.get(i - 1).root.getLayoutParams();
                     if (prevLp != null) prevLp.bottomMargin = dp(3);
                 }
@@ -3268,18 +3368,18 @@ final class TvSetupWizard {
             LinearLayout root = new LinearLayout(activity);
             root.setOrientation(LinearLayout.HORIZONTAL);
             root.setGravity(Gravity.CENTER_VERTICAL);
-            root.setBackground(UiKit.shapeRadii(activity, colors.surfaceContainer, topR, botR));
+            backdrop(root, () -> UiKit.shapeRadii(activity, colors.surfaceContainer, topR, botR));
             root.setPadding(dp(14), dp(12), dp(14), dp(12));
 
-            StepBadgeView badge = new StepBadgeView(activity, colors.outlineVariant, colors.primary, colors.green, colors.error);
+            StepBadgeView badge = new StepBadgeView(activity, colors);
             LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(dp(22), dp(22));
             bLp.rightMargin = dp(12);
             root.addView(badge, bLp);
 
             LinearLayout meta = new LinearLayout(activity);
             meta.setOrientation(LinearLayout.VERTICAL);
-            TextView t = makeText(title, 13.5f, colors.onSurfaceVariant, true);
-            TextView s = makeText(sub, 11.5f, colors.onSurfaceMuted, false);
+            TextView t = makeText(title, 13.5f, () -> colors.onSurfaceVariant, true);
+            TextView s = makeText(sub, 11.5f, () -> colors.onSurfaceMuted, false);
             s.setPadding(0, dp(1), 0, 0);
             meta.addView(t);
             meta.addView(s);
@@ -3293,18 +3393,18 @@ final class TvSetupWizard {
                 StepRowHolder r = rows.get(i);
                 if (i < activeIdx) {
                     r.badge.setState(StepBadgeView.DONE);
-                    r.title.setTextColor(colors.onSurface);
-                    r.sub.setTextColor(colors.onSurfaceVariant);
+                    tint(r.title, () -> colors.onSurface);
+                    tint(r.sub, () -> colors.onSurfaceVariant);
                 } else if (i == activeIdx) {
                     r.badge.setState(StepBadgeView.ACTIVE);
-                    r.title.setTextColor(colors.primary);
+                    tint(r.title, () -> colors.primary);
                     if (label != null && !label.trim().isEmpty()) r.title.setText(label.trim());
                     if (detail != null && !detail.trim().isEmpty()) r.sub.setText(detail.trim());
-                    r.sub.setTextColor(colors.onSurfaceVariant);
+                    tint(r.sub, () -> colors.onSurfaceVariant);
                 } else {
                     r.badge.setState(StepBadgeView.PENDING);
-                    r.title.setTextColor(colors.onSurfaceVariant);
-                    r.sub.setTextColor(colors.onSurfaceMuted);
+                    tint(r.title, () -> colors.onSurfaceVariant);
+                    tint(r.sub, () -> colors.onSurfaceMuted);
                 }
             }
         }
@@ -3312,8 +3412,8 @@ final class TvSetupWizard {
         private void markAllDone(List<StepRowHolder> rows) {
             for (StepRowHolder r : rows) {
                 r.badge.setState(StepBadgeView.DONE);
-                r.title.setTextColor(colors.onSurface);
-                r.sub.setTextColor(colors.onSurfaceVariant);
+                tint(r.title, () -> colors.onSurface);
+                tint(r.sub, () -> colors.onSurfaceVariant);
             }
         }
 
@@ -3321,32 +3421,32 @@ final class TvSetupWizard {
             for (StepRowHolder r : rows) {
                 if (r.badge.getState() == StepBadgeView.ACTIVE) {
                     r.badge.setState(StepBadgeView.ERROR);
-                    r.title.setTextColor(colors.error);
+                    tint(r.title, () -> colors.error);
                     return;
                 }
             }
             if (!rows.isEmpty()) {
                 StepRowHolder last = rows.get(rows.size() - 1);
                 last.badge.setState(StepBadgeView.ERROR);
-                last.title.setTextColor(colors.error);
+                tint(last.title, () -> colors.error);
             }
         }
 
         private LogDrawerHolder buildLogDrawer(String closedLabel) {
-            LinearLayout card = makeCard(18, colors.surfaceLow);
+            LinearLayout card = makeCard(18, () -> colors.surfaceLow);
             card.setPadding(dp(12), dp(10), dp(12), dp(10));
 
             LinearLayout header = new LinearLayout(activity);
             header.setOrientation(LinearLayout.HORIZONTAL);
             header.setGravity(Gravity.CENTER_VERTICAL);
 
-            TextView toggleTv = makeText(closedLabel + "  ▾", 12.5f, colors.onSurfaceVariant, true);
+            TextView toggleTv = makeText(closedLabel + "  ▾", 12.5f, () -> colors.onSurfaceVariant, true);
             header.addView(toggleTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-            TextView countTv = makeText("0 lines", 11.5f, colors.onSurfaceMuted, false);
+            TextView countTv = makeText("0 lines", 11.5f, () -> colors.onSurfaceMuted, false);
             header.addView(countTv);
 
-            TextView copyBtn = pillButton("Copy", colors.surfaceHigh, colors.onSurfaceVariant, 11f, 10, 4);
+            TextView copyBtn = pillButton("Copy", () -> colors.surfaceHigh, () -> colors.onSurfaceVariant, 11f, 10, 4);
             copyBtn.setVisibility(View.GONE);
             LinearLayout.LayoutParams cpLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -3357,13 +3457,13 @@ final class TvSetupWizard {
 
             ScrollView scroll = new ScrollView(activity);
             scroll.setVisibility(View.GONE);
-            scroll.setBackground(UiKit.shape(activity, 0xFF0C0E12, 12));
+            backdrop(scroll, () -> UiKit.shape(activity, colors.surface, 12));
             scroll.setPadding(dp(10), dp(8), dp(10), dp(8));
 
             TextView logTv = new TextView(activity);
             logTv.setTypeface(Typeface.MONOSPACE);
             logTv.setTextSize(11f);
-            logTv.setTextColor(colors.onSurfaceVariant);
+            tint(logTv, () -> colors.onSurfaceVariant);
             logTv.setTextIsSelectable(true);
             logTv.setLineSpacing(dp(2), 1.05f);
             scroll.addView(logTv, matchWrap());
@@ -3374,6 +3474,7 @@ final class TvSetupWizard {
             card.addView(scroll, scLp);
 
             final LogDrawerHolder holder = new LogDrawerHolder(card, toggleTv, countTv, copyBtn, scroll, logTv, closedLabel);
+            header.setMinimumHeight(dp(48));
             header.setOnClickListener(v -> holder.toggle());
             copyBtn.setOnClickListener(v -> {
                 String text = DiagnosticRedactor.redact(holder.fullText());
@@ -3525,25 +3626,25 @@ final class TvSetupWizard {
             return ll;
         }
 
-        private LinearLayout makeCard(float radiusDp, int fill) {
+        private LinearLayout makeCard(float radiusDp, IntSupplier fill) {
             LinearLayout ll = new LinearLayout(activity);
             ll.setOrientation(LinearLayout.VERTICAL);
-            ll.setBackground(UiKit.shape(activity, fill, radiusDp));
+            backdrop(ll, () -> UiKit.shape(activity, fill.getAsInt(), colors.glass ? 22 : radiusDp));
             ll.setPadding(dp(15), dp(14), dp(15), dp(14));
             return ll;
         }
 
-        private TextView makeText(String text, float sp, int color, boolean bold) {
+        private TextView makeText(String text, float sp, IntSupplier color, boolean bold) {
             TextView tv = new TextView(activity);
             tv.setText(text);
             tv.setTextSize(sp);
-            tv.setTextColor(color);
+            tint(tv, color);
             tv.setTypeface(bold ? UiKit.sansBold() : UiKit.sansMedium());
             return tv;
         }
 
         private TextView sectionLabel(String text) {
-            TextView tv = makeText(text, 12.5f, colors.onSurfaceVariant, true);
+            TextView tv = makeText(text, 12.5f, () -> colors.onSurfaceVariant, true);
             tv.setPadding(dp(2), 0, 0, dp(6));
             return tv;
         }
@@ -3552,47 +3653,53 @@ final class TvSetupWizard {
             EditText et = new EditText(activity);
             et.setHint(hint);
             et.setHintTextColor(colors.onSurfaceMuted);
-            et.setTextColor(colors.onSurface);
+            tint(et, () -> colors.onSurface);
             et.setTextSize(14f);
             et.setTypeface(UiKit.sansMedium());
             et.setSingleLine(true);
             et.setInputType(inputType);
-            et.setBackground(UiKit.outlined(activity, colors.surfaceLow, 14, colors.outlineVariant, 1f));
+            backdrop(et, () -> UiKit.outlined(activity, colors.surfaceLow, 14, colors.outlineVariant, 1f));
             et.setPadding(dp(14), dp(8), dp(14), dp(8));
             return et;
         }
 
         private TextView primaryButton(String text) {
-            TextView tv = makeText(text, 14.5f, colors.onPrimary, true);
+            TextView tv = makeText(text, 14.5f, () -> colors.onPrimary, true);
             tv.setGravity(Gravity.CENTER);
-            tv.setBackground(UiKit.shape(activity, colors.primary, 26));
+            backdrop(tv, () -> UiKit.shape(activity, colors.primary, 26));
             tv.setPadding(dp(18), dp(10), dp(18), dp(10));
             UiKit.attachExpressivePress(tv);
             return tv;
         }
 
         private TextView secondaryButton(String text) {
-            TextView tv = makeText(text, 13.5f, colors.onSurface, true);
+            TextView tv = makeText(text, 13.5f, () -> colors.onSurface, true);
             tv.setGravity(Gravity.CENTER);
-            tv.setBackground(UiKit.outlined(activity, colors.surfaceHigh, 26,
+            backdrop(tv, () -> UiKit.outlined(activity, colors.surfaceHigh, 26,
                     UiKit.Colors.applyAlpha(colors.outlineVariant, 0x80), 1f));
             tv.setPadding(dp(14), dp(10), dp(14), dp(10));
             UiKit.attachExpressivePress(tv);
             return tv;
         }
 
-        private TextView pillButton(String text, int bg, int fg, float sp, float padH, float padV) {
+        private TextView pillButton(String text, IntSupplier bg, IntSupplier fg, float sp, float padH, float padV) {
             TextView tv = makeText(text, sp, fg, true);
-            tv.setBackground(UiKit.shape(activity, bg, 99));
+            tv.setMinHeight(dp(48));
+            tv.setMinWidth(dp(48));
+            tv.setGravity(Gravity.CENTER);
+            backdrop(tv, () -> UiKit.shape(activity, bg.getAsInt(), 99));
             tv.setPadding(dp(padH), dp(padV), dp(padH), dp(padV));
             UiKit.attachExpressivePress(tv);
             return tv;
         }
 
         private TextView selectableChip(String text) {
-            TextView tv = makeText(text, 12.5f, colors.onSurfaceVariant, true);
+            TextView tv = makeText(text, 12.5f, () -> colors.onSurfaceVariant, true);
+            tv.setMinHeight(dp(48));
+            tv.setMinWidth(dp(48));
+            tv.setGravity(Gravity.CENTER);
             tv.setPadding(dp(13), dp(8), dp(13), dp(8));
-            tv.setBackground(UiKit.outlined(activity, colors.surfaceLow, 99, colors.outlineVariant, 1f));
+            backdrop(tv, () -> UiKit.outlined(activity, colors.surfaceLow, 99, colors.outlineVariant, 1f));
             UiKit.attachExpressivePress(tv);
             return tv;
         }
@@ -3601,24 +3708,24 @@ final class TvSetupWizard {
             for (Map.Entry<String, TextView> e : map.entrySet()) {
                 boolean active = e.getKey().equals(activeKey);
                 TextView tv = e.getValue();
-                tv.setBackground(active
+                backdrop(tv, () -> active
                         ? UiKit.outlined(activity, colors.primaryContainer, 99, colors.primary, 1.3f)
                         : UiKit.outlined(activity, colors.surfaceLow, 99, colors.outlineVariant, 1f));
-                tv.setTextColor(active ? colors.onPrimaryContainer : colors.onSurfaceVariant);
+                tint(tv, () -> active ? colors.onPrimaryContainer : colors.onSurfaceVariant);
             }
         }
 
-        private TextView infoChip(String text, int bg, int fg) {
+        private TextView infoChip(String text, IntSupplier bg, IntSupplier fg) {
             TextView tv = makeText(text, 11.5f, fg, true);
-            tv.setBackground(UiKit.shape(activity, bg, 99));
+            backdrop(tv, () -> UiKit.shape(activity, bg.getAsInt(), 99));
             tv.setPadding(dp(10), dp(5), dp(10), dp(5));
             return tv;
         }
 
         private TextView miniActionBtn(String glyph, boolean enabled) {
-            TextView tv = makeText(glyph, 12.5f, enabled ? colors.onSurface : colors.onSurfaceMuted, true);
+            TextView tv = makeText(glyph, 12.5f, () -> enabled ? colors.onSurface : colors.onSurfaceMuted, true);
             tv.setGravity(Gravity.CENTER);
-            tv.setBackground(UiKit.shape(activity, colors.surfaceHigh, 10));
+            backdrop(tv, () -> UiKit.shape(activity, colors.surfaceHigh, 10));
             tv.setEnabled(enabled);
             tv.setAlpha(enabled ? 1f : 0.4f);
             UiKit.attachExpressivePress(tv);
@@ -3626,7 +3733,7 @@ final class TvSetupWizard {
         }
 
         private LinearLayout.LayoutParams miniLp() {
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(32), dp(32));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(48), dp(48));
             lp.leftMargin = dp(4);
             return lp;
         }
@@ -3646,8 +3753,8 @@ final class TvSetupWizard {
 
             LinearLayout meta = new LinearLayout(activity);
             meta.setOrientation(LinearLayout.VERTICAL);
-            meta.addView(makeText(title, 13.5f, colors.onSurface, true));
-            TextView subTv = makeText(sub, 11.5f, colors.onSurfaceVariant, false);
+            meta.addView(makeText(title, 13.5f, () -> colors.onSurface, true));
+            TextView subTv = makeText(sub, 11.5f, () -> colors.onSurfaceVariant, false);
             subTv.setPadding(0, dp(1), dp(8), 0);
             meta.addView(subTv);
             if (subOut != null && subOut.length > 0) subOut[0] = subTv;
@@ -3655,66 +3762,16 @@ final class TvSetupWizard {
             row.addView(meta, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
             Switch sw = new Switch(activity);
-            styleSwitch(sw);
+            RoxTheme.styleSwitch(sw);
+            sw.setContentDescription(title);
             sw.setChecked(initial);
             sw.setOnCheckedChangeListener((v, checked) -> {
                 if (onChange != null) onChange.accept(checked);
             });
             row.addView(sw);
+            row.setOnClickListener(v -> sw.performClick());
             parent.addView(row);
             return sw;
-        }
-
-        private void styleSwitch(Switch sw) {
-            // Solid pill track + crisp thumb without framework trackTint alpha wash so ON/OFF reads unmistakably.
-            int trackW = dp(50);
-            int trackH = dp(28);
-            int strokeW = Math.max(1, Math.round(dp(1.5f)));
-
-            GradientDrawable trackOn = new GradientDrawable();
-            trackOn.setShape(GradientDrawable.RECTANGLE);
-            trackOn.setCornerRadius(dp(99));
-            trackOn.setSize(trackW, trackH);
-            trackOn.setColor(colors.primary);
-            trackOn.setStroke(strokeW, colors.primary);
-
-            GradientDrawable trackOff = new GradientDrawable();
-            trackOff.setShape(GradientDrawable.RECTANGLE);
-            trackOff.setCornerRadius(dp(99));
-            trackOff.setSize(trackW, trackH);
-            trackOff.setColor(colors.surfaceLow);
-            trackOff.setStroke(strokeW, colors.outlineVariant);
-
-            StateListDrawable tracks = new StateListDrawable();
-            tracks.addState(new int[]{android.R.attr.state_checked}, trackOn);
-            tracks.addState(new int[]{}, trackOff);
-
-            GradientDrawable thumbOnCore = new GradientDrawable();
-            thumbOnCore.setShape(GradientDrawable.OVAL);
-            thumbOnCore.setSize(dp(22), dp(22));
-            thumbOnCore.setColor(colors.onPrimary);
-            InsetDrawable thumbOn = new InsetDrawable(thumbOnCore, dp(3));
-
-            GradientDrawable thumbOffCore = new GradientDrawable();
-            thumbOffCore.setShape(GradientDrawable.OVAL);
-            thumbOffCore.setSize(dp(18), dp(18));
-            thumbOffCore.setColor(colors.onSurfaceVariant);
-            InsetDrawable thumbOff = new InsetDrawable(thumbOffCore, dp(5));
-
-            StateListDrawable thumbs = new StateListDrawable();
-            thumbs.addState(new int[]{android.R.attr.state_checked}, thumbOn);
-            thumbs.addState(new int[]{}, thumbOff);
-
-            sw.setThumbTintList(null);
-            sw.setTrackTintList(null);
-            sw.setTrackDrawable(tracks);
-            sw.setThumbDrawable(thumbs);
-            sw.setSplitTrack(false);
-            sw.setShowText(false);
-            sw.setThumbTextPadding(0);
-            sw.setSwitchMinWidth(trackW);
-            sw.setMinimumWidth(trackW);
-            sw.setMinimumHeight(trackH);
         }
 
         private LinearLayout.LayoutParams matchWrap() {
@@ -3843,12 +3900,18 @@ final class TvSetupWizard {
 
     // ------------------------------------------------------------ Custom Expressive Views
 
+    private static class PaletteView extends View {
+        UiKit.Colors colors;
+
+        PaletteView(Context context, UiKit.Colors colors) {
+            super(context);
+            this.colors = colors;
+        }
+    }
+
     /** Animated 5-step pill indicator where the active dot smoothly elongates via ValueAnimator. */
-    private static final class StepDotsView extends View {
+    private static final class StepDotsView extends PaletteView {
         private final int count;
-        private final int activeColor;
-        private final int doneColor;
-        private final int idleColor;
         private final float dp;
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final RectF rect = new RectF();
@@ -3856,12 +3919,9 @@ final class TvSetupWizard {
         private int activeIdx;
         private ValueAnimator anim;
 
-        StepDotsView(Context c, int count, int activeColor, int doneColor, int idleColor) {
-            super(c);
+        StepDotsView(Context c, int count, UiKit.Colors colors) {
+            super(c, colors);
             this.count = count;
-            this.activeColor = activeColor;
-            this.doneColor = doneColor;
-            this.idleColor = idleColor;
             this.dp = c.getResources().getDisplayMetrics().density;
         }
 
@@ -3903,7 +3963,7 @@ final class TvSetupWizard {
             for (int i = 0; i < count; i++) {
                 float closeness = Math.max(0f, 1f - Math.abs(animIndex - i));
                 float w = dotD + (activeW - dotD) * closeness;
-                int col = closeness > 0.5f ? activeColor : (i < activeIdx ? doneColor : idleColor);
+                int col = closeness > 0.5f ? colors.primary : (i < activeIdx ? colors.green : colors.outlineVariant);
                 paint.setColor(col);
                 rect.set(x, cy - dotD / 2f, x + w, cy + dotD / 2f);
                 cv.drawRoundRect(rect, dotD / 2f, dotD / 2f, paint);
@@ -3919,11 +3979,7 @@ final class TvSetupWizard {
     }
 
     /** Smooth determinate + subtle sweeping indeterminate progress bar. */
-    private static final class AnimatedProgressBar extends View {
-        private final int trackColor;
-        private final int fillColor;
-        private final int okColor;
-        private final int errorColor;
+    private static final class AnimatedProgressBar extends PaletteView {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final RectF rect = new RectF();
         private float progress;
@@ -3934,12 +3990,8 @@ final class TvSetupWizard {
         private ValueAnimator fillAnim;
         private ValueAnimator sweepAnim;
 
-        AnimatedProgressBar(Context c, int trackColor, int fillColor, int okColor, int errorColor) {
-            super(c);
-            this.trackColor = trackColor;
-            this.fillColor = fillColor;
-            this.okColor = okColor;
-            this.errorColor = errorColor;
+        AnimatedProgressBar(Context c, UiKit.Colors colors) {
+            super(c, colors);
         }
 
         void setProgress(int targetPercent, boolean animate) {
@@ -4005,11 +4057,11 @@ final class TvSetupWizard {
             int w = getWidth(), h = getHeight();
             if (w <= 0 || h <= 0) return;
             float r = h / 2f;
-            paint.setColor(trackColor);
+            paint.setColor(colors.surfaceHighest);
             rect.set(0, 0, w, h);
             cv.drawRoundRect(rect, r, r, paint);
 
-            int baseFill = errorState ? errorColor : (completeOk ? okColor : fillColor);
+            int baseFill = errorState ? colors.error : (completeOk ? colors.green : colors.primary);
             float fillW = Math.max(progress > 0f ? h : 0f, w * progress);
             if (fillW > 0f) {
                 paint.setColor(baseFill);
@@ -4021,7 +4073,7 @@ final class TvSetupWizard {
                 float left = Math.max(0f, sweep * w - bandW / 2f);
                 float right = Math.min(w, left + bandW);
                 if (right > left) {
-                    paint.setColor(UiKit.Colors.applyAlpha(0xFFFFFFFF, 0x55));
+                    paint.setColor(UiKit.Colors.applyAlpha(colors.onPrimary, 0x55));
                     rect.set(left, 0, right, h);
                     cv.drawRoundRect(rect, r, r, paint);
                 }
@@ -4038,16 +4090,16 @@ final class TvSetupWizard {
     /** Small pulsing status indicator dot for live banners. */
     private static final class StepDotPulseView extends View {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private int color;
+        private IntSupplier color;
         private float phase;
         private ValueAnimator anim;
 
-        StepDotPulseView(Context c, int color) {
+        StepDotPulseView(Context c, IntSupplier color) {
             super(c);
             this.color = color;
         }
 
-        void setColor(int color) {
+        void setColor(IntSupplier color) {
             this.color = color;
             invalidate();
         }
@@ -4080,9 +4132,9 @@ final class TvSetupWizard {
             float s = Math.min(getWidth(), getHeight());
             if (s <= 0) return;
             float cx = getWidth() / 2f, cy = getHeight() / 2f;
-            paint.setColor(UiKit.Colors.applyAlpha(color, Math.round(90 * (1f - phase))));
+            paint.setColor(UiKit.Colors.applyAlpha(color.getAsInt(), Math.round(90 * (1f - phase))));
             cv.drawCircle(cx, cy, s * (0.34f + 0.16f * phase), paint);
-            paint.setColor(color);
+            paint.setColor(color.getAsInt());
             cv.drawCircle(cx, cy, s * 0.28f, paint);
         }
 
@@ -4094,26 +4146,18 @@ final class TvSetupWizard {
     }
 
     /** Step row icon badge: pending dot -> active ring -> green checkmark -> red alert badge. */
-    private static final class StepBadgeView extends View {
+    private static final class StepBadgeView extends PaletteView {
         static final int PENDING = 0;
         static final int ACTIVE = 1;
         static final int DONE = 2;
         static final int ERROR = 3;
 
-        private final int pendingCol;
-        private final int activeCol;
-        private final int doneCol;
-        private final int errCol;
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Path checkPath = new Path();
         private int state = PENDING;
 
-        StepBadgeView(Context c, int pendingCol, int activeCol, int doneCol, int errCol) {
-            super(c);
-            this.pendingCol = pendingCol;
-            this.activeCol = activeCol;
-            this.doneCol = doneCol;
-            this.errCol = errCol;
+        StepBadgeView(Context c, UiKit.Colors colors) {
+            super(c, colors);
         }
 
         int getState() {
@@ -4138,23 +4182,23 @@ final class TvSetupWizard {
             if (state == PENDING) {
                 paint.setStyle(Paint.Style.STROKE);
                 paint.setStrokeWidth(Math.max(2f, s * 0.085f));
-                paint.setColor(pendingCol);
+                paint.setColor(colors.outlineVariant);
                 cv.drawCircle(cx, cy, r * 0.78f, paint);
             } else if (state == ACTIVE) {
                 paint.setStyle(Paint.Style.FILL);
-                paint.setColor(UiKit.Colors.applyAlpha(activeCol, 0x33));
+                paint.setColor(UiKit.Colors.applyAlpha(colors.primary, 0x33));
                 cv.drawCircle(cx, cy, r, paint);
-                paint.setColor(activeCol);
+                paint.setColor(colors.primary);
                 cv.drawCircle(cx, cy, r * 0.48f, paint);
             } else if (state == DONE) {
                 paint.setStyle(Paint.Style.FILL);
-                paint.setColor(UiKit.Colors.applyAlpha(doneCol, 0x30));
+                paint.setColor(UiKit.Colors.applyAlpha(colors.green, 0x30));
                 cv.drawCircle(cx, cy, r, paint);
                 paint.setStyle(Paint.Style.STROKE);
                 paint.setStrokeWidth(Math.max(2.2f, s * 0.11f));
                 paint.setStrokeCap(Paint.Cap.ROUND);
                 paint.setStrokeJoin(Paint.Join.ROUND);
-                paint.setColor(doneCol);
+                paint.setColor(colors.green);
                 checkPath.reset();
                 checkPath.moveTo(cx - r * 0.42f, cy + r * 0.02f);
                 checkPath.lineTo(cx - r * 0.12f, cy + r * 0.34f);
@@ -4162,12 +4206,12 @@ final class TvSetupWizard {
                 cv.drawPath(checkPath, paint);
             } else {
                 paint.setStyle(Paint.Style.FILL);
-                paint.setColor(UiKit.Colors.applyAlpha(errCol, 0x33));
+                paint.setColor(UiKit.Colors.applyAlpha(colors.error, 0x33));
                 cv.drawCircle(cx, cy, r, paint);
                 paint.setStyle(Paint.Style.STROKE);
                 paint.setStrokeWidth(Math.max(2.2f, s * 0.11f));
                 paint.setStrokeCap(Paint.Cap.ROUND);
-                paint.setColor(errCol);
+                paint.setColor(colors.error);
                 cv.drawLine(cx, cy - r * 0.4f, cx, cy + r * 0.08f, paint);
                 paint.setStyle(Paint.Style.FILL);
                 cv.drawCircle(cx, cy + r * 0.38f, Math.max(1.8f, s * 0.07f), paint);
@@ -4176,20 +4220,18 @@ final class TvSetupWizard {
     }
 
     /** Crisp spinning arc ring for the Step 2 AI thinking overlay. */
-    private static final class ProgressRingView extends View {
+    private static final class ProgressRingView extends PaletteView {
         private final Paint track = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint arc = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final RectF oval = new RectF();
         private float angle;
         private ValueAnimator anim;
 
-        ProgressRingView(Context c, int trackCol, int arcCol) {
-            super(c);
+        ProgressRingView(Context c, UiKit.Colors colors) {
+            super(c, colors);
             track.setStyle(Paint.Style.STROKE);
-            track.setColor(trackCol);
             arc.setStyle(Paint.Style.STROKE);
             arc.setStrokeCap(Paint.Cap.ROUND);
-            arc.setColor(arcCol);
         }
 
         void start() {
@@ -4215,6 +4257,8 @@ final class TvSetupWizard {
 
         @Override
         protected void onDraw(Canvas cv) {
+            track.setColor(colors.surfaceHighest);
+            arc.setColor(colors.primary);
             float s = Math.min(getWidth(), getHeight());
             if (s <= 0) return;
             float stroke = Math.max(4f, s * 0.1f);

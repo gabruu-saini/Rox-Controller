@@ -3,7 +3,6 @@ package com.rox.controller;
 import android.app.Activity;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
-import android.graphics.Color;
 import android.graphics.Paint;
 import android.os.Handler;
 import android.os.Looper;
@@ -49,7 +48,8 @@ final class ReportScreenshot {
                 canvas.scale(scale, scale);
                 if (result != PixelCopy.SUCCESS) root.draw(canvas);
                 Paint mask = new Paint();
-                mask.setColor(Color.DKGRAY);
+                // Never use a translucent glass surface for redaction.
+                mask.setColor(UiKit.Colors.applyAlpha(new UiKit.Colors(activity).onSurface, 255));
                 maskSensitiveText(root, canvas, mask);
             } catch (RuntimeException | OutOfMemoryError e) {
                 done.accept(null);

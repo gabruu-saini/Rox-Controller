@@ -1,7 +1,6 @@
 package com.rox.controller;
 
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.app.Dialog;
 import android.graphics.drawable.ColorDrawable;
 import android.view.Gravity;
@@ -22,11 +21,14 @@ final class LearnedPlaybooksDialog {
     static void show(Activity activity, UiKit.Colors colors, LearnedPlaybookStore store, Runnable onChanged) {
         if (activity == null || activity.isFinishing() || activity.isDestroyed() || store == null) return;
 
-        Dialog d = new Dialog(activity, android.R.style.Theme_DeviceDefault_NoActionBar);
+        Dialog d = new Dialog(activity, RoxTheme.fullscreenTheme(activity));
         d.requestWindowFeature(Window.FEATURE_NO_TITLE);
         Window w = d.getWindow();
         if (w != null) {
-            w.setBackgroundDrawable(new ColorDrawable(0xA6000000));
+            w.setBackgroundDrawable(new ColorDrawable(android.graphics.Color.TRANSPARENT));
+            w.setDimAmount(0.48f);
+            w.addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            RoxTheme.applyBars(w, colors);
             w.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
         }
 
@@ -66,10 +68,12 @@ final class LearnedPlaybooksDialog {
 
         TextView clearBtn = new TextView(activity);
         clearBtn.setText("Clear All");
+        clearBtn.setMinHeight(UiKit.dp(activity, 48));
+        clearBtn.setGravity(Gravity.CENTER);
         clearBtn.setTextColor(colors.error);
         clearBtn.setTextSize(12.5f);
         clearBtn.setTypeface(UiKit.sansMedium());
-        clearBtn.setBackground(UiKit.ripple(activity, colors.errorContainer, 99, 0x26FFFFFF));
+        clearBtn.setBackground(UiKit.ripple(activity, colors.errorContainer, 99, colors.ripple));
         clearBtn.setPadding(UiKit.dp(activity, 12), UiKit.dp(activity, 6),
                 UiKit.dp(activity, 12), UiKit.dp(activity, 6));
         LinearLayout.LayoutParams clrLp = new LinearLayout.LayoutParams(
@@ -79,12 +83,13 @@ final class LearnedPlaybooksDialog {
 
         TextView closeBtn = new TextView(activity);
         closeBtn.setText("✕");
+        closeBtn.setContentDescription("Close");
         closeBtn.setTextColor(colors.onSurfaceVariant);
         closeBtn.setTextSize(16);
         closeBtn.setGravity(Gravity.CENTER);
-        closeBtn.setBackground(UiKit.ripple(activity, colors.surfaceHigh, 99, 0x26FFFFFF));
+        closeBtn.setBackground(UiKit.ripple(activity, colors.surfaceHigh, 99, colors.ripple));
         LinearLayout.LayoutParams xLp = new LinearLayout.LayoutParams(
-                UiKit.dp(activity, 34), UiKit.dp(activity, 34));
+                UiKit.dp(activity, 48), UiKit.dp(activity, 48));
         xLp.leftMargin = UiKit.dp(activity, 8);
         closeBtn.setOnClickListener(v -> d.dismiss());
         header.addView(closeBtn, xLp);
@@ -170,10 +175,12 @@ final class LearnedPlaybooksDialog {
 
                 TextView del = new TextView(activity);
                 del.setText("Delete");
+                del.setMinHeight(UiKit.dp(activity, 48));
+                del.setGravity(Gravity.CENTER);
                 del.setTextColor(colors.error);
                 del.setTextSize(12);
                 del.setTypeface(UiKit.sansMedium());
-                del.setBackground(UiKit.ripple(activity, colors.surfaceHigh, 99, 0x26FFFFFF));
+                del.setBackground(UiKit.ripple(activity, colors.surfaceHigh, 99, colors.ripple));
                 del.setPadding(UiKit.dp(activity, 10), UiKit.dp(activity, 6),
                         UiKit.dp(activity, 10), UiKit.dp(activity, 6));
                 del.setOnClickListener(v -> {
@@ -190,8 +197,7 @@ final class LearnedPlaybooksDialog {
             }
         };
 
-        clearBtn.setOnClickListener(v -> new AlertDialog.Builder(
-                activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        clearBtn.setOnClickListener(v -> RoxTheme.alert(activity)
                 .setTitle("Clear all learned shortcuts?")
                 .setMessage("Removes every memorized offline voice shortcut from this phone.")
                 .setNegativeButton("Cancel", null)

@@ -126,16 +126,17 @@ final class QrScannerDialog {
     @SuppressLint("ClickableViewAccessibility")
     void show(Runnable onCancelled) {
         if (activity.isFinishing() || activity.isDestroyed()) return;
-        Dialog d = new Dialog(activity, android.R.style.Theme_DeviceDefault_NoActionBar);
+        Dialog d = new Dialog(activity, RoxTheme.fullscreenTheme(activity));
         d.requestWindowFeature(Window.FEATURE_NO_TITLE);
         Window w = d.getWindow();
         if (w != null) {
+            RoxTheme.applyBars(w, colors);
             w.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
-            w.setBackgroundDrawable(new ColorDrawable(Color.BLACK));
+            w.setBackgroundDrawable(new ColorDrawable(colors.surface));
         }
 
         FrameLayout root = new FrameLayout(activity);
-        root.setBackgroundColor(Color.BLACK);
+        root.setBackground(RoxTheme.backdrop(colors));
 
         preview = new TextureView(activity);
         root.addView(preview, new FrameLayout.LayoutParams(
@@ -160,11 +161,11 @@ final class QrScannerDialog {
         top.setOrientation(LinearLayout.VERTICAL);
         top.setGravity(Gravity.CENTER_HORIZONTAL);
         top.setPadding(UiKit.dp(activity, 20), UiKit.dp(activity, 56), UiKit.dp(activity, 20), UiKit.dp(activity, 16));
-        top.setBackgroundColor(0x88000000);
+        top.setBackgroundColor(colors.surface);
 
         TextView title = new TextView(activity);
         title.setText("Scan TV QR Code");
-        title.setTextColor(Color.WHITE);
+        title.setTextColor(colors.onSurface);
         title.setTextSize(20);
         title.setTypeface(UiKit.sansMedium());
         title.setGravity(Gravity.CENTER);
@@ -173,7 +174,7 @@ final class QrScannerDialog {
 
         statusTv = new TextView(activity);
         statusTv.setText("On TV: Menu → Settings → Pair phone (QR)");
-        statusTv.setTextColor(0xCCFFFFFF);
+        statusTv.setTextColor(colors.onSurfaceVariant);
         statusTv.setTextSize(13);
         statusTv.setGravity(Gravity.CENTER);
         statusTv.setPadding(0, UiKit.dp(activity, 6), 0, 0);
@@ -198,10 +199,11 @@ final class QrScannerDialog {
 
         TextView closeBtn = new TextView(activity);
         closeBtn.setText("Cancel");
-        closeBtn.setTextColor(Color.WHITE);
+        closeBtn.setTextColor(colors.onSurface);
         closeBtn.setTextSize(15);
+        closeBtn.setMinHeight(UiKit.dp(activity, 48));
         closeBtn.setGravity(Gravity.CENTER);
-        closeBtn.setBackground(UiKit.outlined(activity, 0xCC1E1E24, 99, 0x44FFFFFF, 1));
+        closeBtn.setBackground(UiKit.rippleOutlined(activity, colors.surface, 99, colors.outlineVariant, 1, colors.ripple));
         closeBtn.setPadding(UiKit.dp(activity, 28), UiKit.dp(activity, 12), UiKit.dp(activity, 28), UiKit.dp(activity, 12));
         closeBtn.setOnClickListener(v -> dismiss());
         bottom.addView(closeBtn, new LinearLayout.LayoutParams(
@@ -305,6 +307,8 @@ final class QrScannerDialog {
             TextView pill = new TextView(activity);
             pill.setText(((int) preset) + "×");
             pill.setTextSize(13);
+            pill.setMinHeight(UiKit.dp(activity, 48));
+            pill.setMinWidth(UiKit.dp(activity, 48));
             pill.setTypeface(UiKit.sansMedium());
             pill.setGravity(Gravity.CENTER);
             pill.setPadding(hPad, vPad, hPad, vPad);
@@ -333,15 +337,13 @@ final class QrScannerDialog {
         }
         for (int i = 0; i < zoomPills.size(); i++) {
             TextView pill = zoomPills.get(i);
+            pill.setSelected(i == activeIdx);
             if (i == activeIdx) {
-                GradientDrawable bg = new GradientDrawable();
-                bg.setColor(colors.primary);
-                bg.setCornerRadius(UiKit.dp(activity, 99));
-                pill.setBackground(bg);
+                pill.setBackground(UiKit.ripple(activity, colors.primary, 99, colors.ripple));
                 pill.setTextColor(colors.onPrimary);
             } else {
-                pill.setBackground(UiKit.outlined(activity, 0xAA1E1E24, 99, 0x44FFFFFF, 1));
-                pill.setTextColor(Color.WHITE);
+                pill.setBackground(UiKit.rippleOutlined(activity, colors.surface, 99, colors.outlineVariant, 1, colors.ripple));
+                pill.setTextColor(colors.onSurface);
             }
         }
     }

@@ -3,7 +3,6 @@ package com.rox.controller;
 import android.animation.ValueAnimator;
 import android.content.Context;
 import android.graphics.Canvas;
-import android.graphics.Color;
 import android.graphics.LinearGradient;
 import android.graphics.Matrix;
 import android.graphics.Paint;
@@ -137,7 +136,8 @@ final class RoxAuraView extends View {
         "    return half4(finalCol * half(totalA), half(totalA));\n" +
         "}\n";
 
-    // Fallback palette for Android 8-12
+    // The active animation uses the same brand spectrum as the AGSL shader.
+    // The reduced-motion static outline uses the current theme's accent.
     private static final int[] AURA_COLORS = {
         0xFFFF4B3A, 0xFFFF9E3D, 0xFFFFF4E8, 0xFF4C9EFF, 0xFFE8436A, 0xFFFF4B3A,
     };
@@ -147,6 +147,7 @@ final class RoxAuraView extends View {
     private static final PathInterpolator EASE_OUT = new PathInterpolator(0.22f, 1f, 0.36f, 1f);
 
     private final float dp;
+    private final int staticAccent;
     private final Paint shaderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RectF frameRect = new RectF();
     private final Path wavePath = new Path();
@@ -185,6 +186,7 @@ final class RoxAuraView extends View {
     RoxAuraView(Context c) {
         super(c);
         dp = c.getResources().getDisplayMetrics().density;
+        staticAccent = new UiKit.Colors(c).primary;
         cornerRadiusPx = 40f * dp;
         reduced = UiKit.motionReduced(c);
         setClickable(false);
@@ -396,12 +398,12 @@ final class RoxAuraView extends View {
         if (reduced) {
             int alpha = Math.round(intensity * (state == STANDBY ? 85f : 150f));
             outerGlowPaint.setShader(null);
-            outerGlowPaint.setColor(Color.argb(alpha / 3, 255, 75, 58));
+            outerGlowPaint.setColor(UiKit.Colors.applyAlpha(staticAccent, alpha / 3));
             outerGlowPaint.setStrokeWidth(16f * dp);
             frameRect.set(4f * dp, 4f * dp, w - 4f * dp, h - 4f * dp);
             cv.drawRoundRect(frameRect, cornerRadiusPx, cornerRadiusPx, outerGlowPaint);
             coreRimPaint.setShader(null);
-            coreRimPaint.setColor(Color.argb(alpha, 255, 75, 58));
+            coreRimPaint.setColor(UiKit.Colors.applyAlpha(staticAccent, alpha));
             coreRimPaint.setStrokeWidth(2.6f * dp);
             frameRect.set(1.5f * dp, 1.5f * dp, w - 1.5f * dp, h - 1.5f * dp);
             cv.drawRoundRect(frameRect, cornerRadiusPx, cornerRadiusPx, coreRimPaint);

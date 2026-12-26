@@ -52,14 +52,41 @@ final class MoreAdvancedSheet {
 
     private MoreAdvancedSheet() {}
 
-    static void showAdvanced(Activity activity, UiKit.Colors colors, PhoneDiagnostics diagnostics, AdvancedCallbacks cb) {
+    static void showAdvanced(MainActivity activity, UiKit.Colors colors, PhoneDiagnostics diagnostics, AdvancedCallbacks cb) {
         if (activity == null || activity.isFinishing() || cb == null) return;
-        Dialog d = newSheetDialog(activity);
-        LinearLayout root = sheetRoot(activity, colors, "Advanced", "Power-user tools & TV maintenance", d);
+        bindAdvanced(activity, newSheetDialog(activity), colors, diagnostics, cb);
+    }
 
-        ScrollView sv = new ScrollView(activity);
+    private static void bindAdvanced(MainActivity activity, Dialog d, UiKit.Colors colors,
+                                     PhoneDiagnostics diagnostics, AdvancedCallbacks cb) {
+        LinearLayout root = sheetRoot(activity, colors, "Advanced", null, d);
+        Runnable refresh = () -> bindAdvanced(activity, d, activity.palette(), diagnostics, cb);
+        ScrollView sv = new ScrollView(activity) {
+            @Override protected void onConfigurationChanged(android.content.res.Configuration config) {
+                super.onConfigurationChanged(config);
+                post(() -> {
+                    if (isAttachedToWindow() && activity.palette() != colors) refresh.run();
+                });
+            }
+        };
         LinearLayout list = new LinearLayout(activity);
         list.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout appearance = new LinearLayout(activity);
+        appearance.setOrientation(LinearLayout.VERTICAL);
+        appearance.setBackground(UiKit.shape(activity, colors.surfaceLow, 22));
+        int pad = dp(activity, 14);
+        appearance.setPadding(pad, pad, pad, pad);
+        TextView heading = new TextView(activity);
+        heading.setText("Appearance");
+        heading.setTextSize(16);
+        heading.setTypeface(UiKit.sansBold());
+        heading.setTextColor(colors.onSurface);
+        appearance.addView(heading);
+        appearance.addView(AppearanceControls.create(activity, refresh));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, dp(activity, 10), 0, dp(activity, 12));
+        list.addView(appearance, lp);
 
         // 1. Bloatware Scanner (primary entry point inside Advanced)
         addRow(activity, colors, list,
@@ -153,8 +180,10 @@ final class MoreAdvancedSheet {
         ipCard.setBackground(UiKit.shapeRadii(activity, colors.surfaceLow, 6, 6));
         ipCard.setPadding(dp(activity, 12), dp(activity, 10), dp(activity, 12), dp(activity, 10));
         TextView chgBtn = pill(activity, "Change IP", colors.surfaceHigh, colors.onSurface, 13f, 10);
+        chgBtn.setMinHeight(dp(activity, 48));
         chgBtn.setOnClickListener(v -> { d.dismiss(); cb.changeIp(); });
         TextView findBtn = pill(activity, "Find TV", colors.secondaryContainer, colors.onSecondaryContainer, 13f, 10);
+        findBtn.setMinHeight(dp(activity, 48));
         findBtn.setOnClickListener(v -> { d.dismiss(); cb.findTv(); });
         LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         cLp.rightMargin = dp(activity, 8);
@@ -183,6 +212,7 @@ final class MoreAdvancedSheet {
                 cb::toggleHaptics);
 
         TextView unpairBtn = pill(activity, "Unpair this phone", colors.errorContainer, colors.error, 14f, 12);
+        unpairBtn.setMinHeight(dp(activity, 48));
         unpairBtn.setOnClickListener(v -> { d.dismiss(); cb.unpair(); });
         LinearLayout.LayoutParams upLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         upLp.topMargin = dp(activity, 12);
@@ -224,7 +254,10 @@ final class MoreAdvancedSheet {
         LinearLayout row = new LinearLayout(activity);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setBackground(UiKit.rippleRadii(activity, colors.surfaceContainer, topRadius, bottomRadius, 0x1AFFFFFF));
+        row.setMinimumHeight(dp(activity, 48));
+        row.setBackground(colors.glass
+                ? UiKit.ripple(activity, colors.surfaceContainer, 22, colors.ripple)
+                : UiKit.rippleRadii(activity, colors.surfaceContainer, topRadius, bottomRadius, colors.ripple));
         row.setPadding(dp(activity, 16), dp(activity, 12), dp(activity, 14), dp(activity, 12));
 
         LinearLayout txt = new LinearLayout(activity);
@@ -250,7 +283,7 @@ final class MoreAdvancedSheet {
         if (badgeText != null && !badgeText.isEmpty()) {
             TextView b = pill(activity, badgeText, badgeBg, badgeFg, 12f, 7);
             b.setPadding(dp(activity, 12), dp(activity, 6), dp(activity, 12), dp(activity, 6));
-            b.setOnClickListener(v -> { if (onClick != null) onClick.run(); });
+
             LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             bLp.leftMargin = dp(activity, 8);
@@ -266,7 +299,8 @@ final class MoreAdvancedSheet {
         LinearLayout row = new LinearLayout(activity);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setBackground(UiKit.rippleRadii(activity, colors.surfaceLow, topR, botR, 0x1AFFFFFF));
+        row.setMinimumHeight(dp(activity, 48));
+        row.setBackground(UiKit.rippleRadii(activity, colors.surfaceLow, topR, botR, colors.ripple));
         row.setPadding(dp(activity, 14), dp(activity, 11), dp(activity, 12), dp(activity, 11));
 
         LinearLayout txt = new LinearLayout(activity);
@@ -287,7 +321,7 @@ final class MoreAdvancedSheet {
 
         TextView btn = pill(activity, btnText, btnBg, btnFg, 12f, 7);
         btn.setPadding(dp(activity, 12), dp(activity, 6), dp(activity, 12), dp(activity, 6));
-        btn.setOnClickListener(v -> action.run());
+
         LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         bLp.leftMargin = dp(activity, 8);
@@ -306,6 +340,7 @@ final class MoreAdvancedSheet {
         LinearLayout row = new LinearLayout(activity);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(dp(activity, 48));
         row.setBackground(UiKit.shapeRadii(activity, colors.surfaceLow, topR, botR));
         row.setPadding(dp(activity, 14), dp(activity, 10), dp(activity, 12), dp(activity, 10));
 
@@ -325,6 +360,7 @@ final class MoreAdvancedSheet {
         row.addView(txt, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         Switch sw = new Switch(activity);
+        RoxTheme.styleSwitch(sw);
         sw.setContentDescription(title);
         sw.setChecked(initial);
         sw.setOnCheckedChangeListener((b, c) -> onToggle.accept(c));
@@ -337,14 +373,15 @@ final class MoreAdvancedSheet {
     }
 
     private static Dialog newSheetDialog(Activity activity) {
-        return new Dialog(activity, android.R.style.Theme_DeviceDefault_Dialog_NoActionBar);
+        return new Dialog(activity, RoxTheme.sheetTheme(activity));
     }
 
     private static LinearLayout sheetRoot(Activity activity, UiKit.Colors colors,
                                           String title, String subtitle, Dialog d) {
         LinearLayout root = new LinearLayout(activity);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackground(UiKit.shapeRadii(activity, colors.surfaceContainer, 24, 0));
+        // Use an opaque backing so text behind a sheet never bleeds through its cards.
+        root.setBackground(UiKit.shapeRadii(activity, colors.glass ? colors.surface : colors.surfaceContainer, 24, 0));
         root.setPadding(dp(activity, 16), dp(activity, 16), dp(activity, 16), dp(activity, 20));
 
         LinearLayout head = new LinearLayout(activity);
@@ -359,12 +396,13 @@ final class MoreAdvancedSheet {
 
         TextView close = new TextView(activity);
         close.setText("✕");
+        close.setContentDescription("Close");
         close.setTextColor(colors.onSurfaceVariant);
         close.setTextSize(16f);
         close.setGravity(Gravity.CENTER);
-        close.setBackground(UiKit.ripple(activity, colors.surfaceHigh, 99, 0x22FFFFFF));
+        close.setBackground(UiKit.ripple(activity, colors.surfaceHigh, 99, colors.ripple));
         close.setOnClickListener(v -> d.dismiss());
-        head.addView(close, new LinearLayout.LayoutParams(dp(activity, 34), dp(activity, 34)));
+        head.addView(close, new LinearLayout.LayoutParams(dp(activity, 48), dp(activity, 48)));
         root.addView(head);
 
         if (subtitle != null && !subtitle.isEmpty()) {
@@ -396,7 +434,8 @@ final class MoreAdvancedSheet {
                 }
             }
         }
-        d.show();
+        if (!d.isShowing()) d.show();
+        RoxTheme.applyBars(w, new UiKit.Colors(activity));
     }
 
     private static TextView pill(Activity activity, String text, int bg, int fg, float textSp, int padV) {
@@ -406,7 +445,7 @@ final class MoreAdvancedSheet {
         tv.setTextSize(textSp);
         tv.setTypeface(UiKit.sansBold());
         tv.setGravity(Gravity.CENTER);
-        tv.setBackground(UiKit.ripple(activity, bg, 99, 0x22FFFFFF));
+        tv.setBackground(UiKit.ripple(activity, bg, 99, UiKit.colors(activity).ripple));
         tv.setPadding(dp(activity, 14), dp(activity, padV), dp(activity, 14), dp(activity, padV));
         return tv;
     }

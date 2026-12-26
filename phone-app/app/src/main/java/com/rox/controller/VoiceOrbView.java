@@ -11,7 +11,7 @@ import android.view.animation.LinearInterpolator;
 
 /**
  * Fluid Rox-branded voice orb harmonized with RoxAuraView:
- * - IDLE: calm tonal disc with hairline coral ring
+ * - IDLE: calm tonal disc with a theme-colored hairline ring
  * - LISTENING: rotating coral/amber/ivory/azure halo swelling dynamically with live mic RMS
  * - THINKING: sleek faster comet halo + 3 elastic bouncing dots in phase
  * - DONE: crisp spring settle with checkmark
@@ -49,11 +49,13 @@ final class VoiceOrbView extends View {
     VoiceOrbView(Context c, UiKit.Colors colors) {
         super(c);
         dp = c.getResources().getDisplayMetrics().density;
-        outerPaint.setColor(0x2EFF4B3A);
-        midPaint.setColor(0x3DFF9E3D);
+        setContentDescription("Voice assistant");
+        outerPaint.setColor(colors.primary);
+        midPaint.setColor(colors.tertiaryContainer);
         haloStroke.setStyle(Paint.Style.STROKE);
+        haloStroke.setColor(colors.primary);
         haloStroke.setStrokeWidth(2.8f * dp);
-        corePaint.setColor(colors.surfaceContainer);
+        corePaint.setColor(colors.surfaceHigh);
         dotPaint.setColor(colors.onSurface);
         checkPaint.setColor(colors.onSurface);
         checkPaint.setStyle(Paint.Style.STROKE);
@@ -65,6 +67,8 @@ final class VoiceOrbView extends View {
     void setState(int newState) {
         if (state == newState) return;
         state = newState;
+        setContentDescription(state == LISTENING ? "Stop listening"
+                : state == THINKING ? "Thinking" : "Voice assistant");
         if (state == DONE) {
             UiKit.jellyPop(this, 0.82f, 0.82f, 380);
         } else if (state == LISTENING) {
@@ -123,10 +127,14 @@ final class VoiceOrbView extends View {
         float base = Math.min(cx, cy) * 0.55f;
         if (base <= 0) return;
 
-        ensureRingShader(cx, cy);
-        gradMatrix.setRotate(angleDeg, cx, cy);
-        ringShader.setLocalMatrix(gradMatrix);
-        haloStroke.setShader(ringShader);
+        if (state == IDLE) {
+            haloStroke.setShader(null);
+        } else {
+            ensureRingShader(cx, cy);
+            gradMatrix.setRotate(angleDeg, cx, cy);
+            ringShader.setLocalMatrix(gradMatrix);
+            haloStroke.setShader(ringShader);
+        }
 
         if (state == LISTENING) {
             float breathe = (float) (0.5 + 0.5 * Math.sin(phase));
@@ -150,7 +158,7 @@ final class VoiceOrbView extends View {
             haloStroke.setStrokeWidth(2.8f * dp);
             cv.drawCircle(cx, cy, base * 1.02f, haloStroke);
         } else {
-            haloStroke.setAlpha(95);
+            haloStroke.setAlpha(190);
             haloStroke.setStrokeWidth(1.6f * dp);
             cv.drawCircle(cx, cy, base * 1.01f, haloStroke);
         }

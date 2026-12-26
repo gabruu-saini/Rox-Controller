@@ -9,6 +9,7 @@ import android.graphics.Paint;
 import android.graphics.RectF;
 import android.graphics.Shader;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.InsetDrawable;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
@@ -69,11 +70,10 @@ final class NowPlayingCard extends FrameLayout {
         this.alwaysShowIdle = alwaysShowIdle;
         this.showInlineMic = showInlineMic;
         this.listener = listener;
-        this.accentColor = 0xFFFF4B3A;
+        this.accentColor = colors.primary;
 
         setClipChildren(true);
         setClipToOutline(true);
-        applyCardSurface(false, colors.surfaceContainer, 0x00000000);
 
         row = new LinearLayout(c);
         row.setOrientation(LinearLayout.HORIZONTAL);
@@ -87,8 +87,8 @@ final class NowPlayingCard extends FrameLayout {
         badge.addView(eqBars, new LayoutParams(dp(20), dp(18), Gravity.CENTER));
         badgeIcon = new UiKit.IconView(c, UiKit.IconView.MIC, colors.onPrimaryContainer);
         badge.addView(badgeIcon, new LayoutParams(dp(18), dp(18), Gravity.CENTER));
-        LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(dp(42), dp(42));
-        bLp.rightMargin = dp(11);
+        LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(dp(40), dp(40));
+        bLp.rightMargin = dp(10);
         row.addView(badge, bLp);
 
         // Center clickable metadata (opens TV app when active, or launches Rox voice when idle)
@@ -114,20 +114,18 @@ final class NowPlayingCard extends FrameLayout {
         meta.addView(subTv);
         row.addView(meta, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        // Make badge + text area open the active app / voice cleanly
-        OnClickListener cardClick = v -> {
+        // Make the whole metadata area one target rather than separate small hit boxes.
+        setOnClickListener(v -> {
             UiKit.jellyPop(this, 0.97f, 0.97f, 220);
             listener.onCardTap(active, curPkg, curApp);
-        };
-        badge.setOnClickListener(cardClick);
-        meta.setOnClickListener(cardClick);
+        });
 
         // Compact Prev / Play-Pause / Next cluster
         controlsBox = new LinearLayout(c);
         controlsBox.setOrientation(LinearLayout.HORIZONTAL);
         controlsBox.setGravity(Gravity.CENTER_VERTICAL);
 
-        prevBtn = makeMiniBtn(c, UiKit.IconView.PREV, colors.onSurfaceVariant, 34, 16, listener::onPrev);
+        prevBtn = makeMiniBtn(c, UiKit.IconView.PREV, "Previous", listener::onPrev);
         playBtn = new FrameLayout(c);
         playIcon = new UiKit.IconView(c, UiKit.IconView.PLAY, colors.onPrimary);
         playBtn.addView(playIcon, new LayoutParams(dp(18), dp(18), Gravity.CENTER));
@@ -137,24 +135,18 @@ final class NowPlayingCard extends FrameLayout {
             listener.onPlayPause();
         });
         UiKit.attachExpressivePress(playBtn);
-        nextBtn = makeMiniBtn(c, UiKit.IconView.NEXT, colors.onSurfaceVariant, 34, 16, listener::onNext);
+        nextBtn = makeMiniBtn(c, UiKit.IconView.NEXT, "Next", listener::onNext);
 
-        LinearLayout.LayoutParams pvLp = new LinearLayout.LayoutParams(dp(34), dp(34));
-        pvLp.leftMargin = dp(4);
-        controlsBox.addView(prevBtn, pvLp);
-
-        LinearLayout.LayoutParams plLp = new LinearLayout.LayoutParams(dp(40), dp(40));
-        plLp.leftMargin = dp(4);
-        plLp.rightMargin = dp(4);
-        controlsBox.addView(playBtn, plLp);
-
-        controlsBox.addView(nextBtn, new LinearLayout.LayoutParams(dp(34), dp(34)));
+        controlsBox.addView(prevBtn, dp(48), dp(48));
+        controlsBox.addView(playBtn, dp(48), dp(48));
+        controlsBox.addView(nextBtn, dp(48), dp(48));
         row.addView(controlsBox, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         if (showInlineMic) {
             micBtn = new FrameLayout(c);
-            micBtn.setBackground(UiKit.ripple(c, colors.primaryContainer, 19, 0x26FFFFFF));
+            micBtn.setBackground(buttonSurface(colors.primaryContainer, 36));
+            micBtn.setContentDescription("Voice assistant");
             micBtn.addView(new UiKit.IconView(c, UiKit.IconView.MIC, colors.onPrimaryContainer),
                     new LayoutParams(dp(17), dp(17), Gravity.CENTER));
             micBtn.setOnClickListener(v -> {
@@ -162,9 +154,7 @@ final class NowPlayingCard extends FrameLayout {
                 listener.onMicTap();
             });
             UiKit.attachExpressivePress(micBtn);
-            LinearLayout.LayoutParams mLp = new LinearLayout.LayoutParams(dp(36), dp(36));
-            mLp.leftMargin = dp(6);
-            row.addView(micBtn, mLp);
+            row.addView(micBtn, dp(48), dp(48));
         } else {
             micBtn = null;
         }
@@ -180,10 +170,25 @@ final class NowPlayingCard extends FrameLayout {
         if (!alwaysShowIdle) setVisibility(GONE);
     }
 
-    private FrameLayout makeMiniBtn(Context c, String icon, int tint, int sizeDp, int iconDp, Runnable onTap) {
+    @Override
+    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+        // On narrow phones favor the title over the decorative equalizer.
+        int available = MeasureSpec.getSize(widthMeasureSpec);
+        badge.setVisibility(active && available < dp(showInlineMic ? 354 : 306) ? GONE : VISIBLE);
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec);
+    }
+
+    private InsetDrawable buttonSurface(int bg, int sizeDp) {
+        return new InsetDrawable(UiKit.ripple(getContext(), bg, sizeDp / 2f, colors.ripple),
+                dp((48 - sizeDp) / 2f));
+    }
+
+    private FrameLayout makeMiniBtn(Context c, String icon, String label, Runnable onTap) {
         FrameLayout f = new FrameLayout(c);
-        f.setBackground(UiKit.ripple(c, colors.surfaceHigh, sizeDp / 2f, 0x26FFFFFF));
-        f.addView(new UiKit.IconView(c, icon, tint), new LayoutParams(dp(iconDp), dp(iconDp), Gravity.CENTER));
+        f.setContentDescription(label);
+        f.setBackground(buttonSurface(colors.surfaceHigh, 36));
+        f.addView(new UiKit.IconView(c, icon, colors.onSurfaceVariant),
+                new LayoutParams(dp(17), dp(17), Gravity.CENTER));
         f.setOnClickListener(v -> {
             UiKit.jellyPop(f, 0.84f, 0.84f, 240);
             onTap.run();
@@ -196,24 +201,23 @@ final class NowPlayingCard extends FrameLayout {
         return Math.round(v * dp);
     }
 
-    private void applyCardSurface(boolean isActive, int bg, int stroke) {
-        GradientDrawable d = new GradientDrawable();
-        d.setColor(bg);
-        d.setCornerRadius(dp(22));
-        if (isActive && stroke != 0) {
+    private void applyCardSurface(int stroke) {
+        GradientDrawable d = UiKit.shape(getContext(), colors.surfaceContainer, colors.glass ? 22 : 20);
+        if (!colors.glass && stroke != 0) {
             d.setStroke(Math.max(1, dp(1)), stroke);
         }
         setBackground(d);
     }
 
-    private static int accentFor(String pkg, String app) {
+    // App branding is decorative only; labels and transport controls use semantic pairs.
+    private int accentFor(String pkg, String app) {
         String s = ((pkg == null ? "" : pkg) + " " + (app == null ? "" : app)).toLowerCase(java.util.Locale.US);
         if (s.contains("spotify")) return 0xFF1DB954;
         if (s.contains("youtube")) return 0xFFFF4E45;
         if (s.contains("hotstar")) return 0xFF3D8BFF;
         if (s.contains("prime") || s.contains("amazon")) return 0xFF00A8E1;
         if (s.contains("netflix")) return 0xFFE50914;
-        return 0xFFFF4B3A; // Rox Coral default
+        return colors.primary;
     }
 
     private static int applyAlpha(int color, int alpha) {
@@ -246,7 +250,7 @@ final class NowPlayingCard extends FrameLayout {
         curTitle = title.trim();
         accentColor = accentFor(curPkg, curApp);
 
-        applyCardSurface(true, colors.surfaceContainer, applyAlpha(accentColor, isPlaying ? 0x55 : 0x26));
+        applyCardSurface(applyAlpha(accentColor, isPlaying ? 0x55 : 0x26));
         badge.setBackground(UiKit.shape(getContext(), applyAlpha(accentColor, 0x28), 14));
         badgeIcon.setVisibility(GONE);
         eqBars.setVisibility(VISIBLE);
@@ -273,18 +277,17 @@ final class NowPlayingCard extends FrameLayout {
     }
 
     private void renderIdle() {
-        applyCardSurface(false, colors.surfaceContainer, applyAlpha(0xFFFF4B3A, 0x2E));
-        badge.setBackground(UiKit.shape(getContext(), 0x24FF4B3A, 14));
+        applyCardSurface(0);
+        badge.setBackground(UiKit.shape(getContext(), colors.primaryContainer, 14));
         eqBars.setVisibility(GONE);
         eqBars.setPlaying(false);
         badgeIcon.setVisibility(VISIBLE);
-        badgeIcon.setIconAndTint(UiKit.IconView.MIC, 0xFFFF4B3A);
         titleTv.setText("Nothing playing on TV");
         subTv.setText("Tap to speak to Rox · \"Hey Rox\" ready");
         subTv.setVisibility(VISIBLE);
         controlsBox.setVisibility(GONE);
         if (micBtn != null) micBtn.setVisibility(GONE);
-        shimmerLine.setActive(false, 0xFFFF4B3A);
+        shimmerLine.setActive(false, colors.primary);
     }
 
     private void setPlayingOptimistic(boolean nextPlaying) {
@@ -295,9 +298,10 @@ final class NowPlayingCard extends FrameLayout {
     }
 
     private void refreshPlayButton() {
-        int bg = playing ? accentColor : colors.surfaceHigh;
-        int fg = playing ? ((Color.luminance(accentColor) > 0.55f) ? 0xFF111113 : 0xFFFFFFFF) : colors.onSurface;
-        playBtn.setBackground(UiKit.ripple(getContext(), bg, 20, 0x33FFFFFF));
+        int bg = playing ? colors.primary : colors.surfaceHigh;
+        int fg = playing ? colors.onPrimary : colors.onSurface;
+        playBtn.setBackground(buttonSurface(bg, 40));
+        playBtn.setContentDescription(playing ? "Pause" : "Play");
         playIcon.setIconAndTint(playing ? UiKit.IconView.PAUSE : UiKit.IconView.PLAY, fg);
     }
 
@@ -335,7 +339,6 @@ final class NowPlayingCard extends FrameLayout {
 
         EqBarsView(Context c) {
             super(c);
-            p.setColor(0xFF1DB954);
         }
 
         void setColor(int col) {
@@ -398,7 +401,7 @@ final class NowPlayingCard extends FrameLayout {
     private static final class ShimmerLineView extends View {
         private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
         private boolean active;
-        private int color = 0xFFFF4B3A;
+        private int color;
         private float shift;
         private LinearGradient shader;
         private int shaderW;
@@ -451,7 +454,7 @@ final class NowPlayingCard extends FrameLayout {
                 shaderW = w;
                 shaderColor = color;
                 shader = new LinearGradient(0f, 0f, w * 0.45f, 0f,
-                        new int[]{applyAlpha(color, 0x26), color, applyAlpha(0xFFFFFFFF, 0xCC), color, applyAlpha(color, 0x26)},
+                        new int[]{applyAlpha(color, 0x26), color, applyAlpha(Color.WHITE, 0xCC), color, applyAlpha(color, 0x26)},
                         new float[]{0f, 0.35f, 0.5f, 0.65f, 1f}, Shader.TileMode.CLAMP);
                 p.setShader(shader);
             }

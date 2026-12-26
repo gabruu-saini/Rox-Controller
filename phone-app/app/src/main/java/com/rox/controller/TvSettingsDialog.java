@@ -1,7 +1,6 @@
 package com.rox.controller;
 
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.app.Dialog;
 import android.content.res.ColorStateList;
 import android.graphics.drawable.ColorDrawable;
@@ -53,17 +52,18 @@ final class TvSettingsDialog {
 
     void show() {
         if (activity.isFinishing() || activity.isDestroyed()) return;
-        Dialog d = new Dialog(activity, android.R.style.Theme_DeviceDefault_NoActionBar);
+        Dialog d = new Dialog(activity, RoxTheme.fullscreenTheme(activity));
         d.requestWindowFeature(Window.FEATURE_NO_TITLE);
         Window w = d.getWindow();
         if (w != null) {
+            RoxTheme.applyBars(w, colors);
             w.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
             w.setBackgroundDrawable(new ColorDrawable(colors.surface));
         }
 
         LinearLayout root = new LinearLayout(activity);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(colors.surface);
+        root.setBackground(RoxTheme.backdrop(colors));
 
         // Header bar
         LinearLayout header = new LinearLayout(activity);
@@ -159,7 +159,6 @@ final class TvSettingsDialog {
             card.addView(msg);
             if (!snap.needsTvUpdate) {
                 TextView retry = pill("Retry", colors.secondaryContainer, colors.onSecondaryContainer, 14, 10);
-                retry.setGravity(Gravity.CENTER);
                 retry.setOnClickListener(v -> load());
                 LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -204,6 +203,7 @@ final class TvSettingsDialog {
         c.addView(volTop);
 
         SeekBar sb = new SeekBar(activity);
+        sb.setContentDescription("Media volume");
         sb.setMax(maxVol);
         sb.setProgress(vol);
         sb.setProgressTintList(ColorStateList.valueOf(colors.primary));
@@ -220,7 +220,7 @@ final class TvSettingsDialog {
                 postField("audio", "volume", bar.getProgress(), "Volume set to " + bar.getProgress());
             }
         });
-        c.addView(sb);
+        c.addView(sb, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
 
         addDivider(c);
         c.addView(switchRow("Mute audio", audio.optBoolean("muted", false), (checked) ->
@@ -256,6 +256,7 @@ final class TvSettingsDialog {
             c.addView(bTop);
 
             SeekBar sb = new SeekBar(activity);
+            sb.setContentDescription("Screen brightness");
             sb.setMax(245);
             sb.setProgress(b - 10);
             sb.setProgressTintList(ColorStateList.valueOf(colors.primary));
@@ -272,7 +273,7 @@ final class TvSettingsDialog {
                     postField("display", "brightness", val, "Brightness updated");
                 }
             });
-            c.addView(sb);
+            c.addView(sb, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
             first = false;
         }
 
@@ -404,6 +405,7 @@ final class TvSettingsDialog {
             dnsHost.setTextColor(colors.onSurface);
             dnsHost.setText(spec);
             dnsHost.setSingleLine(true);
+            dnsHost.setMinHeight(dp(48));
             dnsHost.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
             dnsHost.setBackground(UiKit.outlined(activity, colors.surfaceLow, 12, colors.outlineVariant, 1));
             dnsHost.setPadding(dp(12), dp(10), dp(12), dp(10));
@@ -478,6 +480,7 @@ final class TvSettingsDialog {
             nameInput.setHintTextColor(colors.onSurfaceMuted);
             nameInput.setTextColor(colors.onSurface);
             nameInput.setSingleLine(true);
+            nameInput.setMinHeight(dp(48));
             nameInput.setBackground(UiKit.outlined(activity, colors.surfaceLow, 12, colors.outlineVariant, 1));
             nameInput.setPadding(dp(12), dp(10), dp(12), dp(10));
             nameRow.addView(nameInput, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -505,7 +508,6 @@ final class TvSettingsDialog {
             pRow.setOrientation(LinearLayout.HORIZONTAL);
             pRow.setPadding(0, dp(8), 0, 0);
             TextView sleepBtn = pill("Sleep TV", colors.surfaceHigh, colors.onSurface, 14, 10);
-            sleepBtn.setGravity(Gravity.CENTER);
             sleepBtn.setOnClickListener(v -> confirmAction(
                     "Put TV to sleep?",
                     "The TV will enter standby mode immediately.",
@@ -513,7 +515,6 @@ final class TvSettingsDialog {
                     () -> postField("system", "action", "sleep", "TV going to sleep")));
 
             TextView rebootBtn = pill("Reboot TV", colors.errorContainer, colors.error, 14, 10);
-            rebootBtn.setGravity(Gravity.CENTER);
             rebootBtn.setOnClickListener(v -> confirmAction(
                     "Reboot TV?",
                     "The TV will restart and briefly disconnect from the remote.",
@@ -538,7 +539,6 @@ final class TvSettingsDialog {
         LinearLayout c = card(20, 20);
         if (snap.showAppManagement()) {
             TextView clearCache = pill("Trim All TV App Caches", colors.secondaryContainer, colors.onSecondaryContainer, 14, 10);
-            clearCache.setGravity(Gravity.CENTER);
             clearCache.setOnClickListener(v -> {
                 JSONObject b = new JSONObject();
                 try { b.put("action", "clear_cache"); } catch (Exception ignored) {}
@@ -583,8 +583,12 @@ final class TvSettingsDialog {
             top.addView(txt, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
             if (isSys || isProt) {
-                TextView badge = pill(isSys ? "System" : "Protected", colors.surfaceHigh, colors.onSurfaceVariant, 8, 3);
+                TextView badge = new TextView(activity);
+                badge.setText(isSys ? "System" : "Protected");
+                badge.setTextColor(colors.onSurfaceVariant);
                 badge.setTextSize(10.5f);
+                badge.setPadding(dp(8), dp(3), dp(8), dp(3));
+                badge.setBackground(UiKit.shape(activity, colors.surfaceHigh, 99));
                 top.addView(badge);
             }
             row.addView(top);
@@ -680,7 +684,7 @@ final class TvSettingsDialog {
     }
 
     private void confirmAction(String title, String message, String confirmLabel, Runnable onConfirm) {
-        new AlertDialog.Builder(activity)
+        RoxTheme.alert(activity)
                 .setTitle(title)
                 .setMessage(message)
                 .setNegativeButton("Cancel", null)
@@ -718,12 +722,8 @@ final class TvSettingsDialog {
         row.addView(tv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         Switch sw = new Switch(activity);
         sw.setChecked(checked);
-        sw.setThumbTintList(new ColorStateList(
-                new int[][]{{android.R.attr.state_checked}, {}},
-                new int[]{colors.onPrimary, colors.onSurfaceVariant}));
-        sw.setTrackTintList(new ColorStateList(
-                new int[][]{{android.R.attr.state_checked}, {}},
-                new int[]{colors.primary, colors.surfaceHighest}));
+        sw.setContentDescription(label);
+        RoxTheme.styleSwitch(sw);
         sw.setOnCheckedChangeListener((b, c) -> {
             if (!suppressing) cb.onChange(c);
         });
@@ -743,11 +743,13 @@ final class TvSettingsDialog {
                     active ? colors.primary : colors.surfaceHigh,
                     active ? colors.onPrimary : colors.onSurface, 12, 7);
             chip.setTextSize(12);
+            chip.setSelected(active);
             chip.setOnClickListener(v -> {
                 for (int j = 0; j < chips.size(); j++) {
                     boolean sel = j == idx;
+                    chips.get(j).setSelected(sel);
                     chips.get(j).setBackground(UiKit.ripple(activity,
-                            sel ? colors.primary : colors.surfaceHigh, 99, 0x26FFFFFF));
+                            sel ? colors.primary : colors.surfaceHigh, 99, colors.ripple));
                     chips.get(j).setTextColor(sel ? colors.onPrimary : colors.onSurface);
                 }
                 cb.onSelect(idx);
@@ -809,8 +811,11 @@ final class TvSettingsDialog {
         tv.setTextColor(fg);
         tv.setTextSize(12.5f);
         tv.setTypeface(UiKit.sansMedium());
+        tv.setGravity(Gravity.CENTER);
+        tv.setMinHeight(dp(48));
+        tv.setMinWidth(dp(48));
         tv.setPadding(dp(hPadDp), dp(vPadDp), dp(hPadDp), dp(vPadDp));
-        tv.setBackground(UiKit.ripple(activity, bg, 99, 0x26FFFFFF));
+        tv.setBackground(UiKit.ripple(activity, bg, 99, colors.ripple));
         return tv;
     }
 

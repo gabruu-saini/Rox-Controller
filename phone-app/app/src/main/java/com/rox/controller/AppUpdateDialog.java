@@ -2,6 +2,7 @@ package com.rox.controller;
 
 import android.app.Activity;
 import android.app.Dialog;
+import android.content.res.ColorStateList;
 import android.graphics.drawable.ColorDrawable;
 import android.view.Gravity;
 import android.view.View;
@@ -76,7 +77,7 @@ final class AppUpdateDialog {
             String targetTvVersion,
             Runnable onUpdateTv) {
         if (activity.isFinishing() || activity.isDestroyed()) return;
-        Dialog d = makeDialog(activity, colors);
+        Dialog d = makeDialog(activity);
         LinearLayout card = makeCard(activity, colors);
 
         TextView t = text(activity, title, 18, colors.onSurface, true);
@@ -97,9 +98,8 @@ final class AppUpdateDialog {
             muteInfo.setPadding(0, dp(activity, 10), 0, 0);
             card.addView(muteInfo);
 
-            TextView reenable = pill(activity, "Re-enable Auto Checks",
+            TextView reenable = pill(activity, colors, "Re-enable Auto Checks",
                     colors.secondaryContainer, colors.onSecondaryContainer, 14, 10);
-            reenable.setGravity(Gravity.CENTER);
             reenable.setOnClickListener(v -> {
                 checker.setIgnoreForever(false);
                 d.dismiss();
@@ -109,8 +109,7 @@ final class AppUpdateDialog {
             card.addView(reenable, lp);
         }
 
-        TextView close = pill(activity, "Close", colors.surfaceHigh, colors.onSurface, 14, 10);
-        close.setGravity(Gravity.CENTER);
+        TextView close = pill(activity, colors, "Close", colors.surfaceHigh, colors.onSurface, 14, 10);
         close.setOnClickListener(v -> d.dismiss());
         LinearLayout.LayoutParams cLp = matchWrap();
         cLp.topMargin = dp(activity, 10);
@@ -121,7 +120,7 @@ final class AppUpdateDialog {
     }
 
     private void openUpdate(AppUpdateChecker.ReleaseInfo release) {
-        Dialog d = makeDialog(activity, colors);
+        Dialog d = makeDialog(activity);
         ScrollView sv = new ScrollView(activity);
         LinearLayout card = makeCard(activity, colors);
 
@@ -130,8 +129,9 @@ final class AppUpdateDialog {
         top.setGravity(Gravity.CENTER_VERTICAL);
         TextView heading = text(activity, "Update Available", 19, colors.onSurface, true);
         top.addView(heading, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        TextView badge = pill(activity, release.tagName, colors.primaryContainer, colors.onPrimaryContainer, 10, 4);
-        badge.setTextSize(12);
+        TextView badge = text(activity, release.tagName, 12, colors.onPrimaryContainer, true);
+        badge.setBackground(UiKit.shape(activity, colors.primaryContainer, 99));
+        badge.setPadding(dp(activity, 10), dp(activity, 4), dp(activity, 10), dp(activity, 4));
         top.addView(badge);
         card.addView(top);
 
@@ -149,7 +149,8 @@ final class AppUpdateDialog {
         card.addView(summaryTv);
 
         TextView detailsToggle = text(activity, "More Details  ▾", 12.5f, colors.primary, true);
-        detailsToggle.setPadding(0, dp(activity, 12), 0, dp(activity, 4));
+        detailsToggle.setMinHeight(dp(activity, 48));
+        detailsToggle.setGravity(Gravity.CENTER_VERTICAL);
         card.addView(detailsToggle);
 
         TextView detailsTv = text(activity, release.notes.fullDetails, 11.5f, colors.onSurfaceVariant, false);
@@ -173,6 +174,8 @@ final class AppUpdateDialog {
         dontAskCb.setText("Don't ask again");
         dontAskCb.setTextColor(colors.onSurfaceVariant);
         dontAskCb.setTextSize(12.5f);
+        dontAskCb.setMinHeight(dp(activity, 48));
+        dontAskCb.setButtonTintList(ColorStateList.valueOf(colors.primary));
         dontAskCb.setChecked(checker.isIgnoredForever());
         LinearLayout.LayoutParams cbLp = matchWrap();
         cbLp.topMargin = dp(activity, 12);
@@ -184,6 +187,7 @@ final class AppUpdateDialog {
         progressWrap.setPadding(0, dp(activity, 10), 0, 0);
         TextView progLabel = text(activity, "", 12, colors.onSurfaceVariant, false);
         ProgressBar progBar = new ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal);
+        progBar.setProgressTintList(ColorStateList.valueOf(colors.primary));
         progBar.setMax(100);
         progressWrap.addView(progLabel);
         progressWrap.addView(progBar, matchWrap());
@@ -193,8 +197,7 @@ final class AppUpdateDialog {
         btns.setOrientation(LinearLayout.HORIZONTAL);
         btns.setPadding(0, dp(activity, 14), 0, 0);
 
-        TextView notNowBtn = pill(activity, "Not Now", colors.surfaceHigh, colors.onSurface, 14, 11);
-        notNowBtn.setGravity(Gravity.CENTER);
+        TextView notNowBtn = pill(activity, colors, "Not Now", colors.surfaceHigh, colors.onSurface, 14, 11);
         notNowBtn.setOnClickListener(v -> {
             if (dontAskCb.isChecked()) {
                 checker.setIgnoreForever(true);
@@ -204,8 +207,7 @@ final class AppUpdateDialog {
             d.dismiss();
         });
 
-        TextView installBtn = pill(activity, "Install Update", colors.primary, colors.onPrimary, 14, 11);
-        installBtn.setGravity(Gravity.CENTER);
+        TextView installBtn = pill(activity, colors, "Install Update", colors.primary, colors.onPrimary, 14, 11);
         installBtn.setOnClickListener(v -> {
             UiKit.haptic(activity, hapticsEnabled, true);
             if (!ApkUpdateInstaller.canRequestInstalls(activity)) {
@@ -301,9 +303,8 @@ final class AppUpdateDialog {
                 "TV Launcher v" + tvVer + " is behind (target v" + targetVer + ").",
                 12.5f, colors.onSurface, false);
         box.addView(msg);
-        TextView btn = pill(activity, "Update TV Launcher",
+        TextView btn = pill(activity, colors, "Update TV Launcher",
                 colors.secondaryContainer, colors.onSecondaryContainer, 12, 8);
-        btn.setGravity(Gravity.CENTER);
         btn.setOnClickListener(v -> {
             parent.dismiss();
             onUpdateTv.run();
@@ -316,12 +317,12 @@ final class AppUpdateDialog {
         return box;
     }
 
-    private static Dialog makeDialog(Activity activity, UiKit.Colors colors) {
-        Dialog d = new Dialog(activity, android.R.style.Theme_DeviceDefault_Dialog_NoActionBar);
+    private static Dialog makeDialog(Activity activity) {
+        Dialog d = new Dialog(activity, RoxTheme.sheetTheme(activity));
         d.requestWindowFeature(Window.FEATURE_NO_TITLE);
         Window w = d.getWindow();
         if (w != null) {
-            w.setBackgroundDrawable(new ColorDrawable(0x00000000));
+            w.setBackgroundDrawable(new ColorDrawable(android.graphics.Color.TRANSPARENT));
             w.setLayout((int) (activity.getResources().getDisplayMetrics().widthPixels * 0.92f),
                     ViewGroup.LayoutParams.WRAP_CONTENT);
         }
@@ -345,14 +346,16 @@ final class AppUpdateDialog {
         return tv;
     }
 
-    private static TextView pill(Activity a, String s, int bg, int fg, float hPad, float vPad) {
+    private static TextView pill(Activity a, UiKit.Colors colors, String s, int bg, int fg, float hPad, float vPad) {
         TextView tv = new TextView(a);
         tv.setText(s);
         tv.setTextColor(fg);
         tv.setTextSize(13);
         tv.setTypeface(UiKit.sansMedium());
+        tv.setMinHeight(dp(a, 48));
+        tv.setGravity(Gravity.CENTER);
         tv.setPadding(dp(a, hPad), dp(a, vPad), dp(a, hPad), dp(a, vPad));
-        tv.setBackground(UiKit.ripple(a, bg, 99, 0x26FFFFFF));
+        tv.setBackground(UiKit.ripple(a, bg, 99, colors.ripple));
         return tv;
     }
 

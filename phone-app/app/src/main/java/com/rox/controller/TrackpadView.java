@@ -3,17 +3,17 @@ package com.rox.controller;
 import android.animation.ValueAnimator;
 import android.content.Context;
 import android.graphics.Canvas;
-import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Path;
-import android.graphics.RectF;
 import android.os.SystemClock;
+import android.text.Layout;
+import android.text.StaticLayout;
+import android.text.TextPaint;
 import android.view.MotionEvent;
 import android.view.View;
 
 /**
- * Material 3 Expressive tonal trackpad: flat tonal surface, subtle directional ticks,
- * dynamic primary feedback ripple on swipe/tap (zero fake neon/glass borders).
+ * Swipe pad with a passive direction guide that yields to live gesture feedback.
  */
 final class TrackpadView extends View {
     interface Listener {
@@ -25,14 +25,13 @@ final class TrackpadView extends View {
     private final float stepPx;
     private final float dp;
 
-    private final Paint bgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint touchPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint arrowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint tickPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint hintPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint guidePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Hint hint;
     private final Paint ringPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final RectF bgRect = new RectF();
     private final Path arrowPath = new Path();
+    private static final String HINT = "Swipe to move · Tap for OK";
 
     private float x0, y0, lastX, lastY, ax, ay, touchX, touchY;
     private long t0;
@@ -53,10 +52,16 @@ final class TrackpadView extends View {
         dp = c.getResources().getDisplayMetrics().density;
         stepPx = 44f * dp;
 
-        bgPaint.setColor(colors.surfaceContainer);
+        setBackground(UiKit.shape(c, colors.surfaceContainer, colors.glass ? 24 : 28));
+        setClipToOutline(true);
+        setContentDescription(HINT);
         touchPaint.setColor(UiKit.Colors.applyAlpha(colors.primary, 0x28));
 
-        tickPaint.setColor(UiKit.Colors.applyAlpha(colors.onSurfaceVariant, 0x45));
+        guidePaint.setStyle(Paint.Style.STROKE);
+        guidePaint.setStrokeWidth(2f * dp);
+        guidePaint.setStrokeCap(Paint.Cap.ROUND);
+        guidePaint.setStrokeJoin(Paint.Join.ROUND);
+        guidePaint.setColor(colors.onSurfaceMuted);
         arrowPaint.setStyle(Paint.Style.STROKE);
         arrowPaint.setStrokeWidth(3.0f * dp);
         arrowPaint.setStrokeCap(Paint.Cap.ROUND);
@@ -65,25 +70,71 @@ final class TrackpadView extends View {
         ringPaint.setStyle(Paint.Style.STROKE);
         ringPaint.setStrokeWidth(2.6f * dp);
 
-        hintPaint.setColor(colors.onSurfaceMuted);
-        hintPaint.setTextSize(12.5f * dp);
-        hintPaint.setTypeface(UiKit.sansMedium());
-        hintPaint.setTextAlign(Paint.Align.CENTER);
+        hint = new Hint(c, colors.onSurfaceMuted, HINT);
+    }
+
+    /** Both gesture pads wrap their instructions at larger system font sizes. */
+    static final class Hint {
+        private final TextPaint paint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
+        private final String text;
+        private final int inset;
+        private StaticLayout layout;
+
+        Hint(Context context, int color, String text) {
+            this.text = text;
+            inset = UiKit.dp(context, 14);
+            paint.setColor(color);
+            paint.setTextSize(13f * context.getResources().getDisplayMetrics().scaledDensity);
+            paint.setTypeface(UiKit.sansMedium());
+        }
+
+        void resize(int width) {
+            layout = StaticLayout.Builder.obtain(text, 0, text.length(), paint,
+                            Math.max(1, width - 2 * inset))
+                    .setAlignment(Layout.Alignment.ALIGN_CENTER)
+                    .setIncludePad(false)
+                    .build();
+        }
+
+        float top(float height) {
+            return Math.max(0, height - inset - layout.getHeight());
+        }
+
+        void draw(Canvas cv, float height) {
+            cv.save();
+            cv.translate(inset, top(height));
+            layout.draw(cv);
+            cv.restore();
+        }
+    }
+
+    @Override
+    protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+        hint.resize(w);
     }
 
     @Override
     protected void onDraw(Canvas cv) {
         float w = getWidth(), h = getHeight();
-        float r = 34f * dp;
-        bgRect.set(0, 0, w, h);
-        cv.drawRoundRect(bgRect, r, r, bgPaint);
-
-        // Subtle tactile anchor dots
-        float cy = h * 0.46f;
-        cv.drawCircle(w / 2f, h * 0.14f, 2.5f * dp, tickPaint);
-        cv.drawCircle(w / 2f, h * 0.78f, 2.5f * dp, tickPaint);
-        cv.drawCircle(w * 0.11f, cy, 2.5f * dp, tickPaint);
-        cv.drawCircle(w * 0.89f, cy, 2.5f * dp, tickPaint);
+        float cy = hint.top(h) / 2f;
+        float reach = Math.min(60f * dp, Math.min(cy, w / 2f) * 0.57f);
+        if (!touching && flashAlpha <= 0.01f && reach >= 24f * dp) {
+            cv.save();
+            cv.translate(w / 2f, cy);
+            guidePaint.setColor(colors.primary);
+            cv.drawCircle(0, 0, reach * 0.35f, guidePaint);
+            guidePaint.setColor(colors.onSurfaceMuted);
+            float s = reach * 0.15f;
+            arrowPath.reset();
+            arrowPath.moveTo(-s, -reach + s / 2f);
+            arrowPath.lineTo(0, -reach - s / 2f);
+            arrowPath.lineTo(s, -reach + s / 2f);
+            for (int i = 0; i < 4; i++) {
+                cv.drawPath(arrowPath, guidePaint);
+                cv.rotate(90f);
+            }
+            cv.restore();
+        }
 
         if (touching) {
             cv.drawCircle(touchX, touchY, 34f * dp, touchPaint);
@@ -99,7 +150,7 @@ final class TrackpadView extends View {
                 cv.drawCircle(0, 0, 26f * dp, ringPaint);
             } else {
                 cv.rotate(flashDeg);
-                arrowPaint.setColor(Color.argb(alpha, Color.red(colors.onSurface), Color.green(colors.onSurface), Color.blue(colors.onSurface)));
+                arrowPaint.setColor(UiKit.Colors.applyAlpha(colors.onSurface, alpha));
                 arrowPath.reset();
                 float s = 17f * dp;
                 arrowPath.moveTo(-s, s * 0.45f);
@@ -110,11 +161,15 @@ final class TrackpadView extends View {
             cv.restore();
         }
 
-        cv.drawText("Swipe to move · Tap for OK", w / 2f, h - 18f * dp, hintPaint);
+        hint.draw(cv, h);
     }
 
     private void flash(String dir) {
         if (flashAnim != null) flashAnim.cancel();
+        if (UiKit.motionReduced(getContext())) {
+            flashAlpha = 0f;
+            return;
+        }
         flashOk = "ok".equals(dir);
         switch (dir) {
             case "up": flashDeg = 0; break;

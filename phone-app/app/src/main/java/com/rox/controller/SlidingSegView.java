@@ -4,12 +4,15 @@ import android.animation.ValueAnimator;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.RectF;
+import android.text.TextPaint;
+import android.text.TextUtils;
 import android.view.MotionEvent;
 import android.view.View;
 
 /**
- * Material 3 Expressive sliding pill segmented control.
+ * Sliding pill segmented control with a tonal or frosted track.
  * One real capsule indicator glides smoothly between segments on a damped spring
  * with subtle horizontal stretch mid-flight — never swaps static backgrounds.
  */
@@ -19,41 +22,59 @@ final class SlidingSegView extends View {
     }
 
     private final String[] labels;
+    private final String[] visibleLabels;
     private final OnSelect listener;
     private final float dp;
 
-    private final Paint trackPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint pillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final RectF trackRect = new RectF();
+    private final Paint edgePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final TextPaint textPaint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
     private final RectF pillRect = new RectF();
+    private final Path pillOutline = new Path();
 
-    private final int activeTextColor;
-    private final int inactiveTextColor;
+    private int activeTextColor;
+    private int inactiveTextColor;
 
     private int selected;
     private float pillPos;
     private float pillStretch;
     private ValueAnimator anim;
-    private final float textSp;
     private final float padPx;
 
     SlidingSegView(Context c, String[] labels, int trackColor, int pillColor,
                    int activeTextColor, int inactiveTextColor, float textSp, float padDp, OnSelect listener) {
         super(c);
         this.labels = labels;
-        this.activeTextColor = activeTextColor;
-        this.inactiveTextColor = inactiveTextColor;
-        this.textSp = textSp;
+        this.visibleLabels = labels.clone();
         this.listener = listener;
         this.dp = c.getResources().getDisplayMetrics().density;
         this.padPx = padDp * dp;
 
-        trackPaint.setColor(trackColor);
-        pillPaint.setColor(pillColor);
+        edgePaint.setStyle(Paint.Style.STROKE);
+        edgePaint.setStrokeWidth(dp);
+        setColors(trackColor, pillColor, activeTextColor, inactiveTextColor);
         textPaint.setTextAlign(Paint.Align.CENTER);
         textPaint.setTextSize(textSp * c.getResources().getDisplayMetrics().scaledDensity);
         textPaint.setTypeface(UiKit.sansBold());
+        setContentDescription(labels[selected]);
+        // Keyboard and accessibility clicks advance without requiring touch coordinates.
+        setOnClickListener(v -> select((selected + 1) % labels.length));
+    }
+
+    void setColors(int trackColor, int pillColor, int activeTextColor, int inactiveTextColor) {
+        UiKit.Colors colors = UiKit.colors(getContext());
+        setBackground(UiKit.shape(getContext(), trackColor, 100));
+        pillPaint.setColor(pillColor);
+        edgePaint.setColor(colors.glass ? colors.edge : android.graphics.Color.TRANSPARENT);
+        this.activeTextColor = activeTextColor;
+        this.inactiveTextColor = inactiveTextColor;
+        invalidate();
+    }
+
+    private void select(int idx) {
+        if (idx == selected) return;
+        setSelectedIndex(idx, true);
+        if (listener != null) listener.onSelect(idx);
     }
 
     int getSelectedIndex() { return selected; }
@@ -62,6 +83,7 @@ final class SlidingSegView extends View {
         idx = Math.max(0, Math.min(labels.length - 1, idx));
         if (idx == selected && (!animate || (anim != null && anim.isRunning()) || Math.abs(pillPos - idx) < 0.01f)) return;
         selected = idx;
+        setContentDescription(labels[idx]);
         if (anim != null) anim.cancel();
         if (!animate || UiKit.motionReduced(getContext())) {
             pillPos = idx;
@@ -85,13 +107,17 @@ final class SlidingSegView extends View {
     }
 
     @Override
+    protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+        float available = Math.max(0, (w - 2 * padPx) / labels.length - 8 * dp);
+        for (int i = 0; i < labels.length; i++) {
+            visibleLabels[i] = TextUtils.ellipsize(labels[i], textPaint, available, TextUtils.TruncateAt.END).toString();
+        }
+    }
+
+    @Override
     protected void onDraw(Canvas cv) {
         int w = getWidth(), h = getHeight();
         if (w <= 0 || h <= 0 || labels.length == 0) return;
-        float r = h / 2f;
-        trackRect.set(0, 0, w, h);
-        cv.drawRoundRect(trackRect, r, r, trackPaint);
-
         float innerW = w - padPx * 2f;
         float segW = innerW / labels.length;
         float left = padPx + pillPos * segW - pillStretch;
@@ -100,24 +126,29 @@ final class SlidingSegView extends View {
         right = Math.min(w - padPx, right);
         float pr = (h - padPx * 2f) / 2f;
         pillRect.set(left, padPx, right, h - padPx);
-        cv.drawRoundRect(pillRect, pr, pr, pillPaint);
+        pillOutline.reset();
+        pillOutline.addRoundRect(pillRect, pr, pr, Path.Direction.CW);
+        cv.drawPath(pillOutline, pillPaint);
+        if (edgePaint.getAlpha() > 0) cv.drawPath(pillOutline, edgePaint);
 
-        Paint.FontMetrics fm = textPaint.getFontMetrics();
-        float cy = h / 2f - (fm.ascent + fm.descent) / 2f;
-        for (int i = 0; i < labels.length; i++) {
-            float cx = padPx + segW * (i + 0.5f);
-            float dist = Math.abs(pillPos - i);
-            float blend = Math.max(0f, 1f - dist);
-            textPaint.setColor(blendColor(inactiveTextColor, activeTextColor, blend));
-            cv.drawText(labels[i], cx, cy, textPaint);
-        }
+        // The moving pill may cross a glyph. Clip each ink to its own background
+        // instead of blending through gray, which loses contrast mid-transition.
+        float cy = h / 2f - (textPaint.ascent() + textPaint.descent()) / 2f;
+        cv.save();
+        cv.clipOutPath(pillOutline);
+        drawLabels(cv, segW, cy, inactiveTextColor);
+        cv.restore();
+        cv.save();
+        cv.clipPath(pillOutline);
+        drawLabels(cv, segW, cy, activeTextColor);
+        cv.restore();
     }
 
-    private static int blendColor(int a, int b, float t) {
-        int r = Math.round(((a >> 16) & 0xFF) * (1 - t) + ((b >> 16) & 0xFF) * t);
-        int g = Math.round(((a >> 8) & 0xFF) * (1 - t) + ((b >> 8) & 0xFF) * t);
-        int bl = Math.round((a & 0xFF) * (1 - t) + (b & 0xFF) * t);
-        return (0xFF << 24) | (r << 16) | (g << 8) | bl;
+    private void drawLabels(Canvas cv, float segW, float cy, int color) {
+        textPaint.setColor(color);
+        for (int i = 0; i < labels.length; i++) {
+            cv.drawText(visibleLabels[i], padPx + segW * (i + 0.5f), cy, textPaint);
+        }
     }
 
     @Override
@@ -126,10 +157,7 @@ final class SlidingSegView extends View {
             float innerW = getWidth() - padPx * 2f;
             int idx = (int) Math.floor((e.getX() - padPx) / (innerW / labels.length));
             idx = Math.max(0, Math.min(labels.length - 1, idx));
-            if (idx != selected) {
-                setSelectedIndex(idx, true);
-                if (listener != null) listener.onSelect(idx);
-            }
+            select(idx);
             return true;
         }
         return e.getActionMasked() == MotionEvent.ACTION_DOWN || super.onTouchEvent(e);
