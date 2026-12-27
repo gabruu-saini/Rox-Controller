@@ -29,8 +29,8 @@ jobs:
       - name: Run unit tests, build release, and run selftest
         working-directory: tv-daemon
         run: |
-          cargo test
-          cargo build --release
+          cargo test --locked
+          cargo build --locked --release
           ./target/release/tvd --selftest
 
   phone-app:
@@ -51,7 +51,9 @@ jobs:
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
       - name: Run unit tests and build release APK
         working-directory: phone-app
-        run: ./gradlew testReleaseUnitTest assembleRelease --no-daemon
+        run: |
+          ./gradlew testReleaseUnitTest assembleRelease -ProxSigning=unsigned -ProxReproducible=true --no-daemon
+          test -f app/build/outputs/apk/release/app-release-unsigned.apk
 
   tv-launcher:
     name: Android TV Launcher
@@ -71,4 +73,7 @@ jobs:
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
       - name: Run unit tests and build release APK
         working-directory: tv-launcher
-        run: ./gradlew testReleaseUnitTest assembleRelease --no-daemon
+        run: |
+          ./gradlew testReleaseUnitTest assembleRelease -ProxSigning=unsigned -ProxReproducible=true --no-daemon
+          test -f app/build/outputs/apk/release/app-release-unsigned.apk
+          test "$(stat -c %s app/build/outputs/apk/release/app-release-unsigned.apk)" -le 1572864

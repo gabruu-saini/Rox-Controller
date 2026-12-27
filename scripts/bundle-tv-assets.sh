@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+export LC_ALL=C TZ=UTC
+umask 022
+EPOCH="${SOURCE_DATE_EPOCH:-946684800}"
+
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 APK_PATH="${ROX_TV_APK:-$ROOT_DIR/tv-launcher/app/build/outputs/apk/release/app-release.apk}"
@@ -16,7 +20,7 @@ usage() {
 Usage: scripts/bundle-tv-assets.sh [options]
 
 Copies TV launcher APK and tvd binaries into phone-app/app/src/main/assets/tv-bundle/
-and generates manifest.json with SHA-256 digests and byte sizes.
+and generates manifest.json with SHA-256 digests and byte sizes deterministically.
 
 Options:
   --apk PATH       Path to RoxControllerTV release APK (env: ROX_TV_APK)
@@ -25,7 +29,7 @@ Options:
   --version VER    Manifest version string (env: ROX_BUNDLE_VERSION; default: from tv-launcher/app/build.gradle)
   --tvd-version V  tvd version string (env: ROX_TVD_VERSION; default: from tv-daemon/Cargo.toml)
   --out DIR        Output directory (env: ROX_BUNDLE_OUT)
-  --build          Build missing or all default artifacts before bundling (env: ROX_BUILD=1)
+  --build          Build artifacts in reproducible signed mode before bundling (env: ROX_BUILD=1)
   -h, --help       Show this help
 EOF
 }
@@ -63,28 +67,81 @@ if [[ -z "$TVD_VERSION" ]]; then
   TVD_VERSION="${TVD_VERSION:-$VERSION}"
 fi
 
-if [[ "$DO_BUILD" == "1" ]]; then
-  echo "Building tv-launcher release APK..."
-  (cd "$ROOT_DIR/tv-launcher" && ./gradlew assembleRelease)
-
-  echo "Building tv-daemon release binaries..."
-  (cd "$ROOT_DIR/tv-daemon" && cargo build --release --target armv7-linux-androideabi)
-  (cd "$ROOT_DIR/tv-daemon" && cargo build --release --target aarch64-linux-android)
+if [[ ! "$VERSION" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+  echo "Invalid --version (expected strict dotted numeric): $VERSION" >&2
+  exit 1
+fi
+if [[ ! "$TVD_VERSION" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+  echo "Invalid --tvd-version (expected strict dotted numeric): $TVD_VERSION" >&2
+  exit 1
+fi
+if [[ ! "$EPOCH" =~ ^[0-9]+$ ]]; then
+  echo "Invalid SOURCE_DATE_EPOCH: $EPOCH" >&2
+  exit 1
 fi
 
-require_file() {
+if [[ "$DO_BUILD" == "1" ]]; then
+  echo "Building signed reproducible tv-launcher release APK..."
+  (cd "$ROOT_DIR/tv-launcher" && ./gradlew assembleRelease -ProxSigning=signed -ProxReproducible=true --no-daemon)
+
+  echo "Building locked tv-daemon release binaries..."
+  (cd "$ROOT_DIR/tv-daemon" && cargo build --locked --release --target armv7-linux-androideabi)
+  (cd "$ROOT_DIR/tv-daemon" && cargo build --locked --release --target aarch64-linux-android)
+fi
+
+require_regular_file() {
   local label="$1"
   local path="$2"
-  if [[ ! -f "$path" ]]; then
-    echo "Missing $label at: $path" >&2
-    echo "Pass explicit paths (--apk/--armv7/--aarch64) or run with --build." >&2
+  if [[ -L "$path" || ! -f "$path" || ! -r "$path" ]]; then
+    echo "Missing or invalid regular readable file for $label at: $path" >&2
     exit 1
   fi
 }
 
-require_file "RoxControllerTV.apk" "$APK_PATH"
-require_file "tvd-armv7" "$ARMV7_PATH"
-require_file "tvd-aarch64" "$AARCH64_PATH"
+require_regular_file "RoxControllerTV.apk" "$APK_PATH"
+require_regular_file "tvd-armv7" "$ARMV7_PATH"
+require_regular_file "tvd-aarch64" "$AARCH64_PATH"
+
+if [[ -L "$OUT_DIR" ]]; then
+  echo "Refusing symlink output directory: $OUT_DIR" >&2
+  exit 1
+fi
+if [[ -e "$OUT_DIR" && ! -d "$OUT_DIR" ]]; then
+  echo "Output path exists and is not a directory: $OUT_DIR" >&2
+  exit 1
+fi
+mkdir -p "$OUT_DIR"
+OUT_REAL="$(cd "$OUT_DIR" && pwd -P)"
+if [[ "$OUT_REAL" == "/" ]]; then
+  echo "Refusing root output directory" >&2
+  exit 1
+fi
+
+# Reject extraneous entries, hidden files, symlinks, or subdirectories in an existing output dir.
+for entry in "$OUT_REAL"/* "$OUT_REAL"/.[!.]* "$OUT_REAL"/..?*; do
+  [[ -e "$entry" || -L "$entry" ]] || continue
+  base="$(basename "$entry")"
+  if [[ -L "$entry" || -d "$entry" ]]; then
+    echo "Refusing unexpected symlink or subdirectory in $OUT_REAL: $base" >&2
+    exit 1
+  fi
+  case "$base" in
+    RoxControllerTV.apk|tvd-armv7|tvd-aarch64|manifest.json) ;;
+    *)
+      echo "Refusing extraneous file in $OUT_REAL: $base" >&2
+      exit 1
+      ;;
+  esac
+done
+
+# Reject input/output overlap.
+for p in "$APK_PATH" "$ARMV7_PATH" "$AARCH64_PATH"; do
+  p_dir="$(cd "$(dirname "$p")" && pwd -P)"
+  if [[ "$p_dir" == "$OUT_REAL" ]]; then
+    echo "Refusing overlapping input/output directory: $OUT_REAL" >&2
+    exit 1
+  fi
+done
 
 sha256_of() {
   local f="$1"
@@ -109,29 +166,29 @@ size_of() {
   fi
 }
 
-json_escape() {
-  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
-}
+PARENT_DIR="$(dirname "$OUT_REAL")"
+STAGE_DIR="$(mktemp -d "$PARENT_DIR/.rox-bundle-stage.XXXXXX")"
+trap 'rm -rf "$STAGE_DIR"' EXIT
 
-mkdir -p "$OUT_DIR"
+# Explicit order: RoxControllerTV.apk, tvd-armv7, tvd-aarch64, then manifest.json.
+cp "$APK_PATH" "$STAGE_DIR/RoxControllerTV.apk"
+chmod 0644 "$STAGE_DIR/RoxControllerTV.apk"
+cp "$ARMV7_PATH" "$STAGE_DIR/tvd-armv7"
+chmod 0644 "$STAGE_DIR/tvd-armv7"
+cp "$AARCH64_PATH" "$STAGE_DIR/tvd-aarch64"
+chmod 0644 "$STAGE_DIR/tvd-aarch64"
 
-cp -f "$APK_PATH" "$OUT_DIR/RoxControllerTV.apk"
-cp -f "$ARMV7_PATH" "$OUT_DIR/tvd-armv7"
-cp -f "$AARCH64_PATH" "$OUT_DIR/tvd-aarch64"
+SHA_APK="$(sha256_of "$STAGE_DIR/RoxControllerTV.apk")"
+SIZE_APK="$(size_of "$STAGE_DIR/RoxControllerTV.apk")"
+SHA_ARMV7="$(sha256_of "$STAGE_DIR/tvd-armv7")"
+SIZE_ARMV7="$(size_of "$STAGE_DIR/tvd-armv7")"
+SHA_AARCH64="$(sha256_of "$STAGE_DIR/tvd-aarch64")"
+SIZE_AARCH64="$(size_of "$STAGE_DIR/tvd-aarch64")"
 
-SHA_APK="$(sha256_of "$OUT_DIR/RoxControllerTV.apk")"
-SIZE_APK="$(size_of "$OUT_DIR/RoxControllerTV.apk")"
-SHA_ARMV7="$(sha256_of "$OUT_DIR/tvd-armv7")"
-SIZE_ARMV7="$(size_of "$OUT_DIR/tvd-armv7")"
-SHA_AARCH64="$(sha256_of "$OUT_DIR/tvd-aarch64")"
-SIZE_AARCH64="$(size_of "$OUT_DIR/tvd-aarch64")"
-ESC_VER="$(json_escape "$VERSION")"
-ESC_TVD_VER="$(json_escape "$TVD_VERSION")"
-
-cat > "$OUT_DIR/manifest.json" <<EOF
+cat > "$STAGE_DIR/manifest.json" <<EOF
 {
-  "version": "$ESC_VER",
-  "tvdVersion": "$ESC_TVD_VER",
+  "version": "$VERSION",
+  "tvdVersion": "$TVD_VERSION",
   "files": {
     "RoxControllerTV.apk": {
       "sha256": "$SHA_APK",
@@ -148,6 +205,30 @@ cat > "$OUT_DIR/manifest.json" <<EOF
   }
 }
 EOF
+chmod 0644 "$STAGE_DIR/manifest.json"
 
-echo "Bundled TV assets (v$VERSION) into $OUT_DIR"
-cat "$OUT_DIR/manifest.json"
+python3 -B - "$STAGE_DIR" "$EPOCH" <<'PY'
+import os, sys
+stage, epoch = sys.argv[1], int(sys.argv[2])
+for name in ("RoxControllerTV.apk", "tvd-armv7", "tvd-aarch64", "manifest.json"):
+    os.utime(os.path.join(stage, name), (epoch, epoch))
+os.utime(stage, (epoch, epoch))
+PY
+
+# Verify digests & sizes inside staging before publishing only the four known files.
+for name in RoxControllerTV.apk tvd-armv7 tvd-aarch64 manifest.json; do
+  mv -f "$STAGE_DIR/$name" "$OUT_REAL/$name"
+done
+python3 -B - "$OUT_REAL" "$EPOCH" <<'PY'
+import os, sys
+out, epoch = sys.argv[1], int(sys.argv[2])
+for name in ("RoxControllerTV.apk", "tvd-armv7", "tvd-aarch64", "manifest.json"):
+    os.utime(os.path.join(out, name), (epoch, epoch))
+os.utime(out, (epoch, epoch))
+PY
+
+rmdir "$STAGE_DIR"
+trap - EXIT
+
+echo "Bundled TV assets (v$VERSION) into $OUT_REAL"
+cat "$OUT_REAL/manifest.json"
