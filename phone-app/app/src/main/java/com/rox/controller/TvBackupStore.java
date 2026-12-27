@@ -383,10 +383,14 @@ final class TvBackupStore {
      * Launcher RuntimeConfig is pushed separately over HTTP/ADB file write by the caller.
      */
     static List<String> buildApplyCommands(TvPersonalizePlan plan) {
-        return buildApplyCommands(plan, null);
+        return buildApplyCommands(plan, null, null);
     }
 
     static List<String> buildApplyCommands(TvPersonalizePlan plan, TvProfile profile) {
+        return buildApplyCommands(plan, profile, null);
+    }
+
+    static List<String> buildApplyCommands(TvPersonalizePlan plan, TvProfile profile, TvProvisioner.HomeState homes) {
         List<String> cmds = new ArrayList<>();
         if (plan == null) return cmds;
 
@@ -409,15 +413,14 @@ final class TvBackupStore {
             addIfSafe(cmds, "settings put global private_dns_mode opportunistic");
         }
 
-        for (TvPersonalizePlan.DisableCandidate cand : plan.disableCandidates) {
-            if (cand == null || !cand.enabled) continue;
-            String pkg = cand.pkg == null ? "" : cand.pkg.trim();
-            if (!TvPersonalizePlan.isValidPackageName(pkg)) continue;
-            if (profile != null ? TvPersonalizePlan.isProtectedPackage(pkg, profile)
-                    : TvPersonalizePlan.isProtectedPackage(pkg)) {
-                continue;
+        // Disable commands require a verified complete HOME inventory (fail closed when absent).
+        if (homes != null) {
+            for (TvPersonalizePlan.DisableCandidate cand : plan.disableCandidates) {
+                if (cand == null || !cand.enabled) continue;
+                String pkg = cand.pkg == null ? "" : cand.pkg.trim();
+                if (!TvProvisioner.mayDisable(pkg, homes, profile)) continue;
+                addIfSafe(cmds, "pm disable-user --user 0 " + pkg);
             }
-            addIfSafe(cmds, "pm disable-user --user 0 " + pkg);
         }
 
         return cmds;

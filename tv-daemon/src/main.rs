@@ -1,17 +1,24 @@
 mod input;
+mod storage;
 mod sys;
+mod watchdog;
 
 use input::{InputEngine, INPUT_EVENT_SIZE};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
+use watchdog::WatchdogHandle;
 
-const MAX_OPEN_BODY: usize = 4096;
-const MAX_AUTH_BODY: usize = 12 * 1024 * 1024;
+const MAX_OPEN_BODY: u64 = 4096;
+const MAX_AUTH_BODY: u64 = 12 * 1024 * 1024;
+const MAX_WATCHDOG_BODY: u64 = 128;
+const MAX_HEADER_LINE: usize = 8192;
+const MAX_HEADER_BYTES: usize = 32768;
+const MAX_HEADERS: usize = 100;
 const WORKER_COUNT: usize = 8;
 
 struct Config {
@@ -29,6 +36,8 @@ struct Shared {
     cfg: Config,
     input: Mutex<InputEngine>,
     tokens: RwLock<TokenState>,
+    watchdog: Option<WatchdogHandle>,
+    save_permit: storage::SavePermit,
 }
 
 struct Req {
@@ -39,6 +48,25 @@ struct Req {
     headers: HashMap<String, String>,
     body: Vec<u8>,
     client_ip: String,
+}
+
+enum HeaderReadResult {
+    Eof,
+    BadRequest,
+    Ok(Req, u64, bool), // req, content_len, has_content_len
+}
+
+fn capabilities_ok(cfg: &Config) -> bool {
+    let arch_ok = cfg!(all(
+        target_os = "android",
+        any(target_arch = "arm", target_arch = "aarch64")
+    ));
+    let backend_ok = cfg
+        .backend
+        .parse::<SocketAddr>()
+        .map(|a| a.ip().is_loopback())
+        .unwrap_or(false);
+    sys::shell_uid() && arch_ok && !cfg.secret.is_empty() && !cfg.mock && backend_ok
 }
 
 fn main() {
@@ -91,22 +119,35 @@ fn main() {
         input.describe()
     );
 
+    let listener = TcpListener::bind(&listen).unwrap_or_else(|e| {
+        eprintln!("tvd bind {} failed: {}", listen, e);
+        std::process::exit(1);
+    });
+
+    let cfg = Config {
+        backend,
+        secret,
+        mock,
+    };
+    let mut watchdog_owner = if capabilities_ok(&cfg) {
+        if let Some(consent) = watchdog::LoopbackConsent::new(&cfg.backend, &cfg.secret) {
+            watchdog::Watchdog::start(Arc::new(consent), Arc::new(watchdog::SystemRunner)).ok()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let shared = Arc::new(Shared {
-        cfg: Config {
-            backend,
-            secret,
-            mock,
-        },
+        cfg,
         input: Mutex::new(input),
         tokens: RwLock::new(TokenState {
             tokens: HashSet::new(),
             last_refresh: None,
         }),
-    });
-
-    let listener = TcpListener::bind(&listen).unwrap_or_else(|e| {
-        eprintln!("tvd bind {} failed: {}", listen, e);
-        std::process::exit(1);
+        watchdog: watchdog_owner.as_ref().map(|w| w.handle()),
+        save_permit: storage::SavePermit::new(),
     });
 
     // Bounded worker pool (no unbounded thread spawning under burst traffic)
@@ -139,6 +180,9 @@ fn main() {
             }
         }
     }
+    if let Some(ref mut wd) = watchdog_owner {
+        wd.shutdown();
+    }
 }
 
 fn handle_conn(stream: TcpStream, st: &Shared) {
@@ -158,8 +202,13 @@ fn handle_conn(stream: TcpStream, st: &Shared) {
     let mut writer = write_stream;
 
     for _ in 0..500 {
-        let Some((mut req, content_len)) = read_headers(&mut reader, &client_ip) else {
-            return;
+        let (mut req, content_len, has_content_len) = match read_headers(&mut reader, &client_ip) {
+            HeaderReadResult::Eof => return,
+            HeaderReadResult::BadRequest => {
+                let _ = send_json(&mut writer, 400, "{\"ok\":false,\"error\":\"invalid_request\"}", false);
+                return;
+            }
+            HeaderReadResult::Ok(r, cl, hcl) => (r, cl, hcl),
         };
 
         let conn_hdr = req
@@ -175,7 +224,59 @@ fn handle_conn(stream: TcpStream, st: &Shared) {
                 let _ = send_json(&mut writer, 403, "{\"ok\":false,\"error\":\"forbidden\"}", false);
                 return;
             }
-            if content_len > MAX_OPEN_BODY || !read_body(&mut reader, content_len, &mut req.body) {
+            if req.path == "/internal/storage/save" {
+                handle_internal_storage_save(
+                    &req,
+                    content_len,
+                    has_content_len,
+                    &mut reader,
+                    st,
+                    &mut writer,
+                );
+                return;
+            }
+            if req.path == "/internal/watchdog" {
+                if req.method == "GET" {
+                    if content_len > 0 || !req.query.is_empty() {
+                        let _ = send_json(&mut writer, 400, "{\"ok\":false,\"error\":\"invalid_request\"}", false);
+                        return;
+                    }
+                } else if req.method == "POST" {
+                    if !req.query.is_empty() {
+                        let _ = send_json(&mut writer, 400, "{\"ok\":false,\"error\":\"invalid_request\"}", false);
+                        return;
+                    }
+                    if !is_json_content_type(req.headers.get("content-type").map(|s| s.as_str())) {
+                        let _ = send_json(&mut writer, 415, "{\"ok\":false,\"error\":\"unsupported_type\"}", false);
+                        return;
+                    }
+                    if content_len > MAX_WATCHDOG_BODY {
+                        let _ = send_json(&mut writer, 413, "{\"ok\":false,\"error\":\"too_large\"}", false);
+                        return;
+                    }
+                    if !read_body(&mut reader, content_len as usize, &mut req.body) {
+                        return;
+                    }
+                } else {
+                    let _ = send_json(&mut writer, 405, "{\"ok\":false,\"error\":\"method_not_allowed\"}", false);
+                    return;
+                }
+                handle_internal_watchdog(&req, st, &mut writer);
+                return;
+            }
+            if req.path == "/internal/storage/destinations" {
+                if req.method != "GET" {
+                    let _ = send_json(&mut writer, 405, "{\"ok\":false,\"error\":\"method_not_allowed\"}", false);
+                    return;
+                }
+                if content_len > 0 || !req.query.is_empty() {
+                    let _ = send_json(&mut writer, 400, "{\"ok\":false,\"error\":\"invalid_request\"}", false);
+                    return;
+                }
+                handle_internal_storage_destinations(st, &mut writer);
+                return;
+            }
+            if content_len > MAX_OPEN_BODY || !read_body(&mut reader, content_len as usize, &mut req.body) {
                 return;
             }
             handle_internal(&req, st, &mut writer, keep_alive);
@@ -201,7 +302,9 @@ fn handle_conn(stream: TcpStream, st: &Shared) {
 
         let is_open = is_open_path(&req.path);
         let auth_ok = is_open || check_token(&req, st);
-        let max_len = if is_open {
+        let max_len = if req.path == "/api/watchdog" && auth_ok {
+            if req.method == "GET" { 0 } else { MAX_WATCHDOG_BODY }
+        } else if is_open {
             MAX_OPEN_BODY
         } else if auth_ok {
             MAX_AUTH_BODY
@@ -210,14 +313,18 @@ fn handle_conn(stream: TcpStream, st: &Shared) {
         };
         if content_len > max_len {
             let (code, msg) = if auth_ok {
-                (413, "{\"ok\":false,\"error\":\"too large\"}")
+                if req.path == "/api/watchdog" && req.method == "GET" {
+                    (400, "{\"ok\":false,\"error\":\"invalid_request\"}")
+                } else {
+                    (413, "{\"ok\":false,\"error\":\"too_large\"}")
+                }
             } else {
                 (401, "{\"ok\":false,\"error\":\"not paired\"}")
             };
             let _ = send_json(&mut writer, code, msg, false);
             return;
         }
-        if !read_body(&mut reader, content_len, &mut req.body) {
+        if !read_body(&mut reader, content_len as usize, &mut req.body) {
             return;
         }
         if !auth_ok {
@@ -237,10 +344,141 @@ fn handle_conn(stream: TcpStream, st: &Shared) {
     }
 }
 
-fn build_ping_json(in_ok: bool, m_ok: bool) -> String {
+fn is_json_content_type(ct: Option<&str>) -> bool {
+    let Some(raw) = ct else {
+        return false;
+    };
+    let mut parts = raw.split(';');
+    let mime = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+    if mime != "application/json" {
+        return false;
+    }
+    for param in parts {
+        let p = param.trim().to_ascii_lowercase();
+        if p.is_empty() {
+            continue;
+        }
+        if p == "charset=utf-8" || p == "charset=\"utf-8\"" {
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
+fn is_octet_stream_content_type(ct: Option<&str>) -> bool {
+    let Some(raw) = ct else {
+        return false;
+    };
+    raw.trim().eq_ignore_ascii_case("application/octet-stream")
+}
+
+fn handle_internal_watchdog(req: &Req, st: &Shared, out: &mut TcpStream) {
+    let Some(ref wd) = st.watchdog else {
+        let _ = send_json(out, 503, watchdog::Snapshot::unavailable_json(), false);
+        return;
+    };
+    if !capabilities_ok(&st.cfg) {
+        let _ = send_json(out, 503, watchdog::Snapshot::unavailable_json(), false);
+        return;
+    }
+    let snap = match req.method.as_str() {
+        "GET" => wd.snapshot(),
+        "POST" => {
+            let Some(on) = watchdog::parse_enabled_body(&req.body) else {
+                let _ = send_json(out, 400, "{\"ok\":false,\"error\":\"invalid_request\"}", false);
+                return;
+            };
+            wd.set_enabled(on)
+        }
+        _ => {
+            let _ = send_json(out, 405, "{\"ok\":false,\"error\":\"method_not_allowed\"}", false);
+            return;
+        }
+    };
+    let _ = send_json(out, 200, &snap.to_json(), false);
+}
+
+fn handle_internal_storage_destinations(st: &Shared, out: &mut TcpStream) {
+    if !capabilities_ok(&st.cfg) {
+        let _ = send_json(out, 503, "{\"ok\":false,\"error\":\"unavailable\"}", false);
+        return;
+    }
+    let body = storage::destinations_json(st.cfg.mock);
+    let _ = send_json(out, 200, &body, false);
+}
+
+fn handle_internal_storage_save(
+    req: &Req,
+    content_len: u64,
+    has_content_len: bool,
+    reader: &mut BufReader<TcpStream>,
+    st: &Shared,
+    out: &mut TcpStream,
+) {
+    if req.method != "POST" {
+        let _ = send_json(out, 405, "{\"ok\":false,\"error\":\"method_not_allowed\"}", false);
+        return;
+    }
+    if !req.query.is_empty() || req.headers.contains_key("expect") || !has_content_len {
+        let _ = send_json(out, 400, "{\"ok\":false,\"error\":\"invalid_request\"}", false);
+        return;
+    }
+    if !is_octet_stream_content_type(req.headers.get("content-type").map(|s| s.as_str())) {
+        let _ = send_json(out, 415, "{\"ok\":false,\"error\":\"unsupported_type\"}", false);
+        return;
+    }
+    if content_len > storage::MAX_SAVE_BYTES {
+        let _ = send_json(out, 413, "{\"ok\":false,\"error\":\"too_large\"}", false);
+        return;
+    }
+    let Some(dest_id) = req.headers.get("x-rox-destination") else {
+        let _ = send_json(out, 400, "{\"ok\":false,\"error\":\"invalid_request\"}", false);
+        return;
+    };
+    let Some(name_hex) = req.headers.get("x-rox-filename-hex") else {
+        let _ = send_json(out, 400, "{\"ok\":false,\"error\":\"invalid_request\"}", false);
+        return;
+    };
+    if !capabilities_ok(&st.cfg) {
+        let _ = send_json(out, 503, "{\"ok\":false,\"error\":\"unavailable\"}", false);
+        return;
+    }
+    let Some(_permit) = st.save_permit.try_acquire() else {
+        let _ = send_json(out, 429, "{\"ok\":false,\"error\":\"busy\"}", false);
+        return;
+    };
+    let _ = reader
+        .get_ref()
+        .set_read_timeout(Some(storage::MAX_IDLE_TIMEOUT));
+    match storage::save_live(reader, dest_id, name_hex, content_len, st.cfg.mock) {
+        Ok(receipt) => {
+            let body = format!(
+                "{{\"ok\":true,\"destination\":\"{}\",\"name\":\"{}\",\"bytes\":{}}}",
+                sys::json_escape(&receipt.destination),
+                sys::json_escape(&receipt.name),
+                receipt.bytes
+            );
+            let _ = send_json(out, 200, &body, false);
+        }
+        Err(err) => {
+            let (code, err_code) = err.status_and_code();
+            let _ = send_json(
+                out,
+                code,
+                &format!("{{\"ok\":false,\"error\":\"{}\"}}", err_code),
+                false,
+            );
+        }
+    }
+}
+
+fn build_ping_json(in_ok: bool, m_ok: bool, home_watchdog: bool, storage_save: bool) -> String {
     format!(
-        "{{\"ok\":true,\"daemon\":\"tvd\",\"version\":\"{}\",\"shellOps\":true,\"pid\":{},\"eventSize\":{},\"inputReady\":{},\"mouseReady\":{}}}",
+        "{{\"ok\":true,\"daemon\":\"tvd\",\"version\":\"{}\",\"shellOps\":true,\"homeWatchdog\":{},\"storageSave\":{},\"pid\":{},\"eventSize\":{},\"inputReady\":{},\"mouseReady\":{}}}",
         env!("CARGO_PKG_VERSION"),
+        home_watchdog,
+        storage_save,
         std::process::id(),
         INPUT_EVENT_SIZE,
         in_ok,
@@ -255,7 +493,9 @@ fn handle_internal(req: &Req, st: &Shared, out: &mut TcpStream, ka: bool) {
                 let eng = st.input.lock().unwrap();
                 (eng.is_ready(), eng.mouse_ready())
             };
-            let body = build_ping_json(in_ok, m_ok);
+            let cap_ok = capabilities_ok(&st.cfg);
+            let wd_ok = cap_ok && st.watchdog.is_some();
+            let body = build_ping_json(in_ok, m_ok, wd_ok, cap_ok);
             let _ = send_json(out, 200, &body, ka);
         }
         "/internal/reload-tokens" => {
@@ -771,19 +1011,87 @@ fn is_ip_host(host: &str) -> bool {
     count == 4
 }
 
-fn read_headers(reader: &mut BufReader<TcpStream>, client_ip: &str) -> Option<(Req, usize)> {
-    let mut line = String::new();
-    let n = reader.read_line(&mut line).ok()?;
-    if n == 0 {
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_len: usize) -> Result<Option<Vec<u8>>, ()> {
+    let mut out = Vec::new();
+    loop {
+        let avail = reader.fill_buf().map_err(|_| ())?;
+        if avail.is_empty() {
+            if out.is_empty() {
+                return Ok(None);
+            }
+            return Err(());
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if out.len() + take > max_len {
+                return Err(());
+            }
+            out.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            return Ok(Some(out));
+        }
+        let len = avail.len();
+        if out.len() + len > max_len {
+            return Err(());
+        }
+        out.extend_from_slice(avail);
+        reader.consume(len);
+    }
+}
+
+fn parse_strict_content_length(val: &str) -> Option<u64> {
+    if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return None;
+    val.parse::<u64>().ok()
+}
+
+fn is_singleton_header(name: &str) -> bool {
+    matches!(
+        name,
+        "content-length"
+            | "transfer-encoding"
+            | "expect"
+            | "host"
+            | "connection"
+            | "content-type"
+            | "x-tvd-secret"
+            | "x-rox-token"
+            | "x-token"
+            | "x-rox-destination"
+            | "x-rox-filename-hex"
+    )
+}
+
+fn read_headers_from<R: BufRead>(reader: &mut R, client_ip: &str) -> HeaderReadResult {
+    let req_bytes = match read_bounded_line(reader, MAX_HEADER_LINE) {
+        Ok(Some(b)) => b,
+        Ok(None) => return HeaderReadResult::Eof,
+        Err(()) => return HeaderReadResult::BadRequest,
+    };
+    let mut total_bytes = req_bytes.len();
+    let Ok(req_line) = std::str::from_utf8(&req_bytes) else {
+        return HeaderReadResult::BadRequest;
+    };
+    let trimmed = req_line.trim_end_matches(&['\r', '\n'][..]);
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return HeaderReadResult::BadRequest;
     }
-    let mut parts = trimmed.split_whitespace();
-    let method = parts.next()?.to_string();
-    let raw_target = parts.next()?.to_string();
+    let mut parts = trimmed.split(' ');
+    let Some(method) = parts.next().filter(|s| !s.is_empty()) else {
+        return HeaderReadResult::BadRequest;
+    };
+    let Some(raw_target) = parts.next().filter(|s| s.starts_with('/')) else {
+        return HeaderReadResult::BadRequest;
+    };
+    let Some(version) = parts.next() else {
+        return HeaderReadResult::BadRequest;
+    };
+    if parts.next().is_some() || (version != "HTTP/1.1" && version != "HTTP/1.0") {
+        return HeaderReadResult::BadRequest;
+    }
+    let method = method.to_string();
+    let raw_target = raw_target.to_string();
 
     let (path, qs) = match raw_target.split_once('?') {
         Some((p, q)) => (p.to_string(), q),
@@ -801,30 +1109,56 @@ fn read_headers(reader: &mut BufReader<TcpStream>, client_ip: &str) -> Option<(R
         }
     }
 
-    let mut headers = HashMap::new();
+    let mut headers: HashMap<String, String> = HashMap::new();
     let mut hdr_count = 0usize;
     loop {
-        line.clear();
-        let bytes = reader.read_line(&mut line).ok()?;
-        if bytes == 0 || line.len() > 8192 || hdr_count > 100 {
-            return None;
+        let hbytes = match read_bounded_line(reader, MAX_HEADER_LINE) {
+            Ok(Some(b)) => b,
+            Ok(None) | Err(()) => return HeaderReadResult::BadRequest,
+        };
+        total_bytes = total_bytes.saturating_add(hbytes.len());
+        if total_bytes > MAX_HEADER_BYTES || hdr_count >= MAX_HEADERS {
+            return HeaderReadResult::BadRequest;
         }
-        let h = line.trim();
+        let Ok(hline) = std::str::from_utf8(&hbytes) else {
+            return HeaderReadResult::BadRequest;
+        };
+        let h = hline.trim_end_matches(&['\r', '\n'][..]);
         if h.is_empty() {
             break;
         }
-        if let Some((k, v)) = h.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        // Reject folded headers (obs-fold) and control characters.
+        if h.starts_with(' ') || h.starts_with('\t') || h.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return HeaderReadResult::BadRequest;
         }
+        let Some((k, v)) = h.split_once(':') else {
+            return HeaderReadResult::BadRequest;
+        };
+        let kl = k.trim().to_ascii_lowercase();
+        if kl.is_empty() || kl.bytes().any(|b| b <= 0x20 || b >= 0x7f) || k != k.trim_end() {
+            return HeaderReadResult::BadRequest;
+        }
+        if is_singleton_header(&kl) && headers.contains_key(&kl) {
+            return HeaderReadResult::BadRequest;
+        }
+        headers.insert(kl, v.trim().to_string());
         hdr_count += 1;
     }
 
-    let content_len: usize = headers
-        .get("content-length")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
+    // Reject Transfer-Encoding on all control/IPC/storage routes handled directly.
+    if headers.contains_key("transfer-encoding") {
+        return HeaderReadResult::BadRequest;
+    }
 
-    Some((
+    let (content_len, has_content_len) = match headers.get("content-length") {
+        Some(raw) => match parse_strict_content_length(raw) {
+            Some(v) => (v, true),
+            None => return HeaderReadResult::BadRequest,
+        },
+        None => (0, false),
+    };
+
+    HeaderReadResult::Ok(
         Req {
             method,
             raw_target,
@@ -835,7 +1169,12 @@ fn read_headers(reader: &mut BufReader<TcpStream>, client_ip: &str) -> Option<(R
             client_ip: client_ip.to_string(),
         },
         content_len,
-    ))
+        has_content_len,
+    )
+}
+
+fn read_headers(reader: &mut BufReader<TcpStream>, client_ip: &str) -> HeaderReadResult {
+    read_headers_from(reader, client_ip)
 }
 
 fn read_body(reader: &mut BufReader<TcpStream>, len: usize, out: &mut Vec<u8>) -> bool {
@@ -948,11 +1287,15 @@ fn send_raw(
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
         413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        422 => "Unprocessable Entity",
         429 => "Too Many Requests",
         500 => "Internal Server Error",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
+        507 => "Insufficient Storage",
         _ => "Error",
     };
     let conn = if ka {
@@ -1072,9 +1415,11 @@ mod tests {
 
     #[test]
     fn test_ping_json_and_all_internal_routes_blocked_non_loopback_or_bad_secret() {
-        let ping = build_ping_json(true, false);
+        let ping = build_ping_json(true, false, false, false);
         assert!(ping.contains("\"version\":\"0.14.0\""));
         assert!(ping.contains("\"shellOps\":true"));
+        assert!(ping.contains("\"homeWatchdog\":false"));
+        assert!(ping.contains("\"storageSave\":false"));
         assert!(ping.contains("\"inputReady\":true"));
         assert!(ping.contains("\"mouseReady\":false"));
 
@@ -1088,6 +1433,10 @@ mod tests {
             "/internal/power",
             "/internal/bluetooth",
             "/internal/dumpsys",
+            "/internal/watchdog",
+            "/internal/watchdog-consent",
+            "/internal/storage/destinations",
+            "/internal/storage/save",
         ] {
             let r_ext = mk_req(path, &[("x-tvd-secret", "s3cr3t"), ("x-rox-token", "tok")], &[]);
             assert_eq!(authorize_internal_request(false, path, &r_ext, "s3cr3t"), Some(403), "ext {}", path);
@@ -1099,5 +1448,55 @@ mod tests {
             assert_eq!(authorize_internal_request(true, path, &r_ok, "s3cr3t"), Some(200), "ok {}", path);
             assert!(!is_open_path(path));
         }
+    }
+
+    #[test]
+    fn test_bounded_framing_duplicate_headers_chunking_and_buffered_prefix() {
+        let mut ok_buf = BufReader::new(
+            &b"POST /internal/storage/save HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nX-Tvd-Secret: s\r\nContent-Length: 3\r\n\r\nabc"[..],
+        );
+        match read_headers_from(&mut ok_buf, "127.0.0.1") {
+            HeaderReadResult::Ok(req, cl, has_cl) => {
+                assert_eq!(req.path, "/internal/storage/save");
+                assert_eq!(cl, 3);
+                assert!(has_cl);
+                let mut tail = Vec::new();
+                ok_buf.read_to_end(&mut tail).unwrap();
+                assert_eq!(tail, b"abc");
+            }
+            _ => panic!("expected ok"),
+        }
+
+        for bad in [
+            &b"POST /internal/watchdog HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n"[..],
+            &b"POST /internal/watchdog HTTP/1.1\r\nContent-Length: +1\r\n\r\n"[..],
+            &b"POST /internal/watchdog HTTP/1.1\r\nContent-Length: abc\r\n\r\n"[..],
+            &b"POST /internal/watchdog HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"[..],
+            &b"POST /internal/watchdog HTTP/1.1\r\nX-Tvd-Secret: a\r\nX-Tvd-Secret: b\r\n\r\n"[..],
+            &b"POST /internal/watchdog HTTP/1.1\r\nX-Fold: a\r\n b\r\n\r\n"[..],
+            &b"POST /internal/storage/save HTTP/1.1\r\nX-Rox-Destination: download\r\nX-Rox-Destination: pictures\r\n\r\n"[..],
+        ] {
+            let mut r = BufReader::new(bad);
+            assert!(matches!(read_headers_from(&mut r, "127.0.0.1"), HeaderReadResult::BadRequest));
+        }
+
+        // Mock config never enables privileged capabilities.
+        let mock_cfg = Config {
+            backend: "127.0.0.1:8081".to_string(),
+            secret: "s3cr3t".to_string(),
+            mock: true,
+        };
+        assert!(!capabilities_ok(&mock_cfg));
+        assert!(!is_json_content_type(Some("text/plain")));
+        assert!(is_json_content_type(Some("application/json; charset=utf-8")));
+        assert!(is_octet_stream_content_type(Some("application/octet-stream")));
+        assert!(!is_octet_stream_content_type(Some("application/json")));
+
+        // SavePermit releases cleanly on drop.
+        let permit = storage::SavePermit::new();
+        let g = permit.try_acquire().unwrap();
+        assert!(permit.try_acquire().is_none());
+        drop(g);
+        assert!(permit.try_acquire().is_some());
     }
 }

@@ -1,8 +1,11 @@
 use std::collections::HashSet;
 use std::fs;
-use std::io::Read;
+use std::io::{self, Read};
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd;
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const UI_DUMP_TIMEOUT: Duration = Duration::from_millis(4000);
@@ -154,6 +157,216 @@ const _: [(); 112] = [(); core::mem::size_of::<Statvfs>()];
 #[cfg(target_os = "android")]
 extern "C" {
     fn statvfs(path: *const u8, buf: *mut Statvfs) -> i32;
+    fn fstatvfs(fd: i32, buf: *mut Statvfs) -> i32;
+    fn geteuid() -> u32;
+}
+
+pub fn shell_uid() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        unsafe { geteuid() == 2000 }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        false
+    }
+}
+
+#[cfg(all(target_os = "linux", not(target_os = "android"), target_pointer_width = "64"))]
+#[repr(C)]
+struct LinuxStatvfs {
+    f_bsize: u64,
+    f_frsize: u64,
+    f_blocks: u64,
+    f_bfree: u64,
+    f_bavail: u64,
+    f_files: u64,
+    f_ffree: u64,
+    f_favail: u64,
+    f_fsid: u64,
+    f_flag: u64,
+    f_namemax: u64,
+    _spare: [i32; 6],
+}
+
+#[cfg(all(target_os = "linux", not(target_os = "android"), target_pointer_width = "64"))]
+extern "C" {
+    fn fstatvfs(fd: i32, buf: *mut LinuxStatvfs) -> i32;
+}
+
+pub(crate) fn available_bytes(dir: &fs::File) -> io::Result<u64> {
+    #[cfg(target_os = "android")]
+    {
+        let mut buf = core::mem::MaybeUninit::<Statvfs>::zeroed();
+        let rc = unsafe { fstatvfs(dir.as_raw_fd(), buf.as_mut_ptr()) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let st = unsafe { buf.assume_init() };
+        let unit = if st.f_frsize > 0 { st.f_frsize } else { st.f_bsize } as u64;
+        if unit == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "zero block size"));
+        }
+        (st.f_bavail as u64)
+            .checked_mul(unit)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "statvfs overflow"))
+    }
+    #[cfg(all(target_os = "linux", not(target_os = "android"), target_pointer_width = "64"))]
+    {
+        let mut buf = core::mem::MaybeUninit::<LinuxStatvfs>::zeroed();
+        let rc = unsafe { fstatvfs(dir.as_raw_fd(), buf.as_mut_ptr()) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let st = unsafe { buf.assume_init() };
+        let unit = if st.f_frsize > 0 { st.f_frsize } else { st.f_bsize };
+        if unit == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "zero block size"));
+        }
+        st.f_bavail
+            .checked_mul(unit)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "statvfs overflow"))
+    }
+    #[cfg(not(any(
+        target_os = "android",
+        all(target_os = "linux", target_pointer_width = "64")
+    )))]
+    {
+        let _ = dir;
+        Err(io::Error::new(io::ErrorKind::Unsupported, "fstatvfs unavailable"))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CommandOutput {
+    pub status: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CmdError {
+    Spawn,
+    Timeout,
+    Cancelled,
+    Truncated,
+    Wait,
+}
+
+fn drain_capped<R: Read>(mut reader: R, cap: usize, truncated: Arc<AtomicBool>) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let remaining = cap.saturating_sub(out.len());
+                if remaining > 0 {
+                    let take = remaining.min(n);
+                    out.extend_from_slice(&buf[..take]);
+                    if n > take {
+                        truncated.store(true, Ordering::Release);
+                    }
+                } else {
+                    truncated.store(true, Ordering::Release);
+                }
+            }
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+/// Runs a fixed internal command with literal argv, null stdin, concurrent stdout/stderr draining
+/// past `cap`, truncation rejection, timeout, and cooperative cancellation with guaranteed reap.
+pub(crate) fn run_checked(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+    cap: usize,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<CommandOutput, CmdError> {
+    if cancelled() {
+        return Err(CmdError::Cancelled);
+    }
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_| CmdError::Spawn)?;
+
+    let trunc = Arc::new(AtomicBool::new(false));
+    let out_handle = child.stdout.take().map(|r| {
+        let t = Arc::clone(&trunc);
+        std::thread::spawn(move || drain_capped(r, cap, t))
+    });
+    let err_handle = child.stderr.take().map(|r| {
+        let t = Arc::clone(&trunc);
+        std::thread::spawn(move || drain_capped(r, cap, t))
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(h) = out_handle {
+                let _ = h.join();
+            }
+            if let Some(h) = err_handle {
+                let _ = h.join();
+            }
+            return Err(CmdError::Cancelled);
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = out_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = err_handle {
+                        let _ = h.join();
+                    }
+                    return Err(CmdError::Timeout);
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = out_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = err_handle {
+                    let _ = h.join();
+                }
+                return Err(CmdError::Wait);
+            }
+        }
+    };
+
+    let stdout = out_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = err_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    if trunc.load(Ordering::Acquire) {
+        return Err(CmdError::Truncated);
+    }
+
+    Ok(CommandOutput {
+        status: status.code(),
+        stdout,
+        stderr,
+    })
 }
 
 #[cfg(target_os = "android")]
@@ -891,5 +1104,79 @@ mod tests {
         assert_eq!(run_dumpsys("activity", true).unwrap_err().0, 403);
         assert!(run_dumpsys("media_session", true).is_ok());
         assert!(trim_caches(true).is_ok());
+    }
+
+    #[test]
+    fn test_run_checked_status_stderr_truncation_timeout_and_cancel() {
+        let never = || false;
+        let ok = run_checked(
+            "/bin/sh",
+            &["-c", "printf out; printf err >&2; exit 7"],
+            Duration::from_secs(2),
+            1024,
+            &never,
+        )
+        .unwrap();
+        assert_eq!(ok.status, Some(7));
+        assert_eq!(ok.stdout, b"out");
+        assert_eq!(ok.stderr, b"err");
+
+        // Large output exceeding cap must drain cleanly without deadlock and report Truncated.
+        let trunc_out = run_checked(
+            "/bin/sh",
+            &["-c", "yes x | head -c 81920"],
+            Duration::from_secs(3),
+            1024,
+            &never,
+        );
+        assert_eq!(trunc_out, Err(CmdError::Truncated));
+
+        let trunc_err = run_checked(
+            "/bin/sh",
+            &["-c", "yes e | head -c 81920 >&2"],
+            Duration::from_secs(3),
+            1024,
+            &never,
+        );
+        assert_eq!(trunc_err, Err(CmdError::Truncated));
+
+        let start = Instant::now();
+        let to = run_checked(
+            "/bin/sh",
+            &["-c", "sleep 5"],
+            Duration::from_millis(120),
+            1024,
+            &never,
+        );
+        assert_eq!(to, Err(CmdError::Timeout));
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        let flag = AtomicBool::new(false);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let trigger = Arc::clone(&cancel_flag);
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            trigger.store(true, Ordering::Release);
+        });
+        let start2 = Instant::now();
+        let cc = run_checked(
+            "/bin/sh",
+            &["-c", "sleep 5"],
+            Duration::from_secs(5),
+            1024,
+            &|| cancel_flag.load(Ordering::Acquire),
+        );
+        let _ = t.join();
+        assert_eq!(cc, Err(CmdError::Cancelled));
+        assert!(start2.elapsed() < Duration::from_secs(2));
+        assert!(!flag.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn test_available_bytes_and_shell_uid() {
+        assert!(!shell_uid());
+        let f = fs::File::open(".").unwrap();
+        let avail = available_bytes(&f).unwrap();
+        assert!(avail > 0);
     }
 }

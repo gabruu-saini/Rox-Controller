@@ -39,6 +39,8 @@ final class SettingsTray {
         void wallpaperTimerChanged();
         void saveTrayChange(Runnable task);
         default void openQrPair() {}
+        default void openReceiveFiles() {}
+        default void rememberTrayOrigin(String key) {}
     }
 
     /** Photo timer choices, seconds. */
@@ -65,18 +67,23 @@ final class SettingsTray {
     private final LinearLayout content;
     private boolean appearance, saving;
     private int appearanceRow;
+    private int openGeneration;
+    private boolean watchdogBusy;
+    private boolean watchdogSavedOn;
     private View focused;
     private final List<Choice> choices = new ArrayList<>();
+    private final List<String> cellKeys = new ArrayList<>();
 
     /** focusable cells by row; the volume slider is a row of its own */
     private final List<View[]> rows = new ArrayList<>();
     private int row, col;
-    private View volumeRow, volumeFill;
+    private View volumeRow, volumeFill, watchdogRow;
     private ImageView volumeIcon, wifiCircle, btCircle;
-    private TextView volumeText, wifiSub, btSub, timerSub, historySub;
+    private TextView volumeText, wifiSub, btSub, timerSub, historySub, watchdogSub;
     private String wifiText;
     private boolean wifiConnected;
     private boolean open;
+    private Runnable watchdogRefreshTask;
 
     SettingsTray(Context c, int W, int H, Host host) {
         this.c = c;
@@ -120,11 +127,16 @@ final class SettingsTray {
     }
 
     private void showPage(boolean appearance, int targetRow, int targetCol) {
+        showPage(appearance, targetRow, targetCol, null);
+    }
+
+    private void showPage(boolean appearance, int targetRow, int targetCol, String targetKey) {
         this.appearance = appearance;
         focused = null;
         content.removeAllViews();
         rows.clear();
         choices.clear();
+        cellKeys.clear();
         TextView title = Ui.text(c, 600, 23, theme.ink);
         title.setText(appearance ? "Appearance & wallpaper" : "Quick settings");
         content.addView(title);
@@ -133,9 +145,60 @@ final class SettingsTray {
         } else {
             buildQuickControls();
         }
-        row = targetRow < 0 ? appearanceRow : Math.min(targetRow, rows.size() - 1);
-        col = Math.min(targetCol, rows.get(row).length - 1);
+        int total = cellKeys.size();
+        int flat = -1;
+        if (targetKey != null && !targetKey.isEmpty()) {
+            String fallbackKey = "glass_finish".equals(targetKey) && !theme.glass ? "theme_mode" : targetKey;
+            flat = FocusGraph.restore(cellKeys.toArray(new String[0]), fallbackKey, -1);
+            if (flat < 0 && "glass_finish".equals(targetKey)) {
+                flat = FocusGraph.restore(cellKeys.toArray(new String[0]), "theme_mode", 0);
+            }
+        }
+        if (flat >= 0) {
+            setRowColFromFlat(flat);
+        } else {
+            row = targetRow < 0 ? appearanceRow : Math.max(0, Math.min(targetRow, rows.size() - 1));
+            col = Math.max(0, Math.min(targetCol, rows.get(row).length - 1));
+            flat = flatIndex(row, col);
+        }
+        FocusLinks.bind(rows, Math.max(0, Math.min(flat, total - 1)), open);
         focus();
+        if (!appearance && open) {
+            refreshWatchdogAsync(false);
+        }
+    }
+
+    private int flatIndex(int rIdx, int cIdx) {
+        int idx = 0;
+        for (int r = 0; r < rIdx && r < rows.size(); r++) idx += rows.get(r).length;
+        return idx + cIdx;
+    }
+
+    private void setRowColFromFlat(int flat) {
+        int acc = 0;
+        for (int r = 0; r < rows.size(); r++) {
+            int w = rows.get(r).length;
+            if (flat < acc + w) {
+                row = r;
+                col = flat - acc;
+                return;
+            }
+            acc += w;
+        }
+        row = Math.max(0, rows.size() - 1);
+        col = 0;
+    }
+
+    private int[] rowWidths() {
+        int[] w = new int[rows.size()];
+        for (int i = 0; i < rows.size(); i++) w[i] = rows.get(i).length;
+        return w;
+    }
+
+    String currentCellKey() {
+        if (!open || rows.isEmpty()) return "";
+        int flat = flatIndex(row, col);
+        return flat >= 0 && flat < cellKeys.size() ? cellKeys.get(flat) : "";
     }
 
     private void buildQuickControls() {
@@ -145,36 +208,48 @@ final class SettingsTray {
         View wifi = tile(R.drawable.ic_wifi, "Wi-Fi", sub, circle);
         wifiSub = sub[0];
         wifiCircle = circle[0];
-        wifi.setOnClickListener(v -> launch(Settings.ACTION_WIFI_SETTINGS));
+        wifi.setOnClickListener(v -> launchWithOrigin("wifi", Settings.ACTION_WIFI_SETTINGS));
         View bt = tile(R.drawable.ic_bluetooth, "Bluetooth", sub, circle);
         btSub = sub[0];
         btCircle = circle[0];
-        bt.setOnClickListener(v -> launch(Settings.ACTION_BLUETOOTH_SETTINGS));
+        bt.setOnClickListener(v -> launchWithOrigin("bluetooth", Settings.ACTION_BLUETOOTH_SETTINGS));
         View inputs = tile(R.drawable.ic_input, "Inputs", sub, circle);
         sub[0].setText("HDMI · AV");
-        inputs.setOnClickListener(v -> { close(); host.openInputs(); });
+        inputs.setOnClickListener(v -> { host.rememberTrayOrigin("inputs"); close(); host.openInputs(); });
         View off = tile(R.drawable.ic_power, "Turn off", sub, circle);
         sub[0].setText("Screen off");
         off.setOnClickListener(v -> sleep());
-        addRow(content, dp(14), dp(54), half, gap, wifi, bt);
-        addRow(content, dp(8), dp(54), half, gap, inputs, off);
+        addRow(content, dp(14), dp(54), half, gap, new String[]{"wifi", "bluetooth"}, wifi, bt);
+        addRow(content, dp(8), dp(54), half, gap, new String[]{"inputs", "power"}, inputs, off);
 
         volumeRow = slider();
         volumeRow.setOnClickListener(v -> {
             audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_TOGGLE_MUTE, 0);
             refreshVolume();
         });
-        addRow(content, dp(10), dp(44), inner, 0, volumeRow);
+        addRow(content, dp(10), dp(44), inner, 0, new String[]{"volume"}, volumeRow);
 
         View display = cell(R.drawable.ic_image, "Appearance & wallpaper", sub, true);
         sub[0].setText("Style, slideshow and screensaver");
         appearanceRow = rows.size();
         display.setOnClickListener(v -> showPage(true, 0, 0));
-        addRow(content, dp(14), dp(54), inner, 0, display);
+        addRow(content, dp(14), dp(54), inner, 0, new String[]{"appearance"}, display);
 
         View receive = cell(R.drawable.ic_receive, "Receive Files (LocalSend)", null, true);
-        receive.setOnClickListener(v -> { close(); LocalSendActivity.open(c); });
-        addRow(content, dp(8), dp(48), inner, 0, receive);
+        receive.setOnClickListener(v -> {
+            host.rememberTrayOrigin("receive");
+            close();
+            host.openReceiveFiles();
+        });
+        addRow(content, dp(8), dp(48), inner, 0, new String[]{"receive"}, receive);
+
+        View watchdog = cell(R.drawable.ic_settings, "Keep Rox as Home", sub, false);
+        watchdogRow = watchdog;
+        watchdogSub = sub[0];
+        watchdogSub.setText("Checking…");
+        watchdog.setContentDescription("Keep Rox as Home, checking status");
+        watchdog.setOnClickListener(v -> toggleWatchdog());
+        addRow(content, dp(8), dp(56), inner, 0, new String[]{"watchdog"}, watchdog);
 
         View next = cell(R.drawable.ic_image, "Next photo", null, false);
         next.setOnClickListener(v -> host.nextWallpaper());
@@ -187,7 +262,7 @@ final class SettingsTray {
             timerSub.setText(timerLabel(seconds));
             host.wallpaperTimerChanged();
         });
-        addRow(content, dp(8), dp(50), half, gap, next, timer);
+        addRow(content, dp(8), dp(50), half, gap, new String[]{"next_photo", "timer"}, next, timer);
 
         View history = cell(R.drawable.ic_delete, "Clear watch history", sub, false);
         historySub = sub[0];
@@ -195,17 +270,125 @@ final class SettingsTray {
             new Thread(() -> PlayHistory.clear(c.getApplicationContext())).start();
             historySub.setText("Cleared");
         });
-        addRow(content, dp(8), dp(50), inner, 0, history);
+        addRow(content, dp(8), dp(50), inner, 0, new String[]{"clear_history"}, history);
 
         View qrPair = cell(R.drawable.ic_wifi, "Pair phone", null, true);
-        qrPair.setOnClickListener(v -> { close(); host.openQrPair(); });
+        qrPair.setOnClickListener(v -> { host.rememberTrayOrigin("pair_phone"); close(); host.openQrPair(); });
         View all = cell(R.drawable.ic_settings, "All settings", null, true);
-        all.setOnClickListener(v -> launch(Settings.ACTION_SETTINGS));
-        addRow(content, dp(8), dp(46), half, gap, qrPair, all);
+        all.setOnClickListener(v -> launchWithOrigin("all_settings", Settings.ACTION_SETTINGS));
+        addRow(content, dp(8), dp(46), half, gap, new String[]{"pair_phone", "all_settings"}, qrPair, all);
         refresh();
     }
 
-    private void launch(String action) {
+    private void toggleWatchdog() {
+        if (watchdogBusy) return;
+        boolean desired = !watchdogSavedOn;
+        setWatchdogState(desired);
+    }
+
+    private void setWatchdogState(boolean desired) {
+        HomeWatchdog wd = HomeWatchdog.shared();
+        if (wd == null) {
+            applyWatchdogFallback();
+            return;
+        }
+        watchdogBusy = true;
+        int gen = openGeneration;
+        if (watchdogSub != null) watchdogSub.setText("Checking…");
+        host.saveTrayChange(() -> {
+            HomeWatchdog.Reply rep = wd.setEnabled(desired);
+            panel.post(() -> {
+                if (!open || appearance || gen != openGeneration) return;
+                watchdogBusy = false;
+                applyWatchdogReply(rep);
+            });
+        });
+    }
+
+    private void refreshWatchdogAsync(boolean reschedule) {
+        HomeWatchdog wd = HomeWatchdog.shared();
+        if (wd == null) {
+            applyWatchdogFallback();
+            return;
+        }
+        if (watchdogBusy) return;
+        int gen = openGeneration;
+        host.saveTrayChange(() -> {
+            HomeWatchdog.Reply rep = wd.status();
+            panel.post(() -> {
+                if (!open || appearance || gen != openGeneration) return;
+                applyWatchdogReply(rep);
+                if (reschedule) scheduleWatchdogRefresh();
+            });
+        });
+        scheduleWatchdogRefresh();
+    }
+
+    private void scheduleWatchdogRefresh() {
+        cancelWatchdogRefresh();
+        if (!open || appearance) return;
+        int gen = openGeneration;
+        watchdogRefreshTask = () -> {
+            if (!open || appearance || gen != openGeneration) return;
+            refreshWatchdogAsync(true);
+        };
+        panel.postDelayed(watchdogRefreshTask, 45_000L);
+    }
+
+    private void cancelWatchdogRefresh() {
+        if (watchdogRefreshTask != null) {
+            panel.removeCallbacks(watchdogRefreshTask);
+            watchdogRefreshTask = null;
+        }
+    }
+
+    private void applyWatchdogFallback() {
+        watchdogBusy = false;
+        boolean stored = RuntimeConfig.watchdogEnabled(c);
+        watchdogSavedOn = stored;
+        if (watchdogSub != null) {
+            watchdogSub.setText("Unavailable · tvd isn’t running. Home won’t be changed.");
+        }
+        if (watchdogRow != null) {
+            watchdogRow.setContentDescription("Keep Rox as Home. " + (stored ? "On, " : "Off, ")
+                    + "Unavailable, tvd isn't running. Home won't be changed.");
+        }
+    }
+
+    private void applyWatchdogReply(HomeWatchdog.Reply rep) {
+        if (rep == null || rep.body == null || watchdogSub == null || watchdogRow == null) {
+            applyWatchdogFallback();
+            return;
+        }
+        JSONObject o = rep.body;
+        boolean en = Boolean.TRUE.equals(o.opt("enabled"));
+        boolean act = Boolean.TRUE.equals(o.opt("active"));
+        String status = o.optString("status", "");
+        String last = o.optString("last_result", "never");
+        String auto = o.optString("auto_start", "unknown");
+        watchdogSavedOn = en;
+        String text;
+        if ("tvd_unavailable_fallback".equals(status)) {
+            text = "Unavailable · tvd isn’t running. Home won’t be changed.";
+        } else if ("sync_pending".equals(status)) {
+            text = "Sync pending";
+        } else if (en && act) {
+            if ("error".equals(last) || "denied".equals(last)) {
+                text = "Check failed";
+            } else if ("unsupported".equals(auto)) {
+                text = "Active · Auto-start unsupported";
+            } else {
+                text = "Active";
+            }
+        } else {
+            text = "Off";
+        }
+        watchdogSub.setText(text);
+        watchdogRow.setContentDescription("Keep Rox as Home. " + text);
+    }
+
+    private void launchWithOrigin(String originKey, String action) {
+        host.rememberTrayOrigin(originKey);
         close();
         host.launch(new Intent(action));
     }
@@ -252,7 +435,7 @@ final class SettingsTray {
         Choice choice = new Choice(key, values, labels, value);
         cell.setOnClickListener(v -> choice.change(1));
         choices.add(choice);
-        addRow(content, dp(choices.size() == 1 ? 20 : 10), dp(58), panelW - 2 * pad, 0, cell);
+        addRow(content, dp(choices.size() == 1 ? 20 : 10), dp(58), panelW - 2 * pad, 0, new String[]{key}, cell);
     }
 
     private ImageView arrow(int rotation) {
@@ -326,7 +509,13 @@ final class SettingsTray {
     }
 
     void restorePosition(int position) {
-        if (position >= 0) openAt(position, false);
+        restorePosition(position, null);
+    }
+
+    void restorePosition(int position, String key) {
+        if (position >= 0 || (key != null && !key.isEmpty())) {
+            openAt(Math.max(0, position), false, key);
+        }
     }
 
     boolean isOpen() {
@@ -334,17 +523,23 @@ final class SettingsTray {
     }
 
     void open() {
-        openAt(0, true);
+        openAt(0, true, null);
     }
 
-    private void openAt(int position, boolean animate) {
+    void openAtKey(String key) {
+        openAt(0, true, key);
+    }
+
+    private void openAt(int position, boolean animate, String targetKey) {
         if (open) return;
         open = true;
+        openGeneration++;
+        cancelWatchdogRefresh();
         scrim.animate().cancel();
         panel.animate().cancel();
-        showPage(position >= APPEARANCE_PAGE, (position % APPEARANCE_PAGE) / 2, position % 2);
         scrim.setVisibility(View.VISIBLE);
         panel.setVisibility(View.VISIBLE);
+        showPage(position >= APPEARANCE_PAGE, (position % APPEARANCE_PAGE) / 2, position % 2, targetKey);
         scrim.setAlpha(animate ? 0f : 1f);
         panel.setTranslationX(animate ? panelW + margin : 0);
         panel.setAlpha(animate ? 0.6f : 1f);
@@ -352,22 +547,39 @@ final class SettingsTray {
             scrim.animate().alpha(1f).setDuration(180).start();
             panel.animate().translationX(0).alpha(1f).setDuration(240)
                     .setInterpolator(new DecelerateInterpolator(2.2f))
-                    .withEndAction(panel::invalidate).start(); // align glass after the slide
+                    .withEndAction(() -> {
+                        panel.invalidate();
+                        if (open && focused != null) FocusLinks.focus(focused);
+                    }).start(); // align glass after the slide
+        } else {
+            if (focused != null) FocusLinks.focus(focused);
         }
-        c.registerReceiver(volumeReceiver, new IntentFilter("android.media.VOLUME_CHANGED_ACTION"));
+        try {
+            c.registerReceiver(volumeReceiver, new IntentFilter("android.media.VOLUME_CHANGED_ACTION"));
+        } catch (Exception ignored) {
+        }
     }
 
     void close() {
         if (!open) return;
         open = false;
+        openGeneration++;
+        watchdogBusy = false;
+        cancelWatchdogRefresh();
         try {
             c.unregisterReceiver(volumeReceiver);
         } catch (Exception ignored) {
         }
-        scrim.animate().alpha(0f).setDuration(200).withEndAction(() -> scrim.setVisibility(View.GONE)).start();
+        scrim.animate().cancel();
+        panel.animate().cancel();
+        scrim.animate().alpha(0f).setDuration(200).withEndAction(() -> {
+            if (!open) scrim.setVisibility(View.GONE);
+        }).start();
         panel.animate().translationX(panelW + margin).alpha(0.6f).setDuration(240)
                 .setInterpolator(new DecelerateInterpolator(1.5f))
-                .withEndAction(() -> panel.setVisibility(View.GONE)).start();
+                .withEndAction(() -> {
+                    if (!open) panel.setVisibility(View.GONE);
+                }).start();
     }
 
     /** Called by HomeActivity whenever the network changes. */
@@ -382,13 +594,28 @@ final class SettingsTray {
     // ---------------------------------------------------------------- keys
 
     void onKey(int k, boolean select, boolean repeat) {
+        if (!open || rows.isEmpty()) return;
         View[] r = rows.get(row);
+        int flat = flatIndex(row, col);
+        int[] widths = rowWidths();
+        if (FocusLinks.isBackKey(k)) {
+            if (!repeat) {
+                FocusGraph.BackAction action = FocusGraph.back(
+                        appearance ? FocusGraph.Surface.TRAY_APPEARANCE : FocusGraph.Surface.TRAY_QUICK);
+                if (action == FocusGraph.BackAction.RETURN_TO_APPEARANCE_ROW) {
+                    showPage(false, -1, 0, "appearance");
+                } else {
+                    close();
+                }
+            }
+            return;
+        }
         switch (k) {
             case KeyEvent.KEYCODE_DPAD_UP:
-                if (row > 0) row--;
+                setRowColFromFlat(FocusGraph.neighbor(widths, flat, FocusGraph.UP));
                 break;
             case KeyEvent.KEYCODE_DPAD_DOWN:
-                if (row < rows.size() - 1) row++;
+                setRowColFromFlat(FocusGraph.neighbor(widths, flat, FocusGraph.DOWN));
                 break;
             case KeyEvent.KEYCODE_DPAD_LEFT:
             case KeyEvent.KEYCODE_DPAD_RIGHT:
@@ -401,17 +628,16 @@ final class SettingsTray {
                     volume(dir);
                     return;
                 }
-                col = Math.max(0, Math.min(col + dir, r.length - 1));
+                if (r[0] == watchdogRow) {
+                    return; // Left/Right stay on Keep Rox as Home; never toggle on direction.
+                }
+                setRowColFromFlat(FocusGraph.neighbor(widths, flat,
+                        dir < 0 ? FocusGraph.LEFT : FocusGraph.RIGHT));
                 break;
-            case KeyEvent.KEYCODE_BACK:
-                if (appearance) showPage(false, -1, 0);
-                else close();
-                return;
             default:
-                if (select && !repeat) r[col].performClick();
+                if (select && FocusGraph.acceptPress(true, repeat ? 1 : 0)) r[col].performClick();
                 return;
         }
-        col = Math.min(col, rows.get(row).length - 1);
         focus();
     }
 
@@ -481,6 +707,7 @@ final class SettingsTray {
         }
         focused = next;
         next.setSelected(true);
+        if (open) FocusLinks.focus(next);
         next.animate().scaleX(1.025f).scaleY(1.025f).setDuration(130).start();
         // Keep the focus ring visible on smaller windows and with larger system text.
         next.post(() -> {
@@ -587,7 +814,7 @@ final class SettingsTray {
         return s;
     }
 
-    private void addRow(LinearLayout parent, int top, int h, int cellW, int gap, View... cells) {
+    private void addRow(LinearLayout parent, int top, int h, int cellW, int gap, String[] keys, View... cells) {
         LinearLayout r = new LinearLayout(c);
         r.setOrientation(LinearLayout.HORIZONTAL);
         r.setClipChildren(false);
@@ -602,6 +829,7 @@ final class SettingsTray {
             states.addState(new int[0], Ui.rounded((theme.ink & 0x00FFFFFF) | 0x14000000, radius, 0, 0));
             cell.setBackground(states);
             r.addView(cell, lp);
+            cellKeys.add(keys != null && i < keys.length ? keys[i] : ("cell_" + cellKeys.size()));
         }
         parent.addView(r, margins(-1, -2, top, 0));
         parent.setClipChildren(false);

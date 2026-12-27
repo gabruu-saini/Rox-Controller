@@ -360,9 +360,10 @@ final class TvSetupController implements TvSetupWizard.Host {
                     }
                 }
 
+                TvProvisioner.HomeState homeState = null;
                 if (adbReady) {
                     try {
-                        TvProvisioner.HomeState homeState = prov.readHomeState(adb);
+                        homeState = prov.readHomeState(adb);
                         prevHomeActivity = homeState.resolvedComponent;
                         prevHomePackages.addAll(homeState.competingPackages);
                         emitLog(sink, "Captured original HOME: "
@@ -375,9 +376,11 @@ final class TvSetupController implements TvSetupWizard.Host {
 
                 // Build & atomically save rollback snapshot before modifying anything on TV
                 List<String> plannedDisable = new ArrayList<>();
-                for (TvPersonalizePlan.DisableCandidate dc : plan.disableCandidates) {
-                    if (dc.enabled && !TvPersonalizePlan.isProtectedPackage(dc.pkg, profile)) {
-                        plannedDisable.add(dc.pkg);
+                if (homeState != null) {
+                    for (TvPersonalizePlan.DisableCandidate dc : plan.disableCandidates) {
+                        if (dc.enabled && TvProvisioner.mayDisable(dc.pkg, homeState, profile)) {
+                            plannedDisable.add(dc.pkg);
+                        }
                     }
                 }
                 TvBackupStore.RollbackSnapshot snap = new TvBackupStore.RollbackSnapshot(
@@ -428,7 +431,7 @@ final class TvSetupController implements TvSetupWizard.Host {
                 }
 
                 // Step 2: Apply validated safe system commands via ADB (animations, trim-caches, DNS, disable-user)
-                List<String> cmds = TvBackupStore.buildApplyCommands(plan, profile);
+                List<String> cmds = TvBackupStore.buildApplyCommands(plan, profile, homeState);
                 emitApply(sink, 2, total, "Applying safe optimizations",
                         adbReady ? ("Running " + cmds.size() + " validated TV setting(s)…") : "Skipping ADB system tweaks (no ADB link)",
                         55);
@@ -438,6 +441,13 @@ final class TvSetupController implements TvSetupWizard.Host {
                         if (!TvBackupStore.isSafeShellCommand(cmd)) {
                             emitLog(sink, "BLOCKED unsafe command: " + cmd);
                             continue;
+                        }
+                        if (cmd.startsWith("pm disable-user --user 0 ")) {
+                            String pkg = cmd.substring("pm disable-user --user 0 ".length()).trim();
+                            if (!TvProvisioner.mayDisable(pkg, homeState, profile)) {
+                                emitLog(sink, "BLOCKED protected/HOME package: " + pkg);
+                                continue;
+                            }
                         }
                         AdbTransport.ShellResult sr = adb.shell(cmd);
                         if (sr.isOk()) okCount++;
@@ -504,13 +514,13 @@ final class TvSetupController implements TvSetupWizard.Host {
                             65);
                 }
 
-                // Step 4: Verified two-stage default HOME launcher activation (when requested)
+                // Step 4: Non-destructive default HOME launcher request (other launchers stay enabled)
                 TvProvisioner.DefaultHomeResult homeRes = null;
                 boolean wantDefaultHome = approvedUiPlan == null || approvedUiPlan.setDefaultHome;
                 if (wantDefaultHome && adbReady) {
                     emitApply(sink, 4, total, "Setting default Home launcher",
-                            "Switching TV Home button to Rox Launcher…", 80);
-                    homeRes = prov.activateDefaultHome(adb, true, new TvProvisioner.ProgressListener() {
+                            "Requesting Rox Launcher as Home (other launchers stay enabled)…", 80);
+                    homeRes = prov.activateDefaultHome(adb, new TvProvisioner.ProgressListener() {
                         @Override
                         public void onStep(int stepIdx, int totalSteps, String title, String detail, int percent) {
                         }
@@ -520,34 +530,6 @@ final class TvSetupController implements TvSetupWizard.Host {
                             emitLog(sink, line);
                         }
                     });
-                    if (!homeRes.disabledStockPackages.isEmpty()) {
-                        List<String> mergedDisabled = new ArrayList<>(plannedDisable);
-                        for (String pkg : homeRes.disabledStockPackages) {
-                            if (!mergedDisabled.contains(pkg)) mergedDisabled.add(pkg);
-                        }
-                        TvBackupStore.RollbackSnapshot updatedSnap = new TvBackupStore.RollbackSnapshot(
-                                snap.timestampMs,
-                                snap.tvHost,
-                                snap.tvPort,
-                                snap.tvModel,
-                                snap.previousLauncherConfig,
-                                snap.hadPreviousLauncherOverride,
-                                snap.prevAnimWindow,
-                                snap.prevAnimTransition,
-                                snap.prevAnimAnimator,
-                                snap.prevDnsMode,
-                                snap.prevDnsSpecifier,
-                                mergedDisabled,
-                                snap.prevQuickHdmiInput,
-                                snap.prevQuickHdmiName,
-                                snap.prevHomeActivity,
-                                snap.prevHomePackages,
-                                newlyInstalledOptional,
-                                prevDefaultBrowser);
-                        TvBackupStore.saveSnapshot(activity.getApplicationContext(), updatedSnap);
-                        emitLog(sink, "Updated rollback snapshot with "
-                                + homeRes.disabledStockPackages.size() + " disabled stock launcher(s).");
-                    }
                 } else {
                     emitApply(sink, 4, total, "Default Home unchanged",
                             wantDefaultHome ? "Reconnect ADB to switch default Home launcher" : "Keeping existing TV launcher as default",
@@ -569,7 +551,7 @@ final class TvSetupController implements TvSetupWizard.Host {
                 String homeNote = "";
                 if (homeRes != null) {
                     homeNote = homeRes.ok
-                            ? (homeRes.usedStageB ? ", default Home verified (stock disabled reversibly)" : ", default Home verified")
+                            ? ", default Home verified"
                             : ", default Home unchanged (" + homeRes.message + ")";
                 }
                 String optNote = "";
@@ -631,6 +613,35 @@ final class TvSetupController implements TvSetupWizard.Host {
 
                 String host = snap.tvHost == null || snap.tvHost.isEmpty() ? activeHost : snap.tvHost;
                 int targetPort = (snap.tvPort >= 1 && snap.tvPort <= 65535) ? snap.tvPort : activePort;
+
+                // When restoring a non-Rox Home, disarm Keep Rox as Home on the matching paired TV first.
+                boolean restoringOtherHome = snap.prevHomeActivity != null
+                        && !snap.prevHomeActivity.isEmpty()
+                        && !snap.prevHomeActivity.startsWith(TvPersonalizePlan.LAUNCHER_PKG + "/");
+                if (restoringOtherHome) {
+                    TvApi peer = api == null ? null : api.pairedSnapshot();
+                    if (peer == null || !peer.getHost().equals(TvApi.cleanHost(host))) {
+                        main.post(() -> sink.onDone(false,
+                                "Turn off Keep Rox as Home on the TV before restoring another Home.",
+                                "Rollback snapshot was preserved. Turn it off on the TV and retry Undo."));
+                        return;
+                    }
+                    TvApi.ApiResponse offResp = peer.setWatchdog(false);
+                    boolean offConfirmed = offResp.code == 404
+                            || (offResp.code == 200 && offResp.json != null
+                            && Boolean.FALSE.equals(offResp.json.opt("enabled"))
+                            && !"sync_pending".equals(offResp.json.optString("status")));
+                    if (!offConfirmed) {
+                        main.post(() -> sink.onDone(false,
+                                "Could not confirm Keep Rox as Home is off on the TV.",
+                                "Rollback snapshot was preserved. Turn it off on the TV and retry Undo."));
+                        return;
+                    }
+                    emitLog(sink, offResp.code == 404
+                            ? "TV launcher predates Home watchdog; continuing Undo."
+                            : "Confirmed Keep Rox as Home is OFF on TV.");
+                }
+
                 adb = openAdb(host, targetPort);
                 boolean adbReady = false;
                 try {

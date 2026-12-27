@@ -15,6 +15,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.StatFs;
 import android.os.SystemClock;
+import android.os.UserManager;
 import android.widget.Toast;
 
 import org.json.JSONArray;
@@ -78,6 +79,7 @@ final class PhoneServer {
     private volatile ServerSocket server;
     private final KeyInjector keys;
     private final TvdClient tvd;
+    private final HomeWatchdog watchdog;
     private final TvSettingsController settingsCtrl;
     private volatile boolean connecting;
     private volatile JSONObject cachedNow;
@@ -121,6 +123,16 @@ final class PhoneServer {
         overlay = new StatusOverlay(this.c);
         tvd = new TvdClient(PORT, tvdSecret);
         TvdClient.setShared(tvd);
+        watchdog = new HomeWatchdog(
+                new HomeWatchdog.Store() {
+                    @Override public boolean read() { return RuntimeConfig.watchdogEnabled(PhoneServer.this.c); }
+                    @Override public boolean write(boolean on) { return RuntimeConfig.setWatchdogEnabled(PhoneServer.this.c, on); }
+                },
+                new HomeWatchdog.Bridge() {
+                    @Override public TvdClient.Result get() { return tvd.getWatchdog(); }
+                    @Override public TvdClient.Result set(boolean on) { return tvd.setWatchdog(on); }
+                });
+        HomeWatchdog.installShared(watchdog);
         settingsCtrl = new TvSettingsController(new AndroidTvSettingsStore(this.c, audio, keys, tvd));
     }
 
@@ -132,8 +144,15 @@ final class PhoneServer {
 
     void stop() {
         stopped = true;
+        tvd.setHybridActive(false);
+        HomeWatchdog.clearShared(watchdog);
         if (TvdClient.shared() == tvd) TvdClient.setShared(null);
         if (overlay != null) overlay.clear();
+        if (prompt != null) {
+            PairingPrompt p = prompt;
+            prompt = null;
+            runOnMain(() -> p.dismiss(false));
+        }
         try {
             if (server != null) server.close();
         } catch (Exception ignored) {
@@ -148,6 +167,7 @@ final class PhoneServer {
         int ping = pingTvdStatus();
         if (ping == 200) {
             tvdActive = true;
+            tvd.setHybridActive(true);
             acceptLoop(true, BACKEND_PORT);
             return;
         }
@@ -177,16 +197,21 @@ final class PhoneServer {
                     }
                 }
                 if (up) {
+                    tvd.setHybridActive(true);
                     notifyTvdReload();
                     serveLoop(ss);
                     return;
                 }
                 tvdActive = false;
+                tvd.setHybridActive(false);
                 try { ss.close(); } catch (Exception ignored) {}
             }
         } catch (Exception ignored) {
             tvdActive = false;
+            tvd.setHybridActive(false);
         }
+        tvdActive = false;
+        tvd.setHybridActive(false);
         acceptLoop(false, PORT);
     }
 
@@ -210,6 +235,11 @@ final class PhoneServer {
     }
 
     private void serveLoop(ServerSocket ss) throws Exception {
+        if (tvdActive && !stopped && !pool.isShutdown()) {
+            pool.execute(() -> {
+                if (!stopped && tvdActive) watchdog.reconcile();
+            });
+        }
         while (!stopped && !ss.isClosed()) {
             Socket s = ss.accept();
             pool.execute(() -> handle(s));
@@ -250,9 +280,67 @@ final class PhoneServer {
     private static final Set<String> OPEN = new HashSet<>(java.util.Arrays.asList(
             "/", "/index.html", "/icon.png", "/favicon.ico", "/api/pair", "/api/pair/status", "/api/pair/otp"));
     private static final int MAX_OPEN_BODY = 4096;
+    private static final int MAX_WATCHDOG_BODY = 128;
+    private static final int MAX_HEADER_BYTES = 32768;
+    private static final int MAX_HEADERS = 100;
 
     static boolean isOpenPath(String path) {
         return path != null && OPEN.contains(path);
+    }
+
+    static Boolean parseWatchdogBody(byte[] body) {
+        if (body == null || body.length > MAX_WATCHDOG_BODY) return null;
+        String text = new String(body, StandardCharsets.UTF_8);
+        byte[] b = text.getBytes(StandardCharsets.UTF_8);
+        if (b.length != body.length) return null;
+        int i = skipJsonWs(b, 0);
+        if (i >= b.length || b[i++] != '{') return null;
+        i = skipJsonWs(b, i);
+        if (!matchesLit(b, i, "\"enabled\"")) return null;
+        i += 9;
+        i = skipJsonWs(b, i);
+        if (i >= b.length || b[i++] != ':') return null;
+        i = skipJsonWs(b, i);
+        Boolean val;
+        if (matchesLit(b, i, "true")) {
+            val = Boolean.TRUE;
+            i += 4;
+        } else if (matchesLit(b, i, "false")) {
+            val = Boolean.FALSE;
+            i += 5;
+        } else {
+            return null;
+        }
+        i = skipJsonWs(b, i);
+        if (i >= b.length || b[i++] != '}') return null;
+        i = skipJsonWs(b, i);
+        return i == b.length ? val : null;
+    }
+
+    private static int skipJsonWs(byte[] b, int i) {
+        while (i < b.length && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n')) i++;
+        return i;
+    }
+
+    private static boolean matchesLit(byte[] b, int i, String lit) {
+        if (i + lit.length() > b.length) return false;
+        for (int j = 0; j < lit.length(); j++) {
+            if (b[i + j] != (byte) lit.charAt(j)) return false;
+        }
+        return true;
+    }
+
+    private static boolean isJsonContentType(String raw) {
+        if (raw == null || raw.isEmpty()) return false;
+        String[] parts = raw.split(";");
+        if (!"application/json".equals(parts[0].trim().toLowerCase(Locale.US))) return false;
+        for (int i = 1; i < parts.length; i++) {
+            String p = parts[i].trim().toLowerCase(Locale.US);
+            if (!p.isEmpty() && !"charset=utf-8".equals(p) && !"charset=\"utf-8\"".equals(p)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private void handle(Socket s) {
@@ -267,16 +355,42 @@ final class PhoneServer {
                 boolean isLoopback = sock.getInetAddress().isLoopbackAddress();
                 boolean fromTvd = isLoopback && tvdSecretOk(r);
                 if (r.path.startsWith("/internal/")) {
-                    if (!fromTvd || !"/internal/tokens".equals(r.path)) {
+                    if (!fromTvd || !tvdActive) {
                         json(out, 403, err("forbidden"), false);
                         return;
                     }
-                    if (!readBody(in, r)) return;
-                    StringBuilder sb = new StringBuilder();
-                    for (String tok : prefs.getStringSet("tokens", new HashSet<>())) {
-                        if (tok != null && !tok.isEmpty()) sb.append(tok).append('\n');
+                    if ("/internal/tokens".equals(r.path)) {
+                        if (!readBody(in, r)) return;
+                        StringBuilder sb = new StringBuilder();
+                        for (String tok : prefs.getStringSet("tokens", new HashSet<>())) {
+                            if (tok != null && !tok.isEmpty()) sb.append(tok).append('\n');
+                        }
+                        send(out, 200, "text/plain; charset=utf-8", sb.toString().getBytes(StandardCharsets.UTF_8), null, false);
+                        return;
                     }
-                    send(out, 200, "text/plain; charset=utf-8", sb.toString().getBytes(StandardCharsets.UTF_8), null, false);
+                    if ("/internal/watchdog-consent".equals(r.path)) {
+                        if (!"GET".equals(r.method)) {
+                            json(out, 405, err("method_not_allowed"), false);
+                            return;
+                        }
+                        if (!r.query.isEmpty() || r.length != 0
+                                || r.headers.containsKey("x-tvd-ip")
+                                || r.headers.containsKey("x-forwarded-for")) {
+                            json(out, 403, err("forbidden"), false);
+                            return;
+                        }
+                        UserManager um = (UserManager) c.getSystemService(Context.USER_SERVICE);
+                        if (um != null && !um.isUserUnlocked()) {
+                            json(out, 503, HomeWatchdog.errorJson("unavailable"), false);
+                            return;
+                        }
+                        String flag = RuntimeConfig.watchdogEnabled(c) ? "true" : "false";
+                        send(out, 200, "application/json; charset=utf-8",
+                                ("{\"enabled\":" + flag + "}").getBytes(StandardCharsets.UTF_8),
+                                "no-store", false);
+                        return;
+                    }
+                    json(out, 403, err("forbidden"), false);
                     return;
                 }
                 String realIp = fromTvd ? r.headers.get("x-tvd-ip") : null;
@@ -284,6 +398,16 @@ final class PhoneServer {
                 String connHdr = r.headers.getOrDefault("connection", "").toLowerCase(Locale.US);
                 boolean keepAlive = !"close".equals(connHdr);
                 boolean isAuth = authorised(r);
+                if ("/api/watchdog".equals(r.path) && isAuth) {
+                    if ("GET".equals(r.method) && r.length > 0) {
+                        json(out, 400, HomeWatchdog.errorJson("invalid_request"), false);
+                        return;
+                    }
+                    if ("POST".equals(r.method) && r.length > MAX_WATCHDOG_BODY) {
+                        json(out, 413, HomeWatchdog.errorJson("too_large"), false);
+                        return;
+                    }
+                }
                 int max = isOpenPath(r.path) ? MAX_OPEN_BODY
                         : ("/api/config".equals(r.path) && isAuth) ? RuntimeConfig.MAX_BYTES
                         : isAuth ? MAX_BODY : 0;
@@ -300,11 +424,23 @@ final class PhoneServer {
         }
     }
 
+    private static boolean isSingletonHeader(String name) {
+        return "content-length".equals(name) || "transfer-encoding".equals(name)
+                || "expect".equals(name) || "host".equals(name) || "connection".equals(name)
+                || "content-type".equals(name) || "x-tvd-secret".equals(name)
+                || "x-rox-token".equals(name) || "x-token".equals(name)
+                || "x-tvd-ip".equals(name) || "x-forwarded-for".equals(name);
+    }
+
     private static Req read(InputStream in) throws Exception {
         String line = readLine(in);
         if (line == null || line.isEmpty()) return null;
+        int totalBytes = line.length();
         String[] parts = line.split(" ");
-        if (parts.length < 2) return null;
+        if (parts.length != 3 || !parts[1].startsWith("/")
+                || (!"HTTP/1.1".equals(parts[2]) && !"HTTP/1.0".equals(parts[2]))) {
+            return null;
+        }
         Req r = new Req();
         r.method = parts[0];
         String target = parts[1];
@@ -318,14 +454,32 @@ final class PhoneServer {
             }
         }
         String h;
+        int count = 0;
         while ((h = readLine(in)) != null && !h.isEmpty()) {
+            totalBytes += h.length() + 2;
+            if (totalBytes > MAX_HEADER_BYTES || ++count > MAX_HEADERS) return null;
+            if (h.charAt(0) == ' ' || h.charAt(0) == '\t') return null;
             int colon = h.indexOf(':');
-            if (colon > 0) r.headers.put(h.substring(0, colon).trim().toLowerCase(Locale.US), h.substring(colon + 1).trim());
+            if (colon <= 0) return null;
+            String rawKey = h.substring(0, colon);
+            if (!rawKey.equals(rawKey.trim())) return null;
+            String key = rawKey.toLowerCase(Locale.US);
+            if (isSingletonHeader(key) && r.headers.containsKey(key)) return null;
+            r.headers.put(key, h.substring(colon + 1).trim());
         }
-        try {
-            r.length = Integer.parseInt(r.headers.getOrDefault("content-length", "0"));
-        } catch (NumberFormatException e) {
-            return null;
+        if (h == null || r.headers.containsKey("transfer-encoding")) return null;
+        String cl = r.headers.get("content-length");
+        if (cl != null) {
+            if (cl.isEmpty()) return null;
+            for (int i = 0; i < cl.length(); i++) {
+                char ch = cl.charAt(i);
+                if (ch < '0' || ch > '9') return null;
+            }
+            try {
+                r.length = Integer.parseInt(cl);
+            } catch (NumberFormatException e) {
+                return null;
+            }
         }
         return r.length < 0 ? null : r;
     }
@@ -363,8 +517,10 @@ final class PhoneServer {
     private static void send(OutputStream out, int code, String type, byte[] body, String extra, boolean keepAlive) throws Exception {
         String status = code == 200 ? "OK" : code == 400 ? "Bad Request" : code == 401 ? "Unauthorized"
                 : code == 403 ? "Forbidden" : code == 404 ? "Not Found" : code == 405 ? "Method Not Allowed"
-                : code == 413 ? "Payload Too Large" : code == 429 ? "Too Many Requests"
-                : code == 500 ? "Internal Server Error" : "Error";
+                : code == 409 ? "Conflict" : code == 413 ? "Payload Too Large"
+                : code == 415 ? "Unsupported Media Type" : code == 422 ? "Unprocessable Entity"
+                : code == 429 ? "Too Many Requests" : code == 500 ? "Internal Server Error"
+                : code == 503 ? "Service Unavailable" : code == 507 ? "Insufficient Storage" : "Error";
         String head = "HTTP/1.1 " + code + " " + status + "\r\n"
                 + "Content-Type: " + type + "\r\n"
                 + "Content-Length: " + body.length + "\r\n"
@@ -426,6 +582,9 @@ final class PhoneServer {
             return;
         }
         switch (r.path) {
+            case "/api/watchdog":
+                handleWatchdog(r, out, ka);
+                return;
             case "/api/localsend/start":
             case "/api/localsend/stop": {
                 if (!"POST".equals(r.method)) {
@@ -1056,11 +1215,18 @@ final class PhoneServer {
         lastPromptAt = now;
         String device = deviceName(r.headers.getOrDefault("user-agent", "")) + "  ·  " + r.ip;
         runOnMain(() -> {
-            if (prompt == null) prompt = new PairingPrompt(c);
-            prompt.show(device, allowed -> answer(q, allowed));
+            PairingPrompt p = prompt;
+            if (p == null) {
+                p = new PairingPrompt(c);
+                prompt = p;
+            }
+            final PairingPrompt shown = p;
+            shown.show(device, allowed -> answer(q, allowed));
             // nobody answered in time: same as "Don't allow"
             main.postDelayed(() -> {
-                if (q.state == 0 && prompt.isShowing()) prompt.dismiss(false);
+                if (q.state == 0 && request == q && prompt == shown && shown.isShowing()) {
+                    shown.dismiss(false);
+                }
             }, 60_000);
         });
         return ok().put("id", q.id);
@@ -1138,6 +1304,41 @@ final class PhoneServer {
         apps = null;
         appsAt = 0;
         bannerPng.clear();
+    }
+
+    private void handleWatchdog(Req r, OutputStream out, boolean ka) throws Exception {
+        if (!r.query.isEmpty()) {
+            json(out, 400, HomeWatchdog.errorJson("invalid_request"), ka);
+            return;
+        }
+        if ("GET".equals(r.method)) {
+            if (r.length != 0) {
+                json(out, 400, HomeWatchdog.errorJson("invalid_request"), ka);
+                return;
+            }
+            HomeWatchdog.Reply rep = watchdog.status();
+            json(out, rep.code, rep.body, ka);
+            return;
+        }
+        if ("POST".equals(r.method)) {
+            if (!isJsonContentType(r.headers.get("content-type"))) {
+                json(out, 415, HomeWatchdog.errorJson("unsupported_type"), ka);
+                return;
+            }
+            if (r.length > MAX_WATCHDOG_BODY) {
+                json(out, 413, HomeWatchdog.errorJson("too_large"), ka);
+                return;
+            }
+            Boolean desired = parseWatchdogBody(r.body);
+            if (desired == null) {
+                json(out, 400, HomeWatchdog.errorJson("invalid_request"), ka);
+                return;
+            }
+            HomeWatchdog.Reply rep = watchdog.setEnabled(desired);
+            json(out, rep.code, rep.body, ka);
+            return;
+        }
+        json(out, 405, HomeWatchdog.errorJson("method_not_allowed"), ka);
     }
 
     private void handleConfig(Req r, OutputStream out, boolean ka) throws Exception {

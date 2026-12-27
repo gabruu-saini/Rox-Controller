@@ -319,10 +319,14 @@ final class TvBloatScanner {
         List<String> failed = new ArrayList<>();
         try {
             adb.connect(5000, 15000);
+            TvProvisioner.HomeState homes = new TvProvisioner(appCtx).readHomeState(adb);
             for (String cmd : cmds) {
                 if (!TvBackupStore.isSafeShellCommand(cmd)) continue;
                 String pkg = cmd.substring("pm disable-user --user 0 ".length()).trim();
-                if (TvPersonalizePlan.isProtectedPackage(pkg, profile)) continue;
+                if (!TvProvisioner.mayDisable(pkg, homes, profile)) {
+                    failed.add(pkg);
+                    continue;
+                }
                 try {
                     AdbTransport.ShellResult r = adb.shell(cmd);
                     if (r != null && r.isOk()) {

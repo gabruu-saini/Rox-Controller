@@ -184,7 +184,7 @@ public class TvPersonalizePlanTest {
         );
         assertTrue(TvPersonalizePlan.isProtectedPackage("com.google.android.tvlauncher", noRoxProfile));
 
-        // When Rox TV Launcher IS installed, stock launcher may appear ONLY as medium risk & enabled=false
+        // Stock launchers and active HOME are ALWAYS protected even when Rox TV Launcher is installed.
         JSONArray cands = new JSONArray()
                 .put(new JSONObject().put("pkg", "com.android.systemui").put("enabled", true))
                 .put(new JSONObject().put("pkg", "com.google.android.gms").put("enabled", true))
@@ -200,14 +200,9 @@ public class TvPersonalizePlanTest {
                 .put("disable_candidates", cands);
 
         TvPersonalizePlan plan = TvPersonalizePlan.validateAndSanitize(raw, profile, prefs);
-        assertEquals(2, plan.disableCandidates.size());
+        assertEquals(1, plan.disableCandidates.size());
 
-        TvPersonalizePlan.DisableCandidate stock = plan.disableCandidates.get(0);
-        assertEquals("com.google.android.tvlauncher", stock.pkg);
-        assertEquals("medium", stock.risk);
-        assertFalse("Stock launcher must never be auto-disabled", stock.enabled);
-
-        TvPersonalizePlan.DisableCandidate ads = plan.disableCandidates.get(1);
+        TvPersonalizePlan.DisableCandidate ads = plan.disableCandidates.get(0);
         assertEquals("com.xiaomi.mitv.advertise", ads.pkg);
         assertTrue(ads.enabled);
     }
@@ -298,22 +293,16 @@ public class TvPersonalizePlanTest {
         assertTrue(p1.hiddenPackages.contains("com.android.gallery3d"));
         assertTrue(p1.hiddenPackages.contains("com.google.android.tvlauncher"));
 
-        // Verify bloat candidates only include safe non-protected apps, and stock launcher is disabled by default
-        boolean sawStock = false;
+        // Verify bloat candidates only include safe non-protected apps and zero stock launchers
         boolean sawAds = false;
         for (TvPersonalizePlan.DisableCandidate c : p1.disableCandidates) {
             assertFalse(TvPersonalizePlan.isProtectedPackage(c.pkg, lowRam));
-            if ("com.google.android.tvlauncher".equals(c.pkg)) {
-                sawStock = true;
-                assertEquals("medium", c.risk);
-                assertFalse(c.enabled);
-            }
+            assertFalse(TvPersonalizePlan.isStockLauncherPackage(c.pkg));
             if ("com.xiaomi.mitv.advertise".equals(c.pkg)) {
                 sawAds = true;
                 assertTrue(c.enabled);
             }
         }
-        assertTrue(sawStock);
         assertTrue(sawAds);
 
         // PROV_NONE & empty-key Gemini config both fall back cleanly
@@ -403,7 +392,14 @@ public class TvPersonalizePlanTest {
                 cands, Collections.emptyList()
         );
 
-        List<String> applyCmds = TvBackupStore.buildApplyCommands(plan, profile);
+        TvProvisioner.HomeState homes = new TvProvisioner.HomeState(
+                "com.google.android.tvlauncher/.MainActivity",
+                Arrays.asList("com.google.android.tvlauncher/.MainActivity", "com.rox.controller.tv/.HomeActivity"),
+                Collections.singletonList("com.google.android.tvlauncher"));
+        // Overload without inventory must exclude disable operations.
+        assertFalse(TvBackupStore.buildApplyCommands(plan, profile)
+                .contains("pm disable-user --user 0 com.xiaomi.mitv.advertise"));
+        List<String> applyCmds = TvBackupStore.buildApplyCommands(plan, profile, homes);
         assertTrue(applyCmds.contains("settings put global window_animation_scale 0.5"));
         assertTrue(applyCmds.contains("settings put global transition_animation_scale 0.5"));
         assertTrue(applyCmds.contains("settings put global animator_duration_scale 0.5"));
@@ -548,23 +544,23 @@ public class TvPersonalizePlanTest {
     }
 
     @Test
-    public void testSafeCompetingHomePackagesAndProtection() {
-        assertTrue(TvPersonalizePlan.isSafeCompetingHomePackage("com.google.android.tvlauncher"));
-        assertTrue(TvPersonalizePlan.isSafeCompetingHomePackage("com.google.android.leanbacklauncher"));
-        assertTrue(TvPersonalizePlan.isSafeCompetingHomePackage("com.google.android.apps.tv.launcherx"));
-        assertTrue(TvPersonalizePlan.isSafeCompetingHomePackage("com.mitv.tvhome.atv"));
-        assertTrue(TvPersonalizePlan.isSafeCompetingHomePackage("com.mitv.tvhome"));
+    public void testRestorableHomePackagesAndProtection() {
+        assertTrue(TvPersonalizePlan.isRestorableHomePackage("com.google.android.tvlauncher"));
+        assertTrue(TvPersonalizePlan.isRestorableHomePackage("com.google.android.leanbacklauncher"));
+        assertTrue(TvPersonalizePlan.isRestorableHomePackage("com.google.android.apps.tv.launcherx"));
+        assertTrue(TvPersonalizePlan.isRestorableHomePackage("com.mitv.tvhome.atv"));
+        assertTrue(TvPersonalizePlan.isRestorableHomePackage("com.mitv.tvhome"));
 
-        assertFalse(TvPersonalizePlan.isSafeCompetingHomePackage("com.android.tv.settings"));
-        assertFalse(TvPersonalizePlan.isSafeCompetingHomePackage("com.google.android.tv.remote.service"));
-        assertFalse(TvPersonalizePlan.isSafeCompetingHomePackage("com.google.android.gms"));
-        assertFalse(TvPersonalizePlan.isSafeCompetingHomePackage("com.rox.controller.tv"));
-        assertFalse(TvPersonalizePlan.isSafeCompetingHomePackage("com.rox.controller"));
-        assertFalse(TvPersonalizePlan.isSafeCompetingHomePackage("com.google.android.tvinput.hdmi"));
-        assertFalse(TvPersonalizePlan.isSafeCompetingHomePackage("com.vendor.input.tv"));
-        assertFalse(TvPersonalizePlan.isSafeCompetingHomePackage("com.android.settings.fallbackhome"));
-        assertFalse(TvPersonalizePlan.isSafeCompetingHomePackage("com.bad;reboot"));
-        assertFalse(TvPersonalizePlan.isSafeCompetingHomePackage(""));
+        assertFalse(TvPersonalizePlan.isRestorableHomePackage("com.android.tv.settings"));
+        assertFalse(TvPersonalizePlan.isRestorableHomePackage("com.google.android.tv.remote.service"));
+        assertFalse(TvPersonalizePlan.isRestorableHomePackage("com.google.android.gms"));
+        assertFalse(TvPersonalizePlan.isRestorableHomePackage("com.rox.controller.tv"));
+        assertFalse(TvPersonalizePlan.isRestorableHomePackage("com.rox.controller"));
+        assertFalse(TvPersonalizePlan.isRestorableHomePackage("com.google.android.tvinput.hdmi"));
+        assertFalse(TvPersonalizePlan.isRestorableHomePackage("com.vendor.input.tv"));
+        assertFalse(TvPersonalizePlan.isRestorableHomePackage("com.android.settings.fallbackhome"));
+        assertFalse(TvPersonalizePlan.isRestorableHomePackage("com.bad;reboot"));
+        assertFalse(TvPersonalizePlan.isRestorableHomePackage(""));
     }
 
     @Test

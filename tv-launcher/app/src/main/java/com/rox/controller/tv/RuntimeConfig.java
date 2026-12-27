@@ -5,6 +5,7 @@ import android.content.SharedPreferences;
 import android.content.res.Resources;
 import android.os.Handler;
 import android.os.Looper;
+import android.util.AtomicFile;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -39,6 +40,7 @@ final class RuntimeConfig {
     static final String FILE_NAME = "runtime_config.json";
     static final String BAK_NAME = "runtime_config.json.bak";
     static final String TMP_NAME = "runtime_config.json.tmp";
+    static final String WATCHDOG_FILE = "home_watchdog.v1";
     static final String STAGING_PATH = "/data/local/tmp/rox_runtime_config.json";
     static final int MAX_BYTES = 64 * 1024;
     static final int SCHEMA_VERSION = 1;
@@ -207,6 +209,62 @@ final class RuntimeConfig {
             } catch (Throwable ignored) {
                 return def;
             }
+        }
+    }
+
+    static boolean parseWatchdogFlag(byte[] bytes) {
+        return bytes != null && bytes.length == 1 && bytes[0] == (byte) '1';
+    }
+
+    static boolean watchdogEnabled(Context c) {
+        if (c == null) return false;
+        synchronized (LOCK) {
+            return readWatchdogFlagLocked(c);
+        }
+    }
+
+    static boolean setWatchdogEnabled(Context c, boolean enabled) {
+        if (c == null) return false;
+        synchronized (LOCK) {
+            AtomicFile af = watchdogAtomicFile(c);
+            FileOutputStream fos = null;
+            try {
+                File dir = c.getNoBackupFilesDir();
+                if (dir != null && !dir.isDirectory() && !dir.mkdirs()) return false;
+                fos = af.startWrite();
+                fos.write(enabled ? (byte) '1' : (byte) '0');
+                fos.flush();
+                fos.getFD().sync();
+                af.finishWrite(fos);
+                fos = null;
+                return readWatchdogFlagLocked(c) == enabled;
+            } catch (Throwable ignored) {
+                if (fos != null) {
+                    try { af.failWrite(fos); } catch (Throwable alsoIgnored) {}
+                }
+                return false;
+            }
+        }
+    }
+
+    private static AtomicFile watchdogAtomicFile(Context c) {
+        return new AtomicFile(new File(c.getNoBackupFilesDir(), WATCHDOG_FILE));
+    }
+
+    private static boolean readWatchdogFlagLocked(Context c) {
+        AtomicFile af = watchdogAtomicFile(c);
+        try (FileInputStream in = af.openRead()) {
+            byte[] buf = new byte[2];
+            int total = 0;
+            while (total < buf.length) {
+                int n = in.read(buf, total, buf.length - total);
+                if (n < 0) break;
+                total += n;
+            }
+            if (total != 1) return false;
+            return parseWatchdogFlag(Arrays.copyOf(buf, 1));
+        } catch (Throwable ignored) {
+            return false;
         }
     }
 

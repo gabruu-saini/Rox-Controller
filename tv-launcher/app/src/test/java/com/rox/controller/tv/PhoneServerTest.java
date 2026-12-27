@@ -173,4 +173,23 @@ public class PhoneServerTest {
         assertFalse(PhoneServer.isSafeWebUrl("https://example.com/a b"));
         assertFalse(PhoneServer.isSafeWebUrl(""));
     }
+
+    @Test
+    public void parseWatchdogBodyUsesStrictGrammar() {
+        assertEquals(Boolean.TRUE, PhoneServer.parseWatchdogBody("{\"enabled\":true}".getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        assertEquals(Boolean.FALSE, PhoneServer.parseWatchdogBody(" { \"enabled\" : false }\n".getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        assertNull(PhoneServer.parseWatchdogBody(null));
+        assertNull(PhoneServer.parseWatchdogBody("".getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        assertNull(PhoneServer.parseWatchdogBody("{\"enabled\":\"true\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        assertNull(PhoneServer.parseWatchdogBody("{\"enabled\":1}".getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        assertNull(PhoneServer.parseWatchdogBody("{\"enabled\":null}".getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        assertNull(PhoneServer.parseWatchdogBody("{\"enabled\":true,\"extra\":1}".getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        assertNull(PhoneServer.parseWatchdogBody("{\"enabled\":true,\"enabled\":false}".getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        assertNull(PhoneServer.parseWatchdogBody("{\"enabled\":true} x".getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        assertFalse(PhoneServer.isOpenPath("/api/watchdog"));
+        assertFalse(PhoneServer.isOpenPath("/internal/watchdog"));
+        assertFalse(PhoneServer.isOpenPath("/internal/watchdog-consent"));
+        assertFalse(PhoneServer.isOpenPath("/internal/storage/destinations"));
+        assertFalse(PhoneServer.isOpenPath("/internal/storage/save"));
+    }
 }

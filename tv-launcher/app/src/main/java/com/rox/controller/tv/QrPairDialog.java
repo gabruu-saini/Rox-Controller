@@ -13,6 +13,7 @@ import android.net.wifi.WifiManager;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
@@ -37,14 +38,20 @@ final class QrPairDialog {
     private Dialog dialog;
     private TextView countdownTv;
     private Runnable tickRunnable;
+    private Runnable onDismissCallback;
 
     QrPairDialog(Activity activity) {
         this.activity = activity;
     }
 
     void show() {
+        show(null);
+    }
+
+    void show(Runnable onDismiss) {
         dismiss();
         if (activity.isFinishing() || activity.isDestroyed()) return;
+        onDismissCallback = onDismiss;
 
         String ip = localIpv4(activity);
         if (ip.isEmpty()) ip = "127.0.0.1";
@@ -123,27 +130,68 @@ final class QrPairDialog {
         countdownTv.setTextSize(13);
         card.addView(countdownTv);
 
-        TextView hint = new TextView(activity);
-        hint.setText("Press Back to close");
-        hint.setTextColor(0x73FFFFFF);
-        hint.setTextSize(12);
-        hint.setPadding(0, Ui.dp(activity, 12), 0, 0);
-        card.addView(hint);
+        TextView closeBtn = new TextView(activity);
+        closeBtn.setText("Close");
+        closeBtn.setTextColor(Color.BLACK);
+        closeBtn.setTextSize(15);
+        closeBtn.setTypeface(null, Typeface.BOLD);
+        closeBtn.setGravity(Gravity.CENTER);
+        closeBtn.setPadding(Ui.dp(activity, 24), 0, Ui.dp(activity, 24), 0);
+        closeBtn.setMinimumWidth(Ui.dp(activity, 120));
+        closeBtn.setFocusable(true);
+        closeBtn.setContentDescription("Close QR pairing dialog");
+        closeBtn.setBackground(Ui.rounded(0xFFFFFFFF, Ui.dp(activity, 12), Ui.dp(activity, 2), 0xFF9EB4FF));
+        closeBtn.setOnClickListener(v -> dismiss());
+        closeBtn.setOnKeyListener((v, code, ev) -> {
+            if (FocusLinks.isConfirmKey(code)) {
+                if (FocusGraph.acceptPress(ev.getAction() == KeyEvent.ACTION_DOWN, ev.getRepeatCount())) {
+                    dismiss();
+                }
+                return true;
+            }
+            return false;
+        });
+        LinearLayout.LayoutParams closeLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(activity, 44));
+        closeLp.topMargin = Ui.dp(activity, 14);
+        card.addView(closeBtn, closeLp);
 
         outer.addView(card, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         d.setContentView(outer);
-        d.setOnDismissListener(ignored -> {
-            stopTick();
-            PhoneServer.setOnQrPairedListener(null);
-            PhoneServer.clearQrOtp();
-            dialog = null;
+        d.setOnKeyListener((dlg, code, ev) -> {
+            if (FocusLinks.isBackKey(code)) {
+                if (FocusGraph.acceptPress(ev.getAction() == KeyEvent.ACTION_DOWN, ev.getRepeatCount())) {
+                    if (FocusGraph.back(FocusGraph.Surface.QR_DIALOG) == FocusGraph.BackAction.DISMISS_QR) {
+                        dismiss();
+                    }
+                }
+                return true;
+            }
+            return false;
         });
+        d.setOnDismissListener(ignored -> cleanup());
 
         PhoneServer.setOnQrPairedListener(this::dismiss);
         dialog = d;
+        FocusLinks.bind(java.util.Collections.singletonList(new View[]{closeBtn}), 0, false);
         d.show();
+        FocusLinks.focus(closeBtn);
         startTick();
+    }
+
+    boolean isShowing() {
+        return dialog != null && dialog.isShowing();
+    }
+
+    private void cleanup() {
+        stopTick();
+        PhoneServer.setOnQrPairedListener(null);
+        PhoneServer.clearQrOtp();
+        dialog = null;
+        Runnable cb = onDismissCallback;
+        onDismissCallback = null;
+        if (cb != null) cb.run();
     }
 
     void dismiss() {
@@ -155,7 +203,10 @@ final class QrPairDialog {
             try {
                 d.dismiss();
             } catch (Throwable ignored) {
+                cleanup();
             }
+        } else {
+            cleanup();
         }
     }
 

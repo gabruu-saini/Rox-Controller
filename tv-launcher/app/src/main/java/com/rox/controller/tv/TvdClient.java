@@ -7,8 +7,12 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
+import java.net.Proxy;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.function.Consumer;
 
 /**
  * Loopback-only HTTP client for the native Rust {@code tvd} daemon's typed {@code /internal/*}
@@ -22,13 +26,24 @@ final class TvdClient {
         HttpResp call(String method, String path, String jsonBody, String secret, int port) throws IOException;
     }
 
+    interface StreamTransport {
+        HttpResp upload(String path, Map<String, String> headers, long contentLength,
+                        InputStream body, int port, Consumer<Socket> tracker) throws IOException;
+    }
+
     static final class HttpResp {
         final int code;
         final String body;
+        final boolean uncertain;
 
         HttpResp(int code, String body) {
+            this(code, body, false);
+        }
+
+        HttpResp(int code, String body, boolean uncertain) {
             this.code = code;
             this.body = body == null ? "" : body;
+            this.uncertain = uncertain;
         }
     }
 
@@ -37,16 +52,26 @@ final class TvdClient {
         final boolean ok;
         final int code;
         final String body;
+        final boolean uncertain;
 
         Result(boolean handled, boolean ok, int code, String body) {
+            this(handled, ok, code, body, false);
+        }
+
+        Result(boolean handled, boolean ok, int code, String body, boolean uncertain) {
             this.handled = handled;
             this.ok = ok;
             this.code = code;
             this.body = body == null ? "" : body;
+            this.uncertain = uncertain;
         }
 
         static Result unhandled() {
-            return new Result(false, false, 0, "");
+            return new Result(false, false, 0, "", false);
+        }
+
+        static Result uncertain() {
+            return new Result(true, false, -1, "{\"ok\":false,\"error\":\"uncertain\"}", true);
         }
     }
 
@@ -55,12 +80,23 @@ final class TvdClient {
         final boolean reachable;
         final String version;
         final boolean shellOps;
+        final boolean homeWatchdog;
+        final boolean storageSave;
+        final boolean validDaemon;
 
         PingInfo(int status, boolean reachable, String version, boolean shellOps) {
+            this(status, reachable, version, shellOps, false, false, false);
+        }
+
+        PingInfo(int status, boolean reachable, String version, boolean shellOps,
+                 boolean homeWatchdog, boolean storageSave, boolean validDaemon) {
             this.status = status;
             this.reachable = reachable;
             this.version = version == null ? "" : version;
             this.shellOps = shellOps;
+            this.homeWatchdog = homeWatchdog;
+            this.storageSave = storageSave;
+            this.validDaemon = validDaemon;
         }
     }
 
@@ -77,20 +113,36 @@ final class TvdClient {
     private final int port;
     private final String secret;
     private final Transport transport;
+    private final StreamTransport streamTransport;
     private final long probeCacheMs;
 
+    private volatile boolean hybridActive;
     private volatile long lastProbeAtMs;
     private volatile PingInfo lastPing = new PingInfo(0, false, "", false);
 
     TvdClient(int port, String secret) {
-        this(port, secret, TvdClient::socketCall, 10_000L);
+        this(port, secret, TvdClient::socketCall, TvdClient::socketUpload, 10_000L);
     }
 
     TvdClient(int port, String secret, Transport transport, long probeCacheMs) {
+        this(port, secret, transport, TvdClient::socketUpload, probeCacheMs);
+    }
+
+    TvdClient(int port, String secret, Transport transport, StreamTransport streamTransport, long probeCacheMs) {
         this.port = port;
         this.secret = secret == null ? "" : secret;
         this.transport = transport;
+        this.streamTransport = streamTransport;
         this.probeCacheMs = probeCacheMs;
+    }
+
+    void setHybridActive(boolean active) {
+        this.hybridActive = active;
+        if (!active) markDown();
+    }
+
+    boolean isHybridActive() {
+        return hybridActive;
     }
 
     PingInfo probe() {
@@ -106,15 +158,26 @@ final class TvdClient {
             HttpResp resp = transport.call("GET", "/internal/ping", null, secret, port);
             String ver = "";
             boolean shellOps = false;
+            boolean homeWatchdog = false;
+            boolean storageSave = false;
+            boolean validDaemon = false;
             if (resp.code == 200) {
                 try {
                     JSONObject o = new JSONObject(resp.body);
                     ver = o.optString("version", "").trim();
-                    shellOps = o.optBoolean("shellOps", false);
+                    Object okRaw = o.opt("ok");
+                    Object daemonRaw = o.opt("daemon");
+                    validDaemon = Boolean.TRUE.equals(okRaw) && "tvd".equals(daemonRaw);
+                    shellOps = o.opt("shellOps") instanceof Boolean b && b;
+                    if (validDaemon) {
+                        homeWatchdog = o.opt("homeWatchdog") instanceof Boolean hw && hw;
+                        storageSave = o.opt("storageSave") instanceof Boolean ss && ss;
+                    }
                 } catch (Exception ignored) {
                 }
             }
-            PingInfo info = new PingInfo(resp.code, resp.code == 200, ver, shellOps);
+            PingInfo info = new PingInfo(resp.code, resp.code == 200, ver, shellOps,
+                    homeWatchdog, storageSave, validDaemon);
             lastPing = info;
             lastProbeAtMs = now;
             return info;
@@ -201,16 +264,66 @@ final class TvdClient {
         }
     }
 
-    private Result postJson(String path, String jsonBody) {
+    Result getWatchdog() {
+        return watchdogCall("GET", null);
+    }
+
+    Result setWatchdog(boolean enabled) {
+        return watchdogCall("POST", "{\"enabled\":" + (enabled ? "true" : "false") + "}");
+    }
+
+    private Result watchdogCall(String method, String jsonBody) {
+        if (!hybridActive || secret.isEmpty()) return Result.unhandled();
         PingInfo p = probe(false);
-        if (!p.reachable || !p.shellOps) {
+        if (!p.reachable || !p.validDaemon || !p.homeWatchdog) {
             return Result.unhandled();
         }
+        return callJsonBounded(method, "/internal/watchdog", jsonBody);
+    }
+
+    Result storageDestinations() {
+        if (!hybridActive || secret.isEmpty()) return Result.unhandled();
+        PingInfo p = probe(false);
+        if (!p.reachable || !p.validDaemon || !p.storageSave) {
+            return Result.unhandled();
+        }
+        return callJsonBounded("GET", "/internal/storage/destinations", null);
+    }
+
+    Result saveStorage(String destination, String basename, long size,
+                       InputStream source, Consumer<Socket> tracker) {
+        if (!hybridActive || secret.isEmpty()) return Result.unhandled();
+        if (source == null || size < 0 || !LocalSendSave.isValidDestinationId(destination)
+                || LocalSendSave.PRIVATE.equals(destination)) {
+            return new Result(true, false, 400, "{\"ok\":false,\"error\":\"invalid_request\"}");
+        }
+        PingInfo p = probe(false);
+        if (!p.reachable || !p.validDaemon || !p.storageSave) {
+            return Result.unhandled();
+        }
+        String nameHex;
         try {
-            HttpResp resp = transport.call("POST", path, jsonBody, secret, port);
-            if (resp.code == 404) {
-                return Result.unhandled();
+            byte[] utf8 = basename.getBytes(StandardCharsets.UTF_8);
+            if (utf8.length == 0 || utf8.length > 200) {
+                return new Result(true, false, 400, "{\"ok\":false,\"error\":\"invalid_request\"}");
             }
+            nameHex = toHex(utf8);
+        } catch (Exception e) {
+            return new Result(true, false, 400, "{\"ok\":false,\"error\":\"invalid_request\"}");
+        }
+        Map<String, String> headers = new LinkedHashMap<>();
+        headers.put("X-Tvd-Secret", secret);
+        headers.put("X-Rox-Destination", destination);
+        headers.put("X-Rox-Filename-Hex", nameHex);
+        headers.put("Content-Type", "application/octet-stream");
+        try {
+            HttpResp resp = streamTransport.upload(
+                    "/internal/storage/save", headers, size, source, port, tracker);
+            if (resp.uncertain) {
+                markDown();
+                return Result.uncertain();
+            }
+            if (resp.code == 404) return Result.unhandled();
             return new Result(true, resp.code == 200, resp.code, resp.body);
         } catch (IOException e) {
             markDown();
@@ -218,9 +331,39 @@ final class TvdClient {
         }
     }
 
+    private Result callJsonBounded(String method, String path, String jsonBody) {
+        try {
+            HttpResp resp = transport.call(method, path, jsonBody, secret, port);
+            if (resp.code == 404) return Result.unhandled();
+            return new Result(true, resp.code == 200, resp.code, resp.body);
+        } catch (IOException e) {
+            markDown();
+            return Result.unhandled();
+        }
+    }
+
+    private static String toHex(byte[] bytes) {
+        char[] hex = "0123456789abcdef".toCharArray();
+        char[] out = new char[bytes.length * 2];
+        for (int i = 0; i < bytes.length; i++) {
+            int v = bytes[i] & 0xFF;
+            out[i * 2] = hex[v >>> 4];
+            out[i * 2 + 1] = hex[v & 0x0F];
+        }
+        return new String(out);
+    }
+
+    private Result postJson(String path, String jsonBody) {
+        PingInfo p = probe(false);
+        if (!p.reachable || !p.shellOps) {
+            return Result.unhandled();
+        }
+        return callJsonBounded("POST", path, jsonBody);
+    }
+
     private static HttpResp socketCall(String method, String path, String jsonBody, String secret, int port)
             throws IOException {
-        try (Socket s = new Socket()) {
+        try (Socket s = new Socket(Proxy.NO_PROXY)) {
             s.connect(new InetSocketAddress("127.0.0.1", port), 400);
             s.setSoTimeout("/internal/dumpsys".equals(path) || "/internal/trim-caches".equals(path) ? 9000 : 4500);
             byte[] bodyBytes = jsonBody == null ? new byte[0] : jsonBody.getBytes(StandardCharsets.UTF_8);
@@ -238,26 +381,70 @@ final class TvdClient {
             if (bodyBytes.length > 0) os.write(bodyBytes);
             os.flush();
 
-            InputStream in = s.getInputStream();
-            ByteArrayOutputStream bo = new ByteArrayOutputStream();
-            byte[] buf = new byte[4096];
-            int n;
-            int total = 0;
-            while ((n = in.read(buf)) > 0) {
-                total += n;
-                if (total > 256 * 1024) break;
-                bo.write(buf, 0, n);
-            }
-            String raw = new String(bo.toByteArray(), StandardCharsets.UTF_8);
-            int sep = raw.indexOf("\r\n\r\n");
-            if (sep < 0) throw new IOException("malformed response");
-            String head = raw.substring(0, sep);
-            String body = raw.substring(sep + 4);
-            int nl = head.indexOf("\r\n");
-            String statusLine = nl < 0 ? head : head.substring(0, nl);
-            String[] parts = statusLine.split(" ");
-            int code = parts.length >= 2 ? Integer.parseInt(parts[1]) : 0;
-            return new HttpResp(code, body);
+            return readBoundedHttpResp(s.getInputStream(),
+                    path.startsWith("/internal/watchdog") ? 4096 : 256 * 1024);
         }
+    }
+
+    private static HttpResp socketUpload(String path, Map<String, String> headers, long contentLength,
+                                         InputStream body, int port, Consumer<Socket> tracker) throws IOException {
+        Socket s = new Socket(Proxy.NO_PROXY);
+        boolean sentAll = false;
+        if (tracker != null) tracker.accept(s);
+        try {
+            s.connect(new InetSocketAddress("127.0.0.1", port), 400);
+            s.setSoTimeout(10_000);
+            StringBuilder hdr = new StringBuilder();
+            hdr.append("POST ").append(path).append(" HTTP/1.1\r\n");
+            hdr.append("Host: 127.0.0.1:").append(port).append("\r\n");
+            for (Map.Entry<String, String> e : headers.entrySet()) {
+                hdr.append(e.getKey()).append(": ").append(e.getValue()).append("\r\n");
+            }
+            hdr.append("Content-Length: ").append(contentLength).append("\r\n");
+            hdr.append("Connection: close\r\n\r\n");
+            OutputStream os = s.getOutputStream();
+            os.write(hdr.toString().getBytes(StandardCharsets.US_ASCII));
+            byte[] buf = new byte[64 * 1024];
+            long remaining = contentLength;
+            while (remaining > 0) {
+                int want = (int) Math.min(buf.length, remaining);
+                int n = body.read(buf, 0, want);
+                if (n < 0) throw new IOException("source ended early");
+                os.write(buf, 0, n);
+                remaining -= n;
+            }
+            os.flush();
+            s.shutdownOutput();
+            sentAll = true;
+            return readBoundedHttpResp(s.getInputStream(), 4096);
+        } catch (IOException e) {
+            if (sentAll) return new HttpResp(-1, "", true);
+            throw e;
+        } finally {
+            try { s.close(); } catch (IOException ignored) {}
+            if (tracker != null) tracker.accept(null);
+        }
+    }
+
+    private static HttpResp readBoundedHttpResp(InputStream in, int maxBytes) throws IOException {
+        ByteArrayOutputStream bo = new ByteArrayOutputStream();
+        byte[] buf = new byte[4096];
+        int n;
+        int total = 0;
+        while ((n = in.read(buf)) > 0) {
+            total += n;
+            if (total > maxBytes) throw new IOException("response too large");
+            bo.write(buf, 0, n);
+        }
+        String raw = new String(bo.toByteArray(), StandardCharsets.UTF_8);
+        int sep = raw.indexOf("\r\n\r\n");
+        if (sep < 0) throw new IOException("malformed response");
+        String head = raw.substring(0, sep);
+        String respBody = raw.substring(sep + 4);
+        int nl = head.indexOf("\r\n");
+        String statusLine = nl < 0 ? head : head.substring(0, nl);
+        String[] parts = statusLine.split(" ");
+        int code = parts.length >= 2 ? Integer.parseInt(parts[1]) : 0;
+        return new HttpResp(code, respBody);
     }
 }

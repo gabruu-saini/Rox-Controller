@@ -6,6 +6,7 @@ import org.json.JSONObject;
 import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.text.Normalizer;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -21,6 +22,8 @@ final class LocalSendProtocol {
     static final String GROUP = "224.0.0.167";
     static final String BASE = "/api/localsend/v2/";
     static final long RESERVE = 128L * 1024 * 1024;
+    static final long MAX_FILE_BYTES = 512L * 1024 * 1024;
+    static final long MAX_BATCH_BYTES = 1024L * 1024 * 1024;
     static final long IDLE_MS = 300_000;
     static final long GRACE_MS = 3_000;
 
@@ -54,13 +57,47 @@ final class LocalSendProtocol {
             if (clean.isEmpty() || clean.equals(".") || clean.equals("..")) throw new IllegalArgumentException();
         }
         String name = segments[segments.length - 1].trim().replaceAll("[:*?\"<>|]", "_");
-        if (name.startsWith(".")) throw new IllegalArgumentException();
-        return name;
+        return filenameStrict(name);
+    }
+
+    static String filenameStrict(String raw) {
+        if (raw == null || raw.isEmpty() || unsafe(raw)) throw new IllegalArgumentException();
+        String nfc = Normalizer.normalize(raw, Normalizer.Form.NFC);
+        if (nfc.isEmpty() || nfc.getBytes(StandardCharsets.UTF_8).length > 200) {
+            throw new IllegalArgumentException();
+        }
+        if (nfc.equals(".") || nfc.equals("..") || nfc.startsWith(".") || nfc.contains("..")
+                || nfc.endsWith(".") || nfc.endsWith(" ")) {
+            throw new IllegalArgumentException();
+        }
+        if (nfc.length() >= 2 && Character.isLetter(nfc.charAt(0)) && nfc.charAt(1) == ':') {
+            throw new IllegalArgumentException();
+        }
+        String lower = nfc.toLowerCase(Locale.ROOT);
+        if (lower.contains("%2f") || lower.contains("%5c") || lower.contains("%2e") || lower.contains("%00")) {
+            throw new IllegalArgumentException();
+        }
+        for (int i = 0; i < nfc.length(); i++) {
+            char ch = nfc.charAt(i);
+            if (ch == '/' || ch == '\\' || ch == '<' || ch == '>' || ch == ':' || ch == '"'
+                    || ch == '|' || ch == '?' || ch == '*') {
+                throw new IllegalArgumentException();
+            }
+        }
+        return nfc;
     }
 
     private static boolean unsafe(String s) {
         for (int i = 0; i < s.length(); i++) {
             char ch = s.charAt(i);
+            if (Character.isSurrogate(ch)) {
+                if (Character.isHighSurrogate(ch) && i + 1 < s.length()
+                        && Character.isLowSurrogate(s.charAt(i + 1))) {
+                    i++;
+                    continue;
+                }
+                return true;
+            }
             if (Character.isISOControl(ch) || Character.getType(ch) == Character.FORMAT
                     || ch == '\u2028' || ch == '\u2029') return true;
         }
@@ -73,6 +110,8 @@ final class LocalSendProtocol {
         private final String ticket = UUID.randomUUID().toString();
         private boolean claimed;
         File saved;
+        LocalSendSave.SaveOutcome outcome;
+        String displayName;
 
         Item(String key, JSONObject json) throws JSONException {
             if (key.isEmpty() || key.length() > 128 || unsafe(key) || !key.equals(json.opt("id"))
@@ -82,7 +121,7 @@ final class LocalSendProtocol {
             Object raw = json.opt("size");
             if (!(raw instanceof Integer || raw instanceof Long)) throw new IllegalArgumentException();
             size = ((Number) raw).longValue();
-            if (size < 0) throw new IllegalArgumentException();
+            if (size < 0 || size > MAX_FILE_BYTES) throw new IllegalArgumentException();
             digest = json.isNull("sha256") ? "" : json.getString("sha256");
             if (!digest.isEmpty() && !digest.matches("[0-9A-Fa-f]{64}")) throw new IllegalArgumentException();
         }
@@ -102,6 +141,7 @@ final class LocalSendProtocol {
         private final List<File> partials = new ArrayList<>();
         final CountDownLatch decision = new CountDownLatch(1);
         private boolean approved, cancelled;
+        private String destination = LocalSendSave.PRIVATE;
         private int completed;
 
         Batch(JSONObject request, String peer) throws JSONException {
@@ -116,7 +156,7 @@ final class LocalSendProtocol {
             for (Iterator<String> it = files.keys(); it.hasNext();) {
                 String id = it.next();
                 Item item = new Item(id, files.getJSONObject(id));
-                if (item.size > Long.MAX_VALUE - sum) throw new IllegalArgumentException();
+                if (item.size > MAX_BATCH_BYTES - sum) throw new IllegalArgumentException();
                 sum += item.size;
                 items.put(id, item);
             }
@@ -124,10 +164,20 @@ final class LocalSendProtocol {
         }
 
         synchronized void decide(boolean accept) {
+            decide(accept, LocalSendSave.PRIVATE);
+        }
+
+        synchronized void decide(boolean accept, String chosenDestination) {
             if (decision.getCount() != 0) {
                 approved = accept;
+                destination = (accept && LocalSendSave.isValidDestinationId(chosenDestination))
+                        ? chosenDestination : LocalSendSave.PRIVATE;
                 decision.countDown();
             }
+        }
+
+        synchronized String destination() {
+            return destination;
         }
 
         synchronized JSONObject response() throws JSONException {
@@ -165,16 +215,58 @@ final class LocalSendProtocol {
             return new java.io.FileOutputStream(temp);
         }
 
-        synchronized boolean commit(File temp, Item item) throws java.io.IOException {
+        synchronized File commitLocal(File temp, Item item) throws java.io.IOException {
+            return commitLocalTo(temp, item, temp.getParentFile());
+        }
+
+        synchronized File commitLocalTo(File temp, Item item, File targetDir) throws java.io.IOException {
             if (cancelled || !partials.contains(temp) || temp.length() != item.size) throw new java.io.IOException();
-            File dest = new File(temp.getParentFile(), item.name);
-            for (int n = 1; dest.exists(); n++) {
-                dest = new File(temp.getParentFile(), n + "-" + item.name);
+            if (targetDir == null || (!targetDir.isDirectory() && !targetDir.mkdirs())) {
+                throw new java.io.IOException();
             }
+            File dest = allocateUnique(targetDir, item.name);
+            // Non-clobbering move: reserve slot with createNewFile? On same FS we try rename after deleting placeholder or link.
+            // Using Os.link on Android is done in LocalSendReceiver; here avoid overwriting existing files.
+            if (dest.exists()) throw new java.io.IOException();
             if (!temp.renameTo(dest)) throw new java.io.IOException();
             partials.remove(temp);
             item.saved = dest;
+            return dest;
+        }
+
+        static File allocateUnique(File dir, String base) throws java.io.IOException {
+            for (int n = 0; n <= 999; n++) {
+                String candidate = n == 0 ? base : (n + "-" + base);
+                File f = new File(dir, candidate);
+                if (!f.exists()) return f;
+            }
+            throw new java.io.IOException("suffix exhausted");
+        }
+
+        synchronized boolean commit(File temp, Item item) throws java.io.IOException {
+            commitLocal(temp, item);
+            return finishItem(item, LocalSendSave.SaveOutcome.PRIVATE);
+        }
+
+        synchronized boolean finishItem(Item item, LocalSendSave.SaveOutcome outcome) {
+            if (item == null || item.outcome != null) return false;
+            item.outcome = outcome == null ? LocalSendSave.SaveOutcome.PRIVATE : outcome;
+            if (item.displayName == null) {
+                item.displayName = LocalSendSave.displayLabel(LocalSendSave.PRIVATE) + "/" + item.name;
+            }
             return ++completed == items.size();
+        }
+
+        synchronized void trackPartial(File temp) {
+            if (temp != null && !partials.contains(temp)) partials.add(temp);
+        }
+
+        synchronized void removePartial(File temp) {
+            partials.remove(temp);
+        }
+
+        synchronized boolean isCancelled() {
+            return cancelled;
         }
 
         synchronized void cancel() {

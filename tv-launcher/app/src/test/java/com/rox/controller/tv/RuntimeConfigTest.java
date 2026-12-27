@@ -244,4 +244,23 @@ public class RuntimeConfigTest {
         assertNotNull(valid);
         assertEquals(4, valid.getInt("columns"));
     }
+
+    @Test
+    public void watchdogFlagStrictlyParsesSingleAsciiByteAndGenericJsonIgnoresIt() throws Exception {
+        assertTrue(RuntimeConfig.parseWatchdogFlag(new byte[]{'1'}));
+        assertFalse(RuntimeConfig.parseWatchdogFlag(new byte[]{'0'}));
+        assertFalse(RuntimeConfig.parseWatchdogFlag(null));
+        assertFalse(RuntimeConfig.parseWatchdogFlag(new byte[0]));
+        assertFalse(RuntimeConfig.parseWatchdogFlag(new byte[]{'1', '\n'}));
+        assertFalse(RuntimeConfig.parseWatchdogFlag(new byte[]{'1', '0'}));
+        assertFalse(RuntimeConfig.parseWatchdogFlag(new byte[]{1}));
+        assertFalse(RuntimeConfig.parseWatchdogFlag(new byte[]{'2'}));
+
+        // Generic layout JSON must never carry or opt into home_watchdog.
+        JSONObject withFlag = new JSONObject().put("columns", 4).put("home_watchdog", true);
+        RuntimeConfig.Config cfg = RuntimeConfig.fromJson(withFlag, sampleDefaults());
+        assertFalse(RuntimeConfig.toJson(cfg).has("home_watchdog"));
+        JSONObject merged = RuntimeConfig.merge(sampleDefaults(), new JSONObject().put("columns", 3));
+        assertFalse(merged.has("home_watchdog"));
+    }
 }

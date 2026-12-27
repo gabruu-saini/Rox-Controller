@@ -31,6 +31,7 @@ final class InputsMenu {
     private final List<Item> items = new ArrayList<>();
     private final List<TextView> rows = new ArrayList<>();
     private int sel;
+    private boolean open;
     private final TvTheme theme;
 
     InputsMenu(Context c) {
@@ -47,20 +48,35 @@ final class InputsMenu {
     }
 
     boolean isOpen() {
-        return panel.getVisibility() == View.VISIBLE;
+        return open;
     }
 
     void open(int leftPx, int topPx) {
+        open = true;
+        panel.animate().cancel();
         load();
         list.removeAllViews();
         rows.clear();
-        for (Item it : items) {
-            TextView t = Ui.text(c, 400, 15, it.connected ? theme.ink : theme.secondary);
-            t.setText(it.label);
-            t.setGravity(Gravity.CENTER_VERTICAL);
-            t.setPadding(Ui.dp(c, 14), 0, Ui.dp(c, 14), 0);
-            list.addView(t, new LinearLayout.LayoutParams(Ui.dp(c, 188), Ui.dp(c, 38)));
-            rows.add(t);
+        List<View[]> focusRows = new ArrayList<>();
+        if (items.isEmpty()) {
+            TextView empty = Ui.text(c, 500, 15, theme.ink);
+            empty.setText("No inputs · Close");
+            empty.setGravity(Gravity.CENTER_VERTICAL);
+            empty.setPadding(Ui.dp(c, 14), 0, Ui.dp(c, 14), 0);
+            empty.setOnClickListener(v -> close());
+            list.addView(empty, new LinearLayout.LayoutParams(Ui.dp(c, 200), Ui.dp(c, 42)));
+            rows.add(empty);
+            focusRows.add(new View[]{empty});
+        } else {
+            for (Item it : items) {
+                TextView t = Ui.text(c, 400, 15, it.connected ? theme.ink : theme.secondary);
+                t.setText(it.label);
+                t.setGravity(Gravity.CENTER_VERTICAL);
+                t.setPadding(Ui.dp(c, 14), 0, Ui.dp(c, 14), 0);
+                list.addView(t, new LinearLayout.LayoutParams(Ui.dp(c, 188), Ui.dp(c, 38)));
+                rows.add(t);
+                focusRows.add(new View[]{t});
+            }
         }
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -68,6 +84,7 @@ final class InputsMenu {
         lp.topMargin = topPx;
         panel.setLayoutParams(lp);
         sel = 0;
+        FocusLinks.bind(focusRows, 0, true);
         paint();
         panel.setVisibility(View.VISIBLE);
         panel.setAlpha(0f);
@@ -77,14 +94,25 @@ final class InputsMenu {
     }
 
     void close() {
-        panel.animate().alpha(0f).setDuration(110).withEndAction(() -> panel.setVisibility(View.GONE)).start();
+        if (!open && panel.getVisibility() == View.GONE) return;
+        open = false;
+        panel.animate().cancel();
+        panel.animate().alpha(0f).setDuration(110).withEndAction(() -> {
+            if (!open) panel.setVisibility(View.GONE);
+        }).start();
     }
 
     void move(int d) {
-        int n = sel + d;
-        if (n < 0 || n >= items.size()) return;
-        sel = n;
+        if (items.isEmpty()) return;
+        int[] widths = new int[items.size()];
+        java.util.Arrays.fill(widths, 1);
+        sel = FocusGraph.neighbor(widths, sel, d < 0 ? FocusGraph.UP : FocusGraph.DOWN);
         paint();
+        if (sel >= 0 && sel < rows.size()) FocusLinks.focus(rows.get(sel));
+    }
+
+    boolean isEmpty() {
+        return items.isEmpty();
     }
 
     Intent selected() {
@@ -109,7 +137,13 @@ final class InputsMenu {
         if (tim == null) return items;
         List<Item> hdmi = new ArrayList<>(), av = new ArrayList<>();
         TvInputInfo tuner = null;
-        for (TvInputInfo info : tim.getTvInputList()) {
+        List<TvInputInfo> tvInputs;
+        try {
+            tvInputs = tim.getTvInputList();
+        } catch (Throwable unavailable) {
+            return items;
+        }
+        for (TvInputInfo info : tvInputs) {
             if (info.isHidden(c)) continue;
             int type = info.getType();
             if (type == TvInputInfo.TYPE_TUNER) {

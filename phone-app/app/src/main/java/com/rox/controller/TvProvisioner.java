@@ -1179,26 +1179,21 @@ public final class TvProvisioner {
     static final class DefaultHomeResult {
         final boolean ok;
         final String resolvedComponent;
-        final List<String> disabledStockPackages;
-        final boolean usedStageB;
         final String message;
 
-        DefaultHomeResult(boolean ok, String resolvedComponent, List<String> disabledStockPackages,
-                          boolean usedStageB, String message) {
+        DefaultHomeResult(boolean ok, String resolvedComponent, String message) {
             this.ok = ok;
             this.resolvedComponent = safe(resolvedComponent);
-            this.disabledStockPackages = Collections.unmodifiableList(new ArrayList<>(disabledStockPackages));
-            this.usedStageB = usedStageB;
             this.message = safe(message);
         }
     }
 
     static final String CMD_QUERY_HOME_PRIMARY =
-            "cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null";
+            "cmd package query-activities --brief --user 0 -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null";
     static final String CMD_QUERY_HOME_INTENT_FALLBACK =
-            "cmd package query-intent-activities --brief -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null";
+            "cmd package query-intent-activities --brief --user 0 -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null";
     static final String CMD_QUERY_HOME_PM_FALLBACK =
-            "pm query-activities --brief -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null";
+            "pm query-activities --brief --user 0 -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null";
 
     static List<String> queryHomeActivitiesWithFallback(java.util.function.Function<String, String> runner) {
         if (runner == null) return Collections.emptyList();
@@ -1212,97 +1207,80 @@ public final class TvProvisioner {
         return components;
     }
 
+    /**
+     * Fail-closed guard before any {@code pm disable-user}: requires a valid non-protected
+     * package and a complete HOME inventory (including resolved component) with zero matches.
+     */
+    static boolean mayDisable(String pkg, HomeState homes, TvProfile profile) {
+        if (pkg == null) return false;
+        String p = pkg.trim();
+        if (!TvPersonalizePlan.isValidPackageName(p)) return false;
+        if (TvPersonalizePlan.isProtectedPackage(p, profile)) return false;
+        if (homes == null || homes.homeComponents.isEmpty() || homes.resolvedComponent.isEmpty()) {
+            return false;
+        }
+        String resolvedPkg = TvPersonalizePlan.packageFromComponent(homes.resolvedComponent);
+        if (resolvedPkg.isEmpty() || p.equals(resolvedPkg)) return false;
+        for (String comp : homes.homeComponents) {
+            String cp = TvPersonalizePlan.packageFromComponent(comp);
+            if (cp.isEmpty()) return false; // malformed/incomplete inventory -> fail closed
+            if (p.equals(cp)) return false;
+        }
+        return true;
+    }
+
     HomeState readHomeState(AdbTransport adb) {
         String resolved = parseHomeComponent(safeShell(adb,
-                "cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null"
-                        + " || pm resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null"));
-        List<String> components = queryHomeActivitiesWithFallback(cmd -> safeShell(adb, cmd));
+                "cmd package resolve-activity --brief --user 0 -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null"
+                        + " || pm resolve-activity --brief --user 0 -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null"));
+        List<String> components = queryHomeActivitiesWithFallback(cmd -> strictHomeShell(adb, cmd));
         Set<String> enabledPkgs = parsePackageList(safeShell(adb, "pm list packages -e"));
         List<String> competing = new ArrayList<>();
         for (String comp : components) {
             String pkg = TvPersonalizePlan.packageFromComponent(comp);
-            if (pkg.isEmpty() || !TvPersonalizePlan.isSafeCompetingHomePackage(pkg)) continue;
+            if (pkg.isEmpty() || !TvPersonalizePlan.isRestorableHomePackage(pkg)) continue;
             if (!enabledPkgs.isEmpty() && !enabledPkgs.contains(pkg)) continue;
             if (!competing.contains(pkg)) competing.add(pkg);
         }
         return new HomeState(resolved, components, competing);
     }
 
+    private String strictHomeShell(AdbTransport adb, String cmd) {
+        try {
+            AdbTransport.ShellResult r = adb.shell(cmd);
+            if (r == null || !r.isOk()) return "";
+            String out = r.output == null ? "" : r.output;
+            if (out.length() > 64 * 1024) return ""; // reject truncated/oversized output
+            return out;
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
     /**
-     * Verified two-stage default launcher activation:
-     * - Pre-check guardrail ensures com.rox.controller.tv/.HomeActivity is present in HOME query
-     *   results before disabling any stock launcher.
-     * - Stage A: set-home-activity (with --user 0, fallback without) + resolve-activity check.
-     * - Stage B (only if Stage A didn't stick and allowDisableCompeting is true): reversibly
-     *   disables competing stock launchers via pm disable-user --user 0 (never uninstall),
-     *   re-runs set-home-activity, launches HOME, and re-verifies resolve-activity.
+     * Non-destructive default launcher request:
+     * - Preflight verifies com.rox.controller.tv/.HomeActivity is present in HOME query results.
+     * - Runs set-home-activity (with --user 0, fallback without) and verifies resolve-activity.
+     * - Never disables any stock or competing launcher.
      */
-    DefaultHomeResult activateDefaultHome(AdbTransport adb, boolean allowDisableCompeting, ProgressListener listener) {
-        List<String> disabled = new ArrayList<>();
+    DefaultHomeResult activateDefaultHome(AdbTransport adb, ProgressListener listener) {
         HomeState before = readHomeState(adb);
         if (!before.hasRoxHome()) {
             String msg = "Guardrail: Rox TV Launcher HOME activity was not found; left existing launchers untouched.";
             emitLog(listener, msg);
-            return new DefaultHomeResult(false, before.resolvedComponent, disabled, false, msg);
-        }
-
-        // Stage A: direct set-home-activity
-        runSetHomeActivity(adb, TV_HOME_ACTIVITY, listener);
-        String afterA = readResolvedHomeComponent(adb);
-        if (afterA.startsWith(TV_PKG + "/")) {
-            emitLog(listener, "Default HOME verified (Stage A): " + afterA);
-            return new DefaultHomeResult(true, afterA, disabled, false, "Rox Launcher set as default home.");
-        }
-
-        if (!allowDisableCompeting) {
-            String msg = "TV kept " + afterA + " as default home (competing launcher disable skipped).";
-            emitLog(listener, msg);
-            return new DefaultHomeResult(false, afterA, disabled, false, msg);
-        }
-
-        // Stage B: prioritize known stock launchers, then any other safe competing HOME launcher.
-        List<String> candidates = new ArrayList<>();
-        for (String pkg : before.competingPackages) {
-            if (TvPersonalizePlan.isStockLauncherPackage(pkg) && !candidates.contains(pkg)) {
-                candidates.add(pkg);
-            }
-        }
-        for (String pkg : before.competingPackages) {
-            if (!candidates.contains(pkg)) candidates.add(pkg);
-        }
-
-        if (candidates.isEmpty()) {
-            String msg = "TV still resolves HOME to " + afterA + "; no safe competing stock launcher found to disable.";
-            emitLog(listener, msg);
-            return new DefaultHomeResult(false, afterA, disabled, true, msg);
-        }
-
-        for (String pkg : candidates) {
-            if (!TvPersonalizePlan.isSafeCompetingHomePackage(pkg)) continue;
-            String cmd = "pm disable-user --user 0 " + pkg;
-            if (!TvBackupStore.isSafeShellCommand(cmd)) continue;
-            try {
-                AdbTransport.ShellResult r = adb.shell(cmd);
-                if (r.isOk()) {
-                    disabled.add(pkg);
-                    emitLog(listener, "Reversibly disabled competing launcher: " + pkg);
-                } else {
-                    emitLog(listener, "Could not disable launcher " + pkg + ": " + r.combined());
-                }
-            } catch (Exception e) {
-                emitLog(listener, "Launcher disable skipped (" + pkg + "): " + safeMsg(e));
-            }
+            return new DefaultHomeResult(false, before.resolvedComponent, msg);
         }
 
         runSetHomeActivity(adb, TV_HOME_ACTIVITY, listener);
-        amStartLauncher(adb, listener);
-        String afterB = readResolvedHomeComponent(adb);
-        boolean ok = afterB.startsWith(TV_PKG + "/");
-        String msg = ok
-                ? ("Default HOME verified (Stage B): " + afterB + " (" + disabled.size() + " competing launcher(s) disabled).")
-                : ("Default HOME verification failed after Stage B (still " + afterB + ").");
+        String after = readResolvedHomeComponent(adb);
+        if (after.startsWith(TV_PKG + "/")) {
+            emitLog(listener, "Default HOME verified: " + after);
+            return new DefaultHomeResult(true, after, "Rox Launcher set as default home.");
+        }
+
+        String msg = "TV kept " + after + " as default home. Select Rox in Default apps → Home (other launchers stay enabled).";
         emitLog(listener, msg);
-        return new DefaultHomeResult(ok, afterB, disabled, true, msg);
+        return new DefaultHomeResult(false, after, msg);
     }
 
     private String readResolvedHomeComponent(AdbTransport adb) {

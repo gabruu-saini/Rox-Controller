@@ -257,4 +257,28 @@ public class SubPr3SafetyTest {
             }
         }
     }
+
+    @Test
+    public void mayDisableFailsClosedOnHomeStockOrMissingInventory() {
+        List<TvProfile.AppItem> apps = Arrays.asList(
+                new TvProfile.AppItem("com.google.android.tvlauncher", "Stock", true, true),
+                new TvProfile.AppItem("com.custom.oem.home", "OEM Home", true, true),
+                new TvProfile.AppItem("com.rox.controller.tv", "Rox", false, true),
+                new TvProfile.AppItem("com.xiaomi.mitv.advertise", "Ads", true, true)
+        );
+        TvProfile profile = sampleProfile(apps);
+        TvProvisioner.HomeState complete = new TvProvisioner.HomeState(
+                "com.custom.oem.home/.Main",
+                Arrays.asList("com.custom.oem.home/.Main", "com.rox.controller.tv/.HomeActivity"),
+                Collections.singletonList("com.custom.oem.home"));
+
+        assertTrue(TvProvisioner.mayDisable("com.xiaomi.mitv.advertise", complete, profile));
+        assertFalse(TvProvisioner.mayDisable("com.google.android.tvlauncher", complete, profile));
+        assertFalse(TvProvisioner.mayDisable("com.custom.oem.home", complete, profile));
+        assertFalse(TvProvisioner.mayDisable("com.rox.controller.tv", complete, profile));
+        // Absent or empty inventory fails closed even for non-HOME bloatware.
+        assertFalse(TvProvisioner.mayDisable("com.xiaomi.mitv.advertise", null, profile));
+        assertFalse(TvProvisioner.mayDisable("com.xiaomi.mitv.advertise",
+                new TvProvisioner.HomeState("", Collections.emptyList(), Collections.emptyList()), profile));
+    }
 }
