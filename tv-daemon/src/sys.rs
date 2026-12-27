@@ -1143,7 +1143,7 @@ mod tests {
         let start = Instant::now();
         let to = run_checked(
             "/bin/sh",
-            &["-c", "sleep 5"],
+            &["-c", "exec sleep 5"],
             Duration::from_millis(120),
             1024,
             &never,
@@ -1161,7 +1161,7 @@ mod tests {
         let start2 = Instant::now();
         let cc = run_checked(
             "/bin/sh",
-            &["-c", "sleep 5"],
+            &["-c", "exec sleep 5"],
             Duration::from_secs(5),
             1024,
             &|| cancel_flag.load(Ordering::Acquire),
