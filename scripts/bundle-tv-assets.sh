@@ -84,9 +84,15 @@ if [[ "$DO_BUILD" == "1" ]]; then
   echo "Building signed reproducible tv-launcher release APK..."
   (cd "$ROOT_DIR/tv-launcher" && ./gradlew assembleRelease -ProxSigning=signed -ProxReproducible=true --no-daemon)
 
-  echo "Building locked tv-daemon release binaries..."
-  (cd "$ROOT_DIR/tv-daemon" && cargo build --locked --release --target armv7-linux-androideabi)
-  (cd "$ROOT_DIR/tv-daemon" && cargo build --locked --release --target aarch64-linux-android)
+  echo "Building locked reproducible tv-daemon release binaries..."
+  (
+    cd "$ROOT_DIR/tv-daemon"
+    export CARGO_INCREMENTAL=0
+    unset CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER
+    export RUSTFLAGS="--remap-path-prefix=$ROOT_DIR=/rox -C link-arg=-Wl,--build-id=none"
+    cargo build --locked --release --target armv7-linux-androideabi
+    cargo build --locked --release --target aarch64-linux-android
+  )
 fi
 
 require_regular_file() {
