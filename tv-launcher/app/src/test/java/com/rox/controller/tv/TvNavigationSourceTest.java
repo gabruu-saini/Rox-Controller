@@ -64,11 +64,18 @@ public class TvNavigationSourceTest {
         assertTrue(read("HomeActivity.java").contains("FocusLinks.isBackKey"));
         assertTrue(read("StatusOverlay.java").contains("FLAG_NOT_FOCUSABLE"));
         assertTrue(read("StatusOverlay.java").contains("FLAG_NOT_TOUCHABLE"));
+        String dimmer = read("BrightnessDimmer.java");
+        assertTrue(dimmer.contains("FLAG_NOT_FOCUSABLE"));
+        assertTrue(dimmer.contains("FLAG_NOT_TOUCHABLE"));
+        assertTrue(dimmer.contains("FLAG_LAYOUT_IN_SCREEN"));
+        assertFalse("BrightnessDimmer must never request focus", dimmer.contains("requestFocus"));
+        assertTrue(read("SettingsTray.java").contains("new String[]{\"brightness\"}"));
+        assertTrue(read("SettingsTray.java").contains("makeBar(R.drawable.ic_brightness)"));
     }
 
     @Test public void noUnclassifiedDialogOrOverlayWindowTypes() throws IOException {
         Set<String> allowedDialogs = new HashSet<>(Collections.singletonList("QrPairDialog.java"));
-        Set<String> allowedOverlays = new HashSet<>(Arrays.asList("PairingPrompt.java", "StatusOverlay.java"));
+        Set<String> allowedOverlays = new HashSet<>(Arrays.asList("PairingPrompt.java", "StatusOverlay.java", "BrightnessDimmer.java"));
         try (Stream<Path> s = Files.list(srcDir())) {
             for (Path p : s.filter(f -> f.toString().endsWith(".java")).collect(Collectors.toList())) {
                 String name = p.getFileName().toString();

@@ -6,6 +6,7 @@ import org.junit.Test;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
 public class TvSettingsClientTest {
@@ -80,6 +81,29 @@ public class TvSettingsClientTest {
         assertFalse(snap.showSystemPower());
         assertTrue(snap.showApps());
         assertFalse(snap.showAppManagement());
+        assertFalse(snap.hasBrightnessApiV1());
+
+        JSONObject v1Caps = new JSONObject(caps.toString())
+                .put("hasBrightness", true)
+                .put("brightnessApi", 1);
+        JSONObject v1State = new JSONObject(stateNoInputs.toString())
+                .put("display", new JSONObject()
+                        .put("brightness", 153)
+                        .put("brightnessState", new JSONObject()
+                                .put("ok", true)
+                                .put("percent", 60)
+                                .put("value", 153)
+                                .put("dimAlpha", 76)
+                                .put("scope", "launcher")
+                                .put("hardware", "unavailable")
+                                .put("systemValue", JSONObject.NULL)
+                                .put("revision", 5)));
+        TvSettingsClient.SettingsSnapshot v1Snap = TvSettingsClient.fromResponses(
+                200, v1Caps, "", 200, v1State, "");
+        assertTrue(v1Snap.showBrightness());
+        assertTrue(v1Snap.hasBrightnessApiV1());
+        assertNotNull(v1Snap.brightnessState());
+        assertEquals(60, v1Snap.brightnessState().percent);
     }
 
     @Test

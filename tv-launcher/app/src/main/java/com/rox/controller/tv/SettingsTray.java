@@ -52,7 +52,7 @@ final class SettingsTray {
     private static final String[] STYLES = {"material3", "ios_glass"};
     private static final String[] MODES = {"system", "light", "dark"};
     private static final String[] FINISHES = {"frosted", "liquid"};
-    private static final String[] SOURCES = {"own", "mixed", "stock"};
+    private static final String[] SOURCES = {"own", "mixed", "stock", "rox"};
 
     final View scrim;
     final FrameLayout panel;
@@ -74,16 +74,47 @@ final class SettingsTray {
     private final List<Choice> choices = new ArrayList<>();
     private final List<String> cellKeys = new ArrayList<>();
 
-    /** focusable cells by row; the volume slider is a row of its own */
+    private static final class Bar {
+        final View row;
+        final View track;
+        final View fill;
+        final ImageView icon;
+        final TextView text;
+
+        Bar(View row, View track, View fill, ImageView icon, TextView text) {
+            this.row = row;
+            this.track = track;
+            this.fill = fill;
+            this.icon = icon;
+            this.text = text;
+        }
+
+        void update(float fraction, int iconRes, String label) {
+            float clamped = Math.max(0f, Math.min(1f, fraction));
+            int tw = track.getWidth();
+            if (tw > 0) {
+                FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) fill.getLayoutParams();
+                lp.width = Math.round(tw * clamped);
+                fill.setLayoutParams(lp);
+            }
+            icon.setImageResource(iconRes);
+            text.setText(label);
+        }
+    }
+
+    /** focusable cells by row; the volume and brightness sliders are rows of their own */
     private final List<View[]> rows = new ArrayList<>();
     private int row, col;
-    private View volumeRow, volumeFill, watchdogRow;
-    private ImageView volumeIcon, wifiCircle, btCircle;
-    private TextView volumeText, wifiSub, btSub, timerSub, historySub, watchdogSub;
+    private Bar volumeBar, brightnessBar;
+    private View watchdogRow;
+    private ImageView wifiCircle, btCircle;
+    private TextView brightnessHint, wifiSub, btSub, timerSub, historySub, watchdogSub;
     private String wifiText;
     private boolean wifiConnected;
     private boolean open;
+    private long lastBrightnessRepeatMs;
     private Runnable watchdogRefreshTask;
+    private final BrightnessEngine.Listener brightnessListener;
 
     SettingsTray(Context c, int W, int H, Host host) {
         this.c = c;
@@ -124,6 +155,13 @@ final class SettingsTray {
         content.setClipToPadding(false);
         content.setClipChildren(false);
         viewport.addView(content, new ScrollView.LayoutParams(-1, -2));
+        brightnessListener = snap -> {
+            final int gen = openGeneration;
+            panel.post(() -> {
+                if (!open || appearance || gen != openGeneration || brightnessBar == null || snap == null) return;
+                applyBrightnessSnapshot(snap);
+            });
+        };
     }
 
     private void showPage(boolean appearance, int targetRow, int targetCol) {
@@ -132,6 +170,9 @@ final class SettingsTray {
 
     private void showPage(boolean appearance, int targetRow, int targetCol, String targetKey) {
         this.appearance = appearance;
+        if (appearance) {
+            BrightnessEngine.get(c).removeListener(brightnessListener);
+        }
         focused = null;
         content.removeAllViews();
         rows.clear();
@@ -164,6 +205,7 @@ final class SettingsTray {
         FocusLinks.bind(rows, Math.max(0, Math.min(flat, total - 1)), open);
         focus();
         if (!appearance && open) {
+            BrightnessEngine.get(c).addListener(brightnessListener);
             refreshWatchdogAsync(false);
         }
     }
@@ -222,18 +264,28 @@ final class SettingsTray {
         addRow(content, dp(14), dp(54), half, gap, new String[]{"wifi", "bluetooth"}, wifi, bt);
         addRow(content, dp(8), dp(54), half, gap, new String[]{"inputs", "power"}, inputs, off);
 
-        volumeRow = slider();
-        volumeRow.setOnClickListener(v -> {
+        volumeBar = makeBar(R.drawable.ic_volume);
+        volumeBar.row.setOnClickListener(v -> {
             audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_TOGGLE_MUTE, 0);
             refreshVolume();
         });
-        addRow(content, dp(10), dp(44), inner, 0, new String[]{"volume"}, volumeRow);
+        addRow(content, dp(10), dp(44), inner, 0, new String[]{"volume"}, volumeBar.row);
+
+        brightnessBar = makeBar(R.drawable.ic_brightness);
+        brightnessBar.row.setOnClickListener(v -> onBrightnessCenter());
+        addRow(content, dp(8), dp(44), inner, 0, new String[]{"brightness"}, brightnessBar.row);
+
+        brightnessHint = Ui.text(c, 400, 12, theme.secondary);
+        brightnessHint.setFocusable(false);
+        brightnessHint.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        brightnessHint.setPadding(dp(14), dp(4), dp(14), 0);
+        content.addView(brightnessHint, new LinearLayout.LayoutParams(-1, -2));
 
         View display = cell(R.drawable.ic_image, "Appearance & wallpaper", sub, true);
         sub[0].setText("Style, slideshow and screensaver");
         appearanceRow = rows.size();
         display.setOnClickListener(v -> showPage(true, 0, 0));
-        addRow(content, dp(14), dp(54), inner, 0, new String[]{"appearance"}, display);
+        addRow(content, dp(12), dp(54), inner, 0, new String[]{"appearance"}, display);
 
         View receive = cell(R.drawable.ic_receive, "Receive Files (LocalSend)", null, true);
         receive.setOnClickListener(v -> {
@@ -414,28 +466,51 @@ final class SettingsTray {
         if (theme.glass) {
             addChoice("Glass finish", "glass_finish", FINISHES, new String[]{"Frosted", "Liquid"});
         }
-        addChoice("Wallpaper mode", "wallpaper_mode", SOURCES, new String[]{"Own", "Mixed", "Stock"});
+        addChoice("Wallpaper mode", "wallpaper_mode", SOURCES, new String[]{"Own", "Mixed", "Stock", "Rox Studio (Adaptive)"});
         addChoice("Screensaver", "screensaver_timeout_sec", TIMEOUTS, new String[]{"Off", "2 min", "5 min", "10 min", "15 min"});
         refreshChoices();
     }
 
     private void addChoice(String name, String key, Object[] values, String[] labels) {
+        boolean stacked = "wallpaper_mode".equals(key);
         LinearLayout cell = new LinearLayout(c);
-        cell.setGravity(Gravity.CENTER_VERTICAL);
-        cell.setPadding(dp(16), 0, dp(8), 0);
         cell.setTag((float) dp(16));
-        TextView label = Ui.text(c, 500, 16, theme.ink);
-        label.setText(name);
-        cell.addView(label, new LinearLayout.LayoutParams(0, -2, 1));
-        cell.addView(arrow(180), new LinearLayout.LayoutParams(dp(22), dp(22)));
-        TextView value = Ui.text(c, 600, 16, theme.ink);
-        value.setGravity(Gravity.CENTER);
-        cell.addView(value, new LinearLayout.LayoutParams(dp(100), -2));
-        cell.addView(arrow(0), new LinearLayout.LayoutParams(dp(22), dp(22)));
+        TextView value;
+        if (stacked) {
+            cell.setOrientation(LinearLayout.VERTICAL);
+            cell.setGravity(Gravity.CENTER_VERTICAL);
+            cell.setPadding(dp(16), dp(10), dp(16), dp(10));
+            TextView label = Ui.text(c, 500, 15, theme.ink);
+            label.setText(name);
+            cell.addView(label);
+            LinearLayout valRow = new LinearLayout(c);
+            valRow.setOrientation(LinearLayout.HORIZONTAL);
+            valRow.setGravity(Gravity.CENTER_VERTICAL);
+            valRow.addView(arrow(180), new LinearLayout.LayoutParams(dp(22), dp(22)));
+            value = Ui.text(c, 600, 15, theme.ink);
+            value.setGravity(Gravity.CENTER);
+            value.setSingleLine(false);
+            value.setMaxLines(2);
+            valRow.addView(value, new LinearLayout.LayoutParams(0, -2, 1f));
+            valRow.addView(arrow(0), new LinearLayout.LayoutParams(dp(22), dp(22)));
+            cell.addView(valRow, margins(-1, -2, dp(6), 0));
+        } else {
+            cell.setGravity(Gravity.CENTER_VERTICAL);
+            cell.setPadding(dp(16), 0, dp(8), 0);
+            TextView label = Ui.text(c, 500, 16, theme.ink);
+            label.setText(name);
+            cell.addView(label, new LinearLayout.LayoutParams(0, -2, 1));
+            cell.addView(arrow(180), new LinearLayout.LayoutParams(dp(22), dp(22)));
+            value = Ui.text(c, 600, 16, theme.ink);
+            value.setGravity(Gravity.CENTER);
+            cell.addView(value, new LinearLayout.LayoutParams(dp(100), -2));
+            cell.addView(arrow(0), new LinearLayout.LayoutParams(dp(22), dp(22)));
+        }
         Choice choice = new Choice(key, values, labels, value);
         cell.setOnClickListener(v -> choice.change(1));
         choices.add(choice);
-        addRow(content, dp(choices.size() == 1 ? 20 : 10), dp(58), panelW - 2 * pad, 0, new String[]{key}, cell);
+        int h = stacked ? dp(76) : dp(58);
+        addRow(content, dp(choices.size() == 1 ? 20 : 10), h, panelW - 2 * pad, 0, new String[]{key}, cell);
     }
 
     private ImageView arrow(int rotation) {
@@ -470,7 +545,12 @@ final class SettingsTray {
             for (int i = 0; i < labels.length; i++) {
                 if (values[i].equals(current)) index = i;
             }
-            value.setText(labels[index]);
+            if ("wallpaper_mode".equals(key) && "mixed".equals(current)
+                    && Wallpapers.userPhotos(c).isEmpty()) {
+                value.setText("Mixed · Rox Studio (Adaptive)");
+            } else {
+                value.setText(labels[index]);
+            }
         }
 
         void change(int direction) {
@@ -535,8 +615,10 @@ final class SettingsTray {
         open = true;
         openGeneration++;
         cancelWatchdogRefresh();
+        BrightnessEngine.get(c).setTrayOpen(true);
         scrim.animate().cancel();
         panel.animate().cancel();
+        updateScrimForDim(BrightnessEngine.get(c).snapshot());
         scrim.setVisibility(View.VISIBLE);
         panel.setVisibility(View.VISIBLE);
         showPage(position >= APPEARANCE_PAGE, (position % APPEARANCE_PAGE) / 2, position % 2, targetKey);
@@ -566,6 +648,8 @@ final class SettingsTray {
         openGeneration++;
         watchdogBusy = false;
         cancelWatchdogRefresh();
+        BrightnessEngine.get(c).removeListener(brightnessListener);
+        BrightnessEngine.get(c).setTrayOpen(false);
         try {
             c.unregisterReceiver(volumeReceiver);
         } catch (Exception ignored) {
@@ -624,8 +708,15 @@ final class SettingsTray {
                     if (!repeat) choices.get(row).change(dir);
                     return;
                 }
-                if (r[0] == volumeRow) {
+                if (volumeBar != null && r[0] == volumeBar.row) {
                     volume(dir);
+                    return;
+                }
+                if (brightnessBar != null && r[0] == brightnessBar.row) {
+                    long now = android.os.SystemClock.uptimeMillis();
+                    if (repeat && now - lastBrightnessRepeatMs < 80L) return;
+                    lastBrightnessRepeatMs = now;
+                    stepBrightness(dir * 5);
                     return;
                 }
                 if (r[0] == watchdogRow) {
@@ -665,6 +756,75 @@ final class SettingsTray {
         timerSub.setText(timerLabel(timerSeconds()));
         historySub.setText("Remove recently played titles");
         refreshVolume();
+        applyBrightnessSnapshot(BrightnessEngine.get(c).snapshot());
+    }
+
+    private void updateScrimForDim(BrightnessPolicy.Snapshot snap) {
+        if (scrim == null) return;
+        boolean dimmed = snap != null && snap.dimAlpha > 0;
+        scrim.setBackgroundColor(dimmed ? 0x00000000 : 0x57000000);
+    }
+
+    private void stepBrightness(int delta) {
+        BrightnessEngine engine = BrightnessEngine.get(c);
+        int next = BrightnessPolicy.clampPercent(engine.snapshot().percent + delta);
+        BrightnessPolicy.Result res = engine.setPercent(next, false);
+        if (res.snapshot != null) applyBrightnessSnapshot(res.snapshot);
+    }
+
+    private void onBrightnessCenter() {
+        BrightnessEngine engine = BrightnessEngine.get(c);
+        BrightnessPolicy.Snapshot snap = engine.snapshot();
+        boolean needsClear = snap.percent < 100
+                || snap.hardware == BrightnessPolicy.Hardware.PENDING
+                || snap.hardware == BrightnessPolicy.Hardware.UNCERTAIN;
+        if (needsClear) {
+            BrightnessPolicy.Result res = engine.reset(false);
+            if (res.snapshot != null) applyBrightnessSnapshot(res.snapshot);
+            return;
+        }
+        if (engine.canOfferOverlayGrant()) {
+            engine.requestOverlayGrant();
+            return;
+        }
+        if (!engine.hasOverlayPermission() && engine.wasOverlayGrantAttempted()) {
+            Intent perm = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    android.net.Uri.parse("package:" + c.getPackageName()));
+            try {
+                if (perm.resolveActivity(c.getPackageManager()) != null) {
+                    host.rememberTrayOrigin("brightness");
+                    close();
+                    host.launch(perm);
+                }
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private void applyBrightnessSnapshot(BrightnessPolicy.Snapshot snap) {
+        if (appearance || brightnessBar == null || snap == null) return;
+        updateScrimForDim(snap);
+        int p = snap.percent;
+        brightnessBar.update(p / 100f, R.drawable.ic_brightness, p + "%");
+        String scopeDesc = snap.scope == BrightnessPolicy.Scope.LAUNCHER ? ", Rox Home only"
+                : snap.scope == BrightnessPolicy.Scope.DEFERRED ? ", applies on Rox Home" : "";
+        brightnessBar.row.setContentDescription("TV brightness, " + p + " percent" + scopeDesc
+                + ", Left or Right to change, OK to reset");
+        if (brightnessHint != null) {
+            BrightnessEngine engine = BrightnessEngine.get(c);
+            String hint;
+            if (p < 100) {
+                hint = snap.scope == BrightnessPolicy.Scope.OVERLAY
+                        ? "Left/Right to change · OK to reset"
+                        : "Applies on Rox Home · OK to reset";
+            } else if (engine.canOfferOverlayGrant()) {
+                hint = "OK to enable dimming over apps";
+            } else if (!engine.hasOverlayPermission() && engine.wasOverlayGrantAttempted()) {
+                hint = "Overlay permission off · OK for settings";
+            } else {
+                hint = "Left/Right to change · OK to reset";
+            }
+            brightnessHint.setText(hint);
+        }
     }
 
     private final BroadcastReceiver volumeReceiver = new BroadcastReceiver() {
@@ -683,17 +843,13 @@ final class SettingsTray {
     }
 
     private void refreshVolume() {
-        if (appearance || volumeFill == null) return;
+        if (appearance || volumeBar == null) return;
         int max = Math.max(1, audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
         int now = audio.getStreamVolume(AudioManager.STREAM_MUSIC);
         boolean muted = audio.isStreamMute(AudioManager.STREAM_MUSIC) || now == 0;
         float f = muted ? 0f : now / (float) max;
-        int trackW = panelW - 2 * pad - dp(TRACK_LEFT_DP) - dp(TRACK_RIGHT_DP);
-        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) volumeFill.getLayoutParams();
-        lp.width = Math.round(trackW * f);
-        volumeFill.setLayoutParams(lp);
-        volumeIcon.setImageResource(muted ? R.drawable.ic_volume_off : R.drawable.ic_volume);
-        volumeText.setText(muted ? "Muted" : Math.round(f * 100) + "%");
+        volumeBar.update(f, muted ? R.drawable.ic_volume_off : R.drawable.ic_volume,
+                muted ? "Muted" : Math.round(f * 100) + "%");
     }
 
     // ---------------------------------------------------------------- look
@@ -716,8 +872,12 @@ final class SettingsTray {
             int y = viewport.getScrollY();
             if (row == 0) viewport.scrollTo(0, 0);
             else if (strip.getTop() < y + dp(10)) viewport.scrollTo(0, strip.getTop() - dp(10));
-            else if (strip.getBottom() > y + viewport.getHeight() - dp(10)) {
-                viewport.scrollTo(0, strip.getBottom() - viewport.getHeight() + dp(10));
+            else {
+                int extraBottom = (brightnessBar != null && next == brightnessBar.row && brightnessHint != null)
+                        ? brightnessHint.getHeight() + dp(4) : 0;
+                if (strip.getBottom() + extraBottom > y + viewport.getHeight() - dp(10)) {
+                    viewport.scrollTo(0, strip.getBottom() + extraBottom - viewport.getHeight() + dp(10));
+                }
             }
         });
     }
@@ -789,7 +949,7 @@ final class SettingsTray {
         return r;
     }
 
-    private View slider() {
+    private Bar makeBar(int initialIcon) {
         FrameLayout s = new FrameLayout(c);
         s.setTag((float) dp(22));
         // Keep the label and glyph off the moving fill so contrast never changes mid-step.
@@ -799,19 +959,27 @@ final class SettingsTray {
         bar.leftMargin = dp(TRACK_LEFT_DP);
         bar.rightMargin = dp(TRACK_RIGHT_DP);
         s.addView(track, bar);
-        volumeFill = new View(c);
-        volumeFill.setBackground(Ui.rounded(theme.accent, dp(4), 0, 0));
-        track.addView(volumeFill, new FrameLayout.LayoutParams(0, -1));
-        volumeIcon = new ImageView(c);
-        volumeIcon.setColorFilter(theme.ink);
+        View fill = new View(c);
+        fill.setBackground(Ui.rounded(theme.accent, dp(4), 0, 0));
+        track.addView(fill, new FrameLayout.LayoutParams(0, -1));
+        ImageView icon = new ImageView(c);
+        icon.setImageResource(initialIcon);
+        icon.setColorFilter(theme.ink);
         FrameLayout.LayoutParams ilp = new FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER_VERTICAL);
         ilp.leftMargin = dp(14);
-        s.addView(volumeIcon, ilp);
-        volumeText = Ui.text(c, 600, 14, theme.ink);
+        s.addView(icon, ilp);
+        TextView text = Ui.text(c, 600, 14, theme.ink);
         FrameLayout.LayoutParams vlp = new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER_VERTICAL | Gravity.END);
         vlp.rightMargin = dp(16);
-        s.addView(volumeText, vlp);
-        return s;
+        s.addView(text, vlp);
+        Bar holder = new Bar(s, track, fill, icon, text);
+        track.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            if (r - l != or - ol && open && !appearance) {
+                if (holder == volumeBar) refreshVolume();
+                else if (holder == brightnessBar) applyBrightnessSnapshot(BrightnessEngine.get(c).snapshot());
+            }
+        });
+        return holder;
     }
 
     private void addRow(LinearLayout parent, int top, int h, int cellW, int gap, String[] keys, View... cells) {

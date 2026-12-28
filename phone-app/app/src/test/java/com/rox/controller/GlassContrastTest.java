@@ -67,6 +67,16 @@ public class GlassContrastTest {
         aa(c.onSurface, worstLabel);
         aa(c.onPrimary, c.primary);
         aa(c.onPrimaryContainer, c.primaryContainer);
+        // Split pill icon, readout, and muted button contrast checks
+        for (int source : samples) {
+            int pillBg = c.glass ? RoxTheme.over(c.surfaceContainer, source) : c.surfaceContainer;
+            int iconBtnBg = RoxTheme.over(c.surfaceHigh, pillBg);
+            assertTrue(RoxTheme.contrast(c.onSurface, iconBtnBg) >= 4.5);
+            assertTrue(RoxTheme.contrast(c.onSurfaceVariant, pillBg) >= 4.5);
+            assertTrue(RoxTheme.contrast(c.primary, pillBg) >= 3.0);
+            int muteBg = RoxTheme.over(c.errorContainer, pillBg);
+            assertTrue(RoxTheme.contrast(c.error, muteBg) >= 3.0);
+        }
         System.out.printf(Locale.ROOT, "%s %s body %08X/%08X %.2f dock %08X/%08X %.2f label %08X/%08X %.2f%n",
                 c.glass ? finish : style, dark ? "dark" : "light", c.onSurface, worstText, body,
                 c.onIndicator, worstIcon, icon, c.onSurface, worstLabel, label);

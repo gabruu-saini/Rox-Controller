@@ -191,5 +191,45 @@ public class PhoneServerTest {
         assertFalse(PhoneServer.isOpenPath("/internal/watchdog-consent"));
         assertFalse(PhoneServer.isOpenPath("/internal/storage/destinations"));
         assertFalse(PhoneServer.isOpenPath("/internal/storage/save"));
+        assertFalse(PhoneServer.isOpenPath("/api/brightness"));
+        assertFalse(PhoneServer.isOpenPath("/internal/brightness"));
+        assertFalse(PhoneServer.isOpenPath("/internal/brightness/overlay"));
+    }
+
+    @Test
+    public void legacyBrightnessQueryValidationAndNoShellHelper() throws Exception {
+        Map<String, String> okQ = new HashMap<>();
+        okQ.put("key", "brightness");
+        okQ.put("value", "128");
+        Map<String, Integer> okC = new HashMap<>();
+        okC.put("key", 1);
+        okC.put("value", 1);
+        assertTrue(PhoneServer.isLegacyBrightnessQueryValid(true, okC, okQ));
+        assertFalse(PhoneServer.isLegacyBrightnessQueryValid(false, okC, okQ));
+
+        Map<String, Integer> dupC = new HashMap<>(okC);
+        dupC.put("value", 2);
+        assertFalse(PhoneServer.isLegacyBrightnessQueryValid(true, dupC, okQ));
+
+        Map<String, String> extraQ = new HashMap<>(okQ);
+        extraQ.put("extra", "1");
+        Map<String, Integer> extraC = new HashMap<>(okC);
+        extraC.put("extra", 1);
+        assertFalse(PhoneServer.isLegacyBrightnessQueryValid(true, extraC, extraQ));
+
+        Map<String, String> badVal = new HashMap<>(okQ);
+        badVal.put("value", "012");
+        assertFalse(PhoneServer.isLegacyBrightnessQueryValid(true, okC, badVal));
+
+        assertTrue(PhoneServer.describeBrightnessMessage(
+                new BrightnessPolicy.Snapshot(50, BrightnessPolicy.Scope.DEFERRED,
+                        BrightnessPolicy.Hardware.UNAVAILABLE, null, 1, 96)).contains("Applies on Rox Home"));
+
+        String src = new String(java.nio.file.Files.readAllBytes(
+                java.nio.file.Paths.get("src/main/java/com/rox/controller/tv/PhoneServer.java")),
+                java.nio.charset.StandardCharsets.UTF_8);
+        assertFalse("Old shell helper must be deleted", src.contains("brightnessWithFallback"));
+        assertFalse("No shell screen_brightness write", src.contains("settings put system screen_brightness"));
+        assertTrue(src.contains("\"roxStudio\", true"));
     }
 }

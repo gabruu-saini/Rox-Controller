@@ -19,16 +19,25 @@ public class WallpaperPlaylistTest {
         assertEquals(album, WallpaperPlaylist.build("own", album));
     }
 
-    @Test public void emptyOwnHasOneBuiltInFallback() {
-        assertEquals(Collections.singletonList(ALPINE),
+    @Test public void emptyOwnAndEmptyMixedFallBackToRox() {
+        assertEquals(Collections.singletonList(ROX),
                 WallpaperPlaylist.build("own", Collections.emptyList()));
+        assertEquals(Collections.singletonList(ROX),
+                WallpaperPlaylist.build("mixed", Collections.emptyList()));
     }
 
-    @Test public void stockIgnoresTheAlbumAndMixedFallsBackWhenEmpty() {
+    @Test public void stockIgnoresTheAlbumAndExplicitRoxOverridesAlbum() {
         List<WallpaperPlaylist.Scene> stock = Arrays.asList(ALPINE, DUNES, COAST);
         assertEquals(stock, WallpaperPlaylist.build("stock", album));
         assertEquals(stock, WallpaperPlaylist.build("stock", Collections.emptyList()));
-        assertEquals(stock, WallpaperPlaylist.build("mixed", Collections.emptyList()));
+        assertEquals(Collections.singletonList(ROX), WallpaperPlaylist.build("rox", album));
+        assertEquals(Collections.singletonList(ROX), WallpaperPlaylist.build("rox", Collections.emptyList()));
+        assertEquals(Arrays.asList(ALPINE, DUNES, COAST), Arrays.asList(WallpaperPlaylist.STOCK_SCENES));
+        // Explicit show switches only stock/rox to mixed, preserving own/mixed
+        assertEquals("mixed", WallpaperPlaylist.nextModeForExplicitShow("rox"));
+        assertEquals("mixed", WallpaperPlaylist.nextModeForExplicitShow("stock"));
+        assertEquals("own", WallpaperPlaylist.nextModeForExplicitShow("own"));
+        assertEquals("mixed", WallpaperPlaylist.nextModeForExplicitShow("mixed"));
     }
 
     @Test public void mixedAlternatesWithoutDroppingStockWhenTheAlbumIsShort() {

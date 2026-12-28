@@ -160,4 +160,65 @@ public class TvdClientTest {
         assertTrue(ur.uncertain);
         assertEquals("", uncertain.tvdVersion());
     }
+
+    @Test
+    public void brightnessV1StrictPingAndUncertainTransportHandling() {
+        TvdClient old = new TvdClient(8080, "sec", (m, p, b, s, port) ->
+                new TvdClient.HttpResp(200,
+                        "{\"ok\":true,\"daemon\":\"tvd\",\"shellOps\":true,\"brightnessV1\":\"true\"}"), 0);
+        old.setHybridActive(true);
+        assertFalse(old.hasBrightnessV1());
+        assertFalse(old.setBrightness(128).handled);
+        assertFalse(old.resetBrightness().handled);
+        assertFalse(old.grantBrightnessOverlay().handled);
+
+        TvdClient good = new TvdClient(8080, "sec", (m, p, b, s, port) -> {
+            assertEquals("sec", s);
+            if ("/internal/ping".equals(p)) {
+                return new TvdClient.HttpResp(200,
+                        "{\"ok\":true,\"daemon\":\"tvd\",\"version\":\"0.14.0\",\"shellOps\":true,\"brightnessV1\":true}");
+            }
+            if ("/internal/brightness".equals(p)) {
+                if ("{\"value\":128}".equals(b)) {
+                    return new TvdClient.HttpResp(200, "{\"ok\":true,\"value\":128,\"systemValue\":192,\"mode\":0}");
+                }
+                if ("{\"reset\":true}".equals(b)) {
+                    return new TvdClient.HttpResp(200, "{\"ok\":true,\"released\":true}");
+                }
+            }
+            if ("/internal/brightness/overlay".equals(p) && "{\"allow\":true}".equals(b)) {
+                return new TvdClient.HttpResp(200, "{\"ok\":true}");
+            }
+            return new TvdClient.HttpResp(400, "{\"ok\":false,\"error\":\"bad\"}");
+        }, 0);
+        good.setHybridActive(true);
+        assertTrue(good.hasBrightnessV1());
+        assertTrue(good.setBrightness(128).ok);
+        assertTrue(good.resetBrightness().ok);
+        assertTrue(good.grantBrightnessOverlay().ok);
+
+        // Wrong systemValue or mode must become uncertain
+        TvdClient badReply = new TvdClient(8080, "sec", (m, p, b, s, port) -> {
+            if ("/internal/ping".equals(p)) {
+                return new TvdClient.HttpResp(200, "{\"ok\":true,\"daemon\":\"tvd\",\"brightnessV1\":true}");
+            }
+            return new TvdClient.HttpResp(200, "{\"ok\":true,\"value\":128,\"systemValue\":50,\"mode\":1}");
+        }, 0);
+        badReply.setHybridActive(true);
+        TvdClient.Result br = badReply.setBrightness(128);
+        assertTrue(br.handled);
+        assertFalse(br.ok);
+        assertTrue(br.uncertain);
+
+        // IOException on mutating brightness RPC returns uncertain and marks down
+        TvdClient ioErr = new TvdClient(8080, "sec", (m, p, b, s, port) -> {
+            if ("/internal/ping".equals(p)) {
+                return new TvdClient.HttpResp(200, "{\"ok\":true,\"daemon\":\"tvd\",\"brightnessV1\":true}");
+            }
+            throw new IOException("timeout");
+        }, 60_000L);
+        ioErr.setHybridActive(true);
+        TvdClient.Result ir = ioErr.setBrightness(128);
+        assertTrue(ir.handled && ir.uncertain && !ir.ok);
+    }
 }

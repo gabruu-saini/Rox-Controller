@@ -40,23 +40,27 @@ final class TvDisplayControls {
         status.setPadding(0, UiKit.dp(activity, 12), 0, 0);
         status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         panel.addView(status);
-        display(null, "Loading TV settings…");
+        display(null, false, "Loading TV settings…");
         return panel;
     }
 
-    private void display(JSONObject config, String message) {
+    private void display(JSONObject config, boolean roxSupported, String message) {
         selectors.removeAllViews();
         boolean ready = TvDisplayConfig.supported(config);
         boolean enabled = ready && config.optBoolean("use_wallpaper", true);
-        AppearanceControls.addSelector(activity, selectors, "Wallpaper mode", TvDisplayConfig.Mode.values(),
-                enabled ? TvDisplayConfig.Mode.parse(config.opt(TvDisplayConfig.MODE)) : null,
-                mode -> mode.label, mode -> request(TvDisplayConfig.wallpaper(mode)));
+        TvDisplayConfig.Mode[] modes = TvDisplayConfig.supportedModes(roxSupported);
+        TvDisplayConfig.Mode selected = enabled ? TvDisplayConfig.Mode.parse(config.opt(TvDisplayConfig.MODE)) : null;
+        if (selected == TvDisplayConfig.Mode.ROX && !roxSupported) selected = TvDisplayConfig.Mode.MIXED;
+        AppearanceControls.addSelector(activity, selectors, "Wallpaper mode", modes,
+                selected, mode -> mode.label, mode -> request(TvDisplayConfig.wallpaper(mode)));
         AppearanceControls.addSelector(activity, selectors, "Inactivity screensaver", TvDisplayConfig.Timeout.values(),
                 ready ? TvDisplayConfig.Timeout.parse(config.opt(TvDisplayConfig.TIMEOUT)) : null,
                 TvDisplayConfig.Timeout::label, timeout -> request(TvDisplayConfig.timeout(timeout)));
         enableChoices(ready);
         status.setText(!ready ? message : !enabled ? "Select a mode to turn on TV wallpapers."
-                : "Own shows your photos. Stock shows built-in scenes. Mixed alternates both.");
+                : roxSupported
+                    ? "Own shows your photos. Stock shows built-in scenes. Mixed alternates both. Rox shows Rox Studio (Adaptive)."
+                    : "Own shows your photos. Stock shows built-in scenes. Mixed alternates both.");
     }
 
     private void enableChoices(boolean enabled) {
@@ -85,7 +89,8 @@ final class TvDisplayControls {
                 if (request != generation || !current(peer)) return;
                 boolean ok = response != null && response.isOk();
                 JSONObject config = ok ? response.json.optJSONObject("config") : null;
-                display(config, ok || (response != null && response.code == 404)
+                boolean roxSupported = ok && TvDisplayConfig.roxSupported(response.json);
+                display(config, roxSupported, ok || (response != null && response.code == 404)
                         ? "Update the TV launcher to use these settings."
                         : "TV unavailable. Refresh to reload its settings.");
             });
@@ -102,7 +107,8 @@ final class TvDisplayControls {
             TvApi.ApiResponse read = peer.getTvConfig();
             if (edit == null || !read.isOk() || !current(peer)) return read;
             try {
-                JSONObject next = TvDisplayConfig.merge(read.json.optJSONObject("config"), edit);
+                boolean roxSupported = TvDisplayConfig.roxSupported(read.json);
+                JSONObject next = TvDisplayConfig.merge(read.json.optJSONObject("config"), edit, roxSupported);
                 return next == null ? read : peer.postTvConfig(next);
             } catch (JSONException malformed) {
                 return null;

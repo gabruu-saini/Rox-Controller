@@ -4,25 +4,41 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
 
-/** Stock entries are procedural scenes, never files in the user's editable album. */
+/** Built-in scenes are procedural, never files in the user's editable album. */
 final class WallpaperPlaylist {
-    enum Scene { ALPINE, DUNES, COAST }
+    enum Scene { ALPINE, DUNES, COAST, ROX }
+
+    static final Scene[] STOCK_SCENES = {Scene.ALPINE, Scene.DUNES, Scene.COAST};
 
     static List<Object> build(String mode, List<File> photos) {
         List<Object> result = new ArrayList<>();
-        Scene[] scenes = Scene.values();
+        if ("rox".equals(mode)) {
+            result.add(Scene.ROX);
+            return result;
+        }
+        if ("stock".equals(mode)) {
+            for (Scene scene : STOCK_SCENES) result.add(scene);
+            return result;
+        }
         if ("own".equals(mode)) {
-            result.addAll(photos);
-            if (result.isEmpty()) result.add(Scene.ALPINE);
-        } else if ("stock".equals(mode) || photos.isEmpty()) {
-            for (Scene scene : scenes) result.add(scene);
+            if (photos != null && !photos.isEmpty()) result.addAll(photos);
+            else result.add(Scene.ROX);
+            return result;
+        }
+        // Mixed / default / unknown
+        if (photos == null || photos.isEmpty()) {
+            result.add(Scene.ROX);
         } else {
-            for (int i = 0; i < Math.max(photos.size(), scenes.length); i++) {
+            for (int i = 0; i < Math.max(photos.size(), STOCK_SCENES.length); i++) {
                 result.add(photos.get(i % photos.size()));
-                result.add(scenes[i % scenes.length]);
+                result.add(STOCK_SCENES[i % STOCK_SCENES.length]);
             }
         }
         return result;
+    }
+
+    static String nextModeForExplicitShow(String currentMode) {
+        return ("stock".equals(currentMode) || "rox".equals(currentMode)) ? "mixed" : currentMode;
     }
 
     private WallpaperPlaylist() {}

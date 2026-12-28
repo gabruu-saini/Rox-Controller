@@ -52,6 +52,8 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
     private int DOCK_COLS;
 
     private final Handler main = new Handler(Looper.getMainLooper());
+    private static final Handler ROX_RESULT_HANDLER = new Handler(Looper.getMainLooper());
+    private static final java.util.concurrent.Semaphore ROX_PERMIT = new java.util.concurrent.Semaphore(1);
     private final ExecutorService io = Executors.newSingleThreadExecutor();
     private SharedPreferences prefs;
 
@@ -59,12 +61,23 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
     private int W, H, side, bandTop, bandH, trayPad, dockCell, dockCardW, dockCardH, gridTop, rowH;
 
     private FrameLayout root, content;
+    private LinearLayout headerTitleBlock, countersRow;
     private TextView greeting, clock, date, dockTitle;
     private ImageView wifiIcon;
     private View band;
     TvTheme theme;
     private final InactivityTimer inactivity = new InactivityTimer();
     private boolean resumed;
+    private boolean configPendingReload;
+    private boolean pendingLayoutRox;
+    private boolean roxActiveBitmap;
+    private boolean roxHiddenForView;
+    private RoxStudioLayout.RenderKey lastRoxKey;
+    private Object lastNonRoxItem;
+    private final WallpaperSlot roxSlot = new WallpaperSlot(bmp -> {
+        if (bmp instanceof android.graphics.Bitmap b && !b.isRecycled()) b.recycle();
+    });
+    private float lastDensity;
     private int restoreTray = -1;
     private String restoreTrayKey;
     private String pendingOriginKey;
@@ -178,11 +191,26 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
     protected void onResume() {
         super.onResume();
         resumed = true;
+        BrightnessEngine.get(this).setHomeVisible(true);
         inactivity.resume(activeCfg.screensaverTimeoutSec, android.os.SystemClock.uptimeMillis());
         armIdle();
         io.execute(() -> RuntimeConfig.importFromStagingIfPresent(getApplicationContext()));
         updateClock();
         updateWifi();
+        if (configPendingReload) {
+            configPendingReload = false;
+            onConfigChanged(RuntimeConfig.load(this));
+        }
+        String pendingPhotoId = Wallpapers.consumePendingPhotoId(this);
+        if (pendingPhotoId != null) {
+            java.io.File pendingFile = Wallpapers.photo(this, pendingPhotoId);
+            if (pendingFile != null) onWallpapersChanged(pendingFile);
+        }
+        if (wpViews[0] != null && !wallpapers.isEmpty()
+                && wallpapers.get(Math.floorMod(wpIdx, wallpapers.size())) == WallpaperPlaylist.Scene.ROX
+                && !roxActiveBitmap && !roxHiddenForView) {
+            scheduleRoxAfterLayout();
+        }
         if (inputs.isOpen()) inputs.close();
         tray.close();
         if (restoreTray >= 0 || (restoreTrayKey != null && !restoreTrayKey.isEmpty())) {
@@ -208,6 +236,7 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
 
     @Override
     protected void onPause() {
+        BrightnessEngine.get(this).setHomeVisible(false);
         stopIdle();
         main.removeCallbacks(shelfSettle);
         // nothing ticks (and no wallpaper is decoded) while an app is in front
@@ -226,7 +255,45 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
 
     @Override public void onConfigurationChanged(android.content.res.Configuration config) {
         super.onConfigurationChanged(config);
-        if (theme.dark != TvTheme.from(this, activeCfg).dark) recreate();
+        android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+        boolean metricsChanged = dm.widthPixels != W || dm.heightPixels != H
+                || Math.abs(dm.density - lastDensity) > 0.01f;
+        if (theme.dark != TvTheme.from(this, activeCfg).dark || metricsChanged) {
+            recreate();
+        }
+    }
+
+    @Override public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level == TRIM_MEMORY_UI_HIDDEN
+                || level == TRIM_MEMORY_RUNNING_LOW
+                || level == TRIM_MEMORY_RUNNING_CRITICAL
+                || level == TRIM_MEMORY_BACKGROUND
+                || level == TRIM_MEMORY_MODERATE
+                || level == TRIM_MEMORY_COMPLETE) {
+            releaseTransientWallpaperMemory();
+        }
+    }
+
+    @Override public void onLowMemory() {
+        super.onLowMemory();
+        releaseTransientWallpaperMemory();
+    }
+
+    private void releaseTransientWallpaperMemory() {
+        main.removeCallbacks(nextWallpaper);
+        main.removeCallbacks(shelfSettle);
+        hideShelf(0);
+        shelfCache.clear();
+        clearRoxSlot();
+        if (wpViews[0] != null) {
+            wpViews[0].animate().cancel();
+            wpViews[1].animate().cancel();
+            wpViews[0].setImageDrawable(null);
+            wpViews[1].setImageDrawable(null);
+        }
+        wallBlur = null;
+        if (theme != null) theme.setSample(null);
     }
 
     @Override protected void onStop() {
@@ -274,6 +341,7 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
             tray.close();
             if (inputs.isOpen()) inputs.close();
             updateClock();
+            if (roxActiveBitmap) setRoxVisibility(false);
             ambient.setAlpha(0);
             ambient.setVisibility(View.VISIBLE);
             ambient.animate().alpha(1).setDuration(550).start();
@@ -283,6 +351,7 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
             ambient.animate().cancel();
             ambient.setVisibility(View.GONE);
             content.setAlpha(1);
+            if (zone != Zone.GRID && isRoxSelected()) setRoxVisibility(true);
             applyFocus(false);
         }
     }
@@ -325,6 +394,8 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
         clearPendingOrigin();
         if (qrDialog != null) { qrDialog.dismiss(); qrDialog = null; }
         tray.close();
+        clearRoxSlot();
+        BrightnessEngine.get(this).detachHome(root);
         main.removeCallbacksAndMessages(null);
         RuntimeConfig.removeListener(this);
         main.removeCallbacks(shelfSettle);
@@ -340,6 +411,10 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
     @Override
     public void onConfigChanged(RuntimeConfig.Config cfg) {
         if (cfg == null || cfg.equals(activeCfg)) return;
+        if (!resumed) {
+            configPendingReload = true;
+            return;
+        }
         RuntimeConfig.Config prev = activeCfg;
         boolean needsRecreate = prev == null
                 || cfg.columns != prev.columns
@@ -363,9 +438,19 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
             armIdle();
         }
         if (!cfg.wallpaperMode.equals(prev.wallpaperMode)) {
+            if (prev.wallpaperMode != null && !"rox".equals(prev.wallpaperMode) && !wallpapers.isEmpty()) {
+                Object cur = wallpapers.get(Math.floorMod(wpIdx, wallpapers.size()));
+                if (cur != WallpaperPlaylist.Scene.ROX) lastNonRoxItem = cur;
+            }
             findWallpapers();
-            wpIdx = -1;
-            nextWallpaper.run();
+            int restoreIdx = lastNonRoxItem != null ? wallpapers.indexOf(lastNonRoxItem) : -1;
+            if (restoreIdx >= 0 && !"rox".equals(cfg.wallpaperMode)) {
+                wpIdx = restoreIdx;
+                requestWallpaper(true);
+            } else {
+                wpIdx = 0;
+                requestWallpaper(false);
+            }
         }
         updateClock();
         if (!cfg.dockPackages.equals(prev.dockPackages) || !cfg.hiddenPackages.equals(prev.hiddenPackages)) loadApps();
@@ -437,6 +522,7 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
     private void buildUi() {
         W = getResources().getDisplayMetrics().widthPixels;
         H = getResources().getDisplayMetrics().heightPixels;
+        lastDensity = getResources().getDisplayMetrics().density;
         side = dp(48);
         // cells shrink to fit DOCK_COLS / COLS per row; cards keep the 16:9 TV banner shape
         int gap = dp(24);
@@ -466,7 +552,11 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
                 root.addView(wpViews[i], new FrameLayout.LayoutParams(-1, -1));
             }
             wpIdx = Math.floorMod(prefs.getInt("wallpaper", 0), wallpapers.size());
-            requestWallpaper(false);
+            if (wallpapers.get(wpIdx) == WallpaperPlaylist.Scene.ROX) {
+                pendingLayoutRox = true;
+            } else {
+                requestWallpaper(false);
+            }
             for (int i = 0; i < 2; i++) {
                 shelfViews[i] = new ImageView(this);
                 shelfViews[i].setScaleType(ImageView.ScaleType.CENTER_CROP);
@@ -494,6 +584,7 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
 
         // large greeting title, then clock and date as a quiet "tab" row under it
         LinearLayout tl = new LinearLayout(this);
+        headerTitleBlock = tl;
         tl.setOrientation(LinearLayout.VERTICAL);
         greeting = Ui.text(this, 500, 40, theme.ink);
         greeting.setLetterSpacing(-0.015f);
@@ -539,6 +630,7 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
         socialIds[2] = getString(R.string.facebook_page).trim();
         int[] logos = {R.drawable.ic_youtube, R.drawable.ic_instagram, R.drawable.ic_facebook};
         LinearLayout counters = new LinearLayout(this);
+        countersRow = counters;
         counters.setOrientation(LinearLayout.HORIZONTAL);
         counters.setGravity(Gravity.CENTER_VERTICAL | Gravity.END);
         for (int i = 0; i < 3; i++) {
@@ -600,6 +692,7 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
         content.addView(gridAdapter, at(gridCell * COLS, rowH, side - (gridCell - gridCardW) / 2, gridTop));
 
 
+        BrightnessEngine.get(this).attachHome(root, root.getChildCount());
         inputs = new InputsMenu(this);
         root.addView(inputs.panel);
         tray = new SettingsTray(this, W, H, trayHost);
@@ -618,6 +711,66 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
         ambient.addView(ambientDate);
         ambient.setVisibility(View.GONE);
         root.addView(ambient, new FrameLayout.LayoutParams(-1, -1));
+        if (pendingLayoutRox) {
+            scheduleRoxAfterLayout();
+        }
+    }
+
+    private boolean isRoxSelected() {
+        return !wallpapers.isEmpty()
+                && wallpapers.get(Math.floorMod(wpIdx, wallpapers.size())) == WallpaperPlaylist.Scene.ROX;
+    }
+
+    private int measuredHeaderBottom() {
+        int b = 0;
+        if (headerTitleBlock != null) b = Math.max(b, headerTitleBlock.getBottom());
+        if (pillRow != null) b = Math.max(b, pillRow.getBottom());
+        if (countersRow != null && countersRow.getVisibility() == View.VISIBLE && hasSocial) {
+            b = Math.max(b, countersRow.getBottom());
+        }
+        return b;
+    }
+
+    private void scheduleRoxAfterLayout() {
+        if (wpViews[0] == null || isDestroyed()) return;
+        pendingLayoutRox = false;
+        content.post(() -> {
+            if (isDestroyed() || !isRoxSelected()) return;
+            if (measuredHeaderBottom() <= 0) {
+                content.post(() -> {
+                    if (!isDestroyed() && isRoxSelected()) requestWallpaper(false);
+                });
+            } else {
+                requestWallpaper(false);
+            }
+        });
+    }
+
+    private void clearRoxSlot() {
+        roxActiveBitmap = false;
+        lastRoxKey = null;
+        roxSlot.detach(() -> {
+            if (wpViews[0] != null) {
+                wpViews[0].animate().cancel();
+                wpViews[0].setImageDrawable(null);
+            }
+            if (wpViews[1] != null) {
+                wpViews[1].animate().cancel();
+                wpViews[1].setImageDrawable(null);
+                wpViews[1].setAlpha(0f);
+            }
+            wallBlur = null;
+            if (shelfPkg == null && theme != null) theme.setSample(null);
+        });
+    }
+
+    private void setRoxVisibility(boolean show) {
+        if (!roxActiveBitmap || wpViews[0] == null) return;
+        roxHiddenForView = !show;
+        wpViews[0].setVisibility(show ? View.VISIBLE : View.INVISIBLE);
+        if (shelfPkg == null && theme != null) {
+            theme.setSample(show && theme.glass ? wallBlur : null);
+        }
     }
 
     private FrameLayout.LayoutParams at(int w, int h, int x, int y) {
@@ -791,12 +944,22 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
     /** The phone page added, replaced, deleted or asked to show a photo: update the rotation now. */
     @Override
     public void onWallpapersChanged(java.io.File added) {
-        if (wpViews[0] == null || "stock".equals(activeCfg.wallpaperMode)) return;
-        Object current = wallpapers.isEmpty() || wpIdx < 0 ? null : wallpapers.get(wpIdx);
+        if (wpViews[0] == null) return;
+        String pendingId = Wallpapers.consumePendingPhotoId(this);
+        java.io.File explicit = pendingId != null ? Wallpapers.photo(this, pendingId) : null;
+        if (explicit != null) added = explicit;
+        // Ignore passive additions while explicitly on Rox or Stock.
+        if (explicit == null && ("stock".equals(activeCfg.wallpaperMode) || "rox".equals(activeCfg.wallpaperMode))) {
+            return;
+        }
+        Object current = wallpapers.isEmpty() || wpIdx < 0 ? null : wallpapers.get(Math.floorMod(wpIdx, wallpapers.size()));
         findWallpapers();
         int index = wallpapers.indexOf(added != null ? added : current);
         wpIdx = index >= 0 ? index : Math.floorMod(wpIdx, wallpapers.size());
-        if (index < 0 || added != null) requestWallpaper(true);
+        if (index < 0 || added != null) {
+            if (isRoxSelected()) scheduleRoxAfterLayout();
+            else requestWallpaper(true);
+        }
         scheduleWallpaper();
     }
 
@@ -847,14 +1010,107 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
     /** Fades the next wallpaper in over the current one, then frees the old bitmap. */
     private final Runnable nextWallpaper = () -> {
         if (!resumed || wpViews[0] == null || wallpapers.isEmpty()) return;
+        if (wallpapers.size() == 1 && wallpapers.get(0) == WallpaperPlaylist.Scene.ROX) {
+            android.widget.Toast.makeText(this, "Single scene · Rox Studio (Adaptive)",
+                    android.widget.Toast.LENGTH_SHORT).show();
+            return;
+        }
         wpIdx = (wpIdx + 1) % wallpapers.size();
         requestWallpaper(true);
     };
 
     private void requestWallpaper(boolean fade) {
+        if (wpViews[0] == null || wallpapers.isEmpty()) return;
         int request = ++wallpaperRequest;
         prefs.edit().putInt("wallpaper", wpIdx).apply();
-        Object src = wallpapers.get(wpIdx);
+        Object src = wallpapers.get(Math.floorMod(wpIdx, wallpapers.size()));
+        boolean isRox = src == WallpaperPlaylist.Scene.ROX;
+
+        if (isRox) {
+            int hb = measuredHeaderBottom();
+            if (hb <= 0) {
+                pendingLayoutRox = true;
+                scheduleRoxAfterLayout();
+                return;
+            }
+            RoxStudioLayout.RenderKey key = new RoxStudioLayout.RenderKey(
+                    theme.glass, theme.liquid, theme.dark, W, H,
+                    hb, bandTop, side, activeCfg.showRecentlyWatched);
+            if (roxActiveBitmap && roxSlot.state() == WallpaperSlot.State.PUBLISHED
+                    && key.equals(lastRoxKey) && wpViews[0].getDrawable() != null) {
+                setRoxVisibility(zone != Zone.GRID && ambient.getVisibility() != View.VISIBLE);
+                scheduleWallpaper();
+                return;
+            }
+            // Exclusive non-crossfading swap before allocating replacement.
+            clearRoxSlot();
+            lastRoxKey = key;
+            final long gen = roxSlot.beginRender(this, key);
+            final java.lang.ref.WeakReference<HomeActivity> selfRef = new java.lang.ref.WeakReference<>(this);
+            final float density = lastDensity;
+            try {
+                io.execute(() -> {
+                    try {
+                        ROX_PERMIT.acquire();
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                    android.graphics.Bitmap rendered = null;
+                    try {
+                        rendered = RoxStudio.render(key, density);
+                        if (rendered != null) rendered.prepareToDraw();
+                    } catch (Throwable ignored) {
+                        if (rendered != null && !rendered.isRecycled()) rendered.recycle();
+                        rendered = null;
+                    }
+                    final android.graphics.Bitmap result = rendered;
+                    boolean posted = ROX_RESULT_HANDLER.post(() -> {
+                        try {
+                            HomeActivity act = selfRef.get();
+                            boolean alive = act != null && !act.isDestroyed() && !act.isFinishing();
+                            boolean matches = alive && request == act.wallpaperRequest && act.isRoxSelected()
+                                    && act.wpViews[0] != null && act.wpViews[1] != null;
+                            boolean valid = result != null && !result.isRecycled();
+                            if (!alive) {
+                                if (valid) result.recycle();
+                                return;
+                            }
+                            if (act.roxSlot.acceptRender(gen, act, result, alive, matches, valid)) {
+                                act.roxActiveBitmap = true;
+                                act.wallBlur = result;
+                                act.wpViews[0].setImageBitmap(result);
+                                act.wpViews[0].setAlpha(1f);
+                                act.wpViews[1].setImageDrawable(null);
+                                act.wpViews[1].setAlpha(0f);
+                                boolean show = act.zone != Zone.GRID && act.ambient.getVisibility() != View.VISIBLE;
+                                act.roxHiddenForView = !show;
+                                act.wpViews[0].setVisibility(show ? View.VISIBLE : View.INVISIBLE);
+                                if (act.shelfPkg == null) {
+                                    act.theme.setSample(show && act.theme.glass ? result : null);
+                                }
+                                act.scheduleWallpaper();
+                            }
+                        } finally {
+                            ROX_PERMIT.release();
+                        }
+                    });
+                    if (!posted) {
+                        if (result != null && !result.isRecycled()) result.recycle();
+                        ROX_PERMIT.release();
+                    }
+                });
+            } catch (java.util.concurrent.RejectedExecutionException ignored) {
+                roxSlot.resetEmpty();
+            }
+            return;
+        }
+
+        // Switching away from Rox must also clear exclusively with no crossfade.
+        boolean wasRox = roxActiveBitmap;
+        if (wasRox) {
+            clearRoxSlot();
+        }
         io.execute(() -> {
             android.graphics.Bitmap bmp = loadWallpaper(src);
             if (bmp == null) bmp = StockScenes.render(WallpaperPlaylist.Scene.ALPINE, theme.dark);
@@ -865,7 +1121,8 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
                 if (request != wallpaperRequest || isDestroyed()) return;
                 wallBlur = sample;
                 if (shelfPkg == null) theme.setSample(sample);
-                if (fade && resumed) crossfade(wpViews[0], wpViews[1], image, 1600, true);
+                wpViews[0].setVisibility(View.VISIBLE);
+                if (fade && resumed && !wasRox) crossfade(wpViews[0], wpViews[1], image, 1600, true);
                 else {
                     wpViews[0].setImageBitmap(image);
                     wpViews[0].setAlpha(1f);
@@ -1215,12 +1472,23 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
         if (zone == Zone.GRID) {
             int row = gridIdx / COLS;
             shift = gridTop - dp(78) + Math.max(0, row - 1) * rowH;
+            if (roxActiveBitmap) setRoxVisibility(false);
         }
         if (animate) content.animate().translationY(-shift).setDuration(380)
                 .setInterpolator(new DecelerateInterpolator(2f))
                 .setUpdateListener(a -> band.invalidate())   // the frost samples what's behind it
+                .withEndAction(() -> {
+                    if (zone != Zone.GRID && roxActiveBitmap && ambient.getVisibility() != View.VISIBLE) {
+                        setRoxVisibility(true);
+                    }
+                })
                 .start();
-        else content.setTranslationY(-shift);
+        else {
+            content.setTranslationY(-shift);
+            if (zone != Zone.GRID && roxActiveBitmap && ambient.getVisibility() != View.VISIBLE) {
+                setRoxVisibility(true);
+            }
+        }
         band.invalidate();
 
         // Top Shelf: only while you're moving along the dock (Home always opens on the photos)
@@ -1359,7 +1627,7 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
             if (ms == 0) v.setAlpha(0f);
             else v.animate().alpha(0f).setDuration(ms).start();
         }
-        theme.setSample(wallBlur);
+        theme.setSample(roxHiddenForView && roxActiveBitmap ? null : wallBlur);
     }
 
     private final Runnable shelfIdle = () -> hideShelf(900);

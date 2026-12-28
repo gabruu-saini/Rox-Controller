@@ -9,7 +9,7 @@ final class TvDisplayConfig {
     static final String TIMEOUT = "screensaver_timeout_sec";
 
     enum Mode {
-        OWN("own", "Own"), MIXED("mixed", "Mixed"), STOCK("stock", "Stock");
+        OWN("own", "Own"), MIXED("mixed", "Mixed"), STOCK("stock", "Stock"), ROX("rox", "Rox");
 
         final String value, label;
         Mode(String value, String label) {
@@ -62,10 +62,27 @@ final class TvDisplayConfig {
                 && config.has(GlassFinish.KEY) && config.has(MODE) && config.has(TIMEOUT);
     }
 
+    static boolean roxSupported(JSONObject configResponse) {
+        return configResponse != null && Boolean.TRUE.equals(configResponse.opt("roxStudio"));
+    }
+
+    static Mode[] supportedModes(boolean roxStudio) {
+        return roxStudio
+                ? Mode.values()
+                : new Mode[]{Mode.OWN, Mode.MIXED, Mode.STOCK};
+    }
+
     static JSONObject merge(JSONObject current, Edit edit) throws JSONException {
+        return merge(current, edit, true);
+    }
+
+    static JSONObject merge(JSONObject current, Edit edit, boolean roxStudio) throws JSONException {
         if (!supported(current)) return null;
         JSONObject copy = new JSONObject(current.toString());
         edit.apply(copy);
+        if (!roxStudio && Mode.ROX.value.equals(copy.opt(MODE))) {
+            return null;
+        }
         return copy;
     }
 

@@ -27,6 +27,12 @@ final class TvOptics {
         lens = liquid && Build.VERSION.SDK_INT >= 33;
     }
 
+    void clearSource() {
+        recorded = null;
+        dst.setEmpty();
+        node.discardDisplayList();
+    }
+
     void draw(Canvas output, Bitmap sample, Rect bounds, float radius, float scale, float x, float y) {
         int w = bounds.width(), h = bounds.height();
         if (w != node.getWidth() || h != node.getHeight()) {

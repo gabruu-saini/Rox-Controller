@@ -625,7 +625,6 @@ pub fn is_allowed_setting(ns: &str, key: &str) -> bool {
         "system" => matches!(
             key,
             "sound_effects_enabled"
-                | "screen_brightness"
                 | "screen_off_timeout"
                 | "font_scale"
                 | "time_12_24"
@@ -821,7 +820,10 @@ fn run_cmd_with_timeout_capped(
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => {
+            Ok(Some(st)) => {
+                if !st.success() {
+                    return Err("exit");
+                }
                 let mut buf = Vec::new();
                 if let Some(stdout) = child.stdout.take() {
                     let _ = stdout.take(max_bytes as u64).read_to_end(&mut buf);
@@ -1053,6 +1055,10 @@ mod tests {
         fast.args(["-c", "echo hello"]);
         let ok = run_cmd_with_timeout(fast, Duration::from_secs(2));
         assert_eq!(ok.unwrap().trim(), "hello");
+
+        let mut fail = Command::new("sh");
+        fail.args(["-c", "echo nope; exit 7"]);
+        assert_eq!(run_cmd_with_timeout(fail, Duration::from_secs(2)), Err("exit"));
     }
 
     #[test]
@@ -1083,8 +1089,12 @@ mod tests {
         assert!(settings_cmd_args("delete", "global", "private_dns_specifier", "").is_ok());
         assert_eq!(settings_cmd_args("put", "global", "adb_enabled", "0").unwrap_err().0, 403);
         assert_eq!(settings_cmd_args("put", "unknown", "font_scale", "1.0").unwrap_err().0, 403);
-        assert_eq!(settings_cmd_args("put", "system", "screen_brightness", "128\nrm").unwrap_err().0, 400);
-        assert_eq!(settings_cmd_args("drop", "system", "screen_brightness", "128").unwrap_err().0, 400);
+        assert_eq!(settings_cmd_args("put", "system", "screen_brightness", "128").unwrap_err().0, 403);
+        assert_eq!(settings_cmd_args("delete", "system", "screen_brightness", "").unwrap_err().0, 403);
+        assert_eq!(settings_cmd_args("put", "system", "screen_brightness_mode", "0").unwrap_err().0, 403);
+        assert_eq!(settings_cmd_args("delete", "system", "screen_brightness_mode", "").unwrap_err().0, 403);
+        assert_eq!(settings_cmd_args("put", "system", "sound_effects_enabled", "1\nrm").unwrap_err().0, 400);
+        assert_eq!(settings_cmd_args("drop", "system", "sound_effects_enabled", "1").unwrap_err().0, 400);
 
         assert_eq!(power_cmd_args("sleep"), Some(("input", &["keyevent", "KEYCODE_SLEEP"][..])));
         assert_eq!(power_cmd_args("wake"), Some(("input", &["keyevent", "KEYCODE_WAKEUP"][..])));

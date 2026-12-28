@@ -82,20 +82,27 @@ final class TvdClient {
         final boolean shellOps;
         final boolean homeWatchdog;
         final boolean storageSave;
+        final boolean brightnessV1;
         final boolean validDaemon;
 
         PingInfo(int status, boolean reachable, String version, boolean shellOps) {
-            this(status, reachable, version, shellOps, false, false, false);
+            this(status, reachable, version, shellOps, false, false, false, false);
         }
 
         PingInfo(int status, boolean reachable, String version, boolean shellOps,
                  boolean homeWatchdog, boolean storageSave, boolean validDaemon) {
+            this(status, reachable, version, shellOps, homeWatchdog, storageSave, false, validDaemon);
+        }
+
+        PingInfo(int status, boolean reachable, String version, boolean shellOps,
+                 boolean homeWatchdog, boolean storageSave, boolean brightnessV1, boolean validDaemon) {
             this.status = status;
             this.reachable = reachable;
             this.version = version == null ? "" : version;
             this.shellOps = shellOps;
             this.homeWatchdog = homeWatchdog;
             this.storageSave = storageSave;
+            this.brightnessV1 = brightnessV1;
             this.validDaemon = validDaemon;
         }
     }
@@ -160,6 +167,7 @@ final class TvdClient {
             boolean shellOps = false;
             boolean homeWatchdog = false;
             boolean storageSave = false;
+            boolean brightnessV1 = false;
             boolean validDaemon = false;
             if (resp.code == 200) {
                 try {
@@ -172,12 +180,13 @@ final class TvdClient {
                     if (validDaemon) {
                         homeWatchdog = o.opt("homeWatchdog") instanceof Boolean hw && hw;
                         storageSave = o.opt("storageSave") instanceof Boolean ss && ss;
+                        brightnessV1 = o.opt("brightnessV1") instanceof Boolean bv && bv;
                     }
                 } catch (Exception ignored) {
                 }
             }
             PingInfo info = new PingInfo(resp.code, resp.code == 200, ver, shellOps,
-                    homeWatchdog, storageSave, validDaemon);
+                    homeWatchdog, storageSave, brightnessV1, validDaemon);
             lastPing = info;
             lastProbeAtMs = now;
             return info;
@@ -261,6 +270,84 @@ final class TvdClient {
             return postJson("/internal/dumpsys", new JSONObject().put("target", target).toString());
         } catch (Exception e) {
             return Result.unhandled();
+        }
+    }
+
+    boolean hasBrightnessV1() {
+        if (!hybridActive || secret.isEmpty()) return false;
+        PingInfo p = probe(false);
+        return p.reachable && p.validDaemon && p.brightnessV1;
+    }
+
+    Result setBrightness(int valueByte) {
+        if (!hasBrightnessV1()) return Result.unhandled();
+        int v = BrightnessPolicy.clampByte(valueByte);
+        Result res = callBrightnessBounded("/internal/brightness", "{\"value\":" + v + "}");
+        if (!res.ok || res.uncertain) return res;
+        try {
+            JSONObject o = new JSONObject(res.body);
+            Object okRaw = o.opt("ok");
+            Object valObj = o.opt("value");
+            Object sysObj = o.opt("systemValue");
+            Object modeObj = o.opt("mode");
+            if (!Boolean.TRUE.equals(okRaw)
+                    || !(valObj instanceof Integer || valObj instanceof Long)
+                    || !(sysObj instanceof Integer || sysObj instanceof Long)
+                    || !(modeObj instanceof Integer || modeObj instanceof Long)) {
+                return Result.uncertain();
+            }
+            int rv = ((Number) valObj).intValue();
+            int sys = ((Number) sysObj).intValue();
+            int mode = ((Number) modeObj).intValue();
+            if (rv != v || !BrightnessPolicy.isValidHardwareResponse(v, mode, sys)) {
+                return Result.uncertain();
+            }
+            return res;
+        } catch (Exception ignored) {
+            return Result.uncertain();
+        }
+    }
+
+    Result resetBrightness() {
+        if (!hasBrightnessV1()) return Result.unhandled();
+        Result res = callBrightnessBounded("/internal/brightness", "{\"reset\":true}");
+        if (!res.ok || res.uncertain) return res;
+        try {
+            JSONObject o = new JSONObject(res.body);
+            if (!Boolean.TRUE.equals(o.opt("ok")) || !Boolean.TRUE.equals(o.opt("released"))) {
+                return Result.uncertain();
+            }
+            return res;
+        } catch (Exception ignored) {
+            return Result.uncertain();
+        }
+    }
+
+    Result grantBrightnessOverlay() {
+        if (!hasBrightnessV1()) return Result.unhandled();
+        Result res = callBrightnessBounded("/internal/brightness/overlay", "{\"allow\":true}");
+        if (!res.ok || res.uncertain) return res;
+        try {
+            JSONObject o = new JSONObject(res.body);
+            if (!Boolean.TRUE.equals(o.opt("ok"))) return Result.uncertain();
+            return res;
+        } catch (Exception ignored) {
+            return Result.uncertain();
+        }
+    }
+
+    private Result callBrightnessBounded(String path, String jsonBody) {
+        try {
+            HttpResp resp = transport.call("POST", path, jsonBody, secret, port);
+            if (resp.uncertain) {
+                markDown();
+                return Result.uncertain();
+            }
+            if (resp.code == 404) return Result.unhandled();
+            return new Result(true, resp.code == 200, resp.code, resp.body);
+        } catch (IOException e) {
+            markDown();
+            return Result.uncertain();
         }
     }
 
@@ -382,7 +469,8 @@ final class TvdClient {
             os.flush();
 
             return readBoundedHttpResp(s.getInputStream(),
-                    path.startsWith("/internal/watchdog") ? 4096 : 256 * 1024);
+                    (path.startsWith("/internal/watchdog") || path.startsWith("/internal/brightness"))
+                            ? 4096 : 256 * 1024);
         }
     }
 

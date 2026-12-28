@@ -64,6 +64,7 @@ final class Frost extends Drawable {
         if (sample == bitmap) return;
         sample = bitmap;
         texture.setShader(bitmap == null ? null : new BitmapShader(bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP));
+        if (optics != null) optics.clearSource();
         invalidateSelf();
     }
 

@@ -1,0 +1,133 @@
+package com.rox.controller;
+
+import org.json.JSONObject;
+import org.junit.Test;
+
+import java.util.ArrayList;
+import java.util.List;
+
+import static org.junit.Assert.*;
+
+public class BrightnessControlTest {
+    private static final class FakeScheduler implements BrightnessControl.Scheduler {
+        final List<Runnable> pending = new ArrayList<>();
+        @Override public void postDelayed(Runnable task, long delayMs) { pending.add(task); }
+        @Override public void remove(Runnable task) { pending.remove(task); }
+        void fireAll() {
+            List<Runnable> copy = new ArrayList<>(pending);
+            pending.clear();
+            for (Runnable r : copy) r.run();
+        }
+    }
+
+    private static final class FakeTransport implements BrightnessControl.Transport {
+        boolean paired = true;
+        String peer = "10.0.2.2|tok1";
+        boolean reject;
+        final List<String> calls = new ArrayList<>();
+        final List<BrightnessControl.Callback> cbs = new ArrayList<>();
+
+        @Override public boolean isPaired() { return paired; }
+        @Override public String peerKey() { return peer; }
+        @Override public boolean get(BrightnessControl.Callback cb) {
+            if (reject) return false;
+            calls.add("get");
+            cbs.add(cb);
+            return true;
+        }
+        @Override public boolean setPercent(int p, BrightnessControl.Callback cb) {
+            if (reject) return false;
+            calls.add("set:" + p);
+            cbs.add(cb);
+            return true;
+        }
+        @Override public boolean reset(BrightnessControl.Callback cb) {
+            if (reject) return false;
+            calls.add("reset");
+            cbs.add(cb);
+            return true;
+        }
+        void completeLast(int code, String body) throws Exception {
+            BrightnessControl.Callback cb = cbs.remove(0);
+            cb.onComplete(code, body == null ? null : new JSONObject(body), code == 0 ? "io" : "");
+        }
+    }
+
+    private static String snap(int p, int v, int a, String scope, String hw, long rev) {
+        return "{\"ok\":true,\"percent\":" + p + ",\"value\":" + v + ",\"dimAlpha\":" + a
+                + ",\"scope\":\"" + scope + "\",\"hardware\":\"" + hw + "\",\"systemValue\":null,\"revision\":" + rev + "}";
+    }
+
+    @Test public void strictSnapshotParserRejectsAlphaAbove191AndImpossibleStates() throws Exception {
+        assertNotNull(BrightnessControl.parseSnapshot(new JSONObject(snap(50, 128, 96, "launcher", "unavailable", 1))));
+        assertNull(BrightnessControl.parseSnapshot(new JSONObject(snap(0, 0, 192, "launcher", "unavailable", 1))));
+        assertNull(BrightnessControl.parseSnapshot(new JSONObject(snap(100, 255, 10, "off", "unavailable", 1))));
+        assertNull(BrightnessControl.parseSnapshot(new JSONObject(snap(50, 128, 96, "off", "unavailable", 1))));
+        // written requires valid systemValue 128..255
+        assertNull(BrightnessControl.parseSnapshot(new JSONObject(snap(50, 128, 63, "overlay", "written", 1))));
+        assertNotNull(BrightnessControl.parseSnapshot(new JSONObject(
+                "{\"ok\":true,\"percent\":50,\"value\":128,\"dimAlpha\":63,\"scope\":\"overlay\",\"hardware\":\"written\",\"systemValue\":192,\"revision\":2}")));
+    }
+
+    @Test public void throttles120msDropsDuplicateAndFlushesFinalValue() throws Exception {
+        long[] now = {1000L};
+        FakeScheduler sch = new FakeScheduler();
+        FakeTransport tr = new FakeTransport();
+        List<String> feedback = new ArrayList<>();
+        boolean[] unauth = {false};
+        BrightnessControl ctrl = new BrightnessControl(() -> now[0], sch, tr);
+        ctrl.addObserver(new BrightnessControl.Observer() {
+            @Override public void onState(int pct, boolean known, String scope, String hw, boolean sending) {}
+            @Override public void onFeedback(String message, boolean isError) { feedback.add(message); }
+            @Override public void onUnauth() { unauth[0] = true; }
+        });
+
+        ctrl.seedFromSnapshotJson(new JSONObject(snap(100, 255, 0, "off", "unavailable", 1)));
+        assertTrue(ctrl.isKnown());
+        assertEquals(100, ctrl.percent());
+
+        // Drag sequence: first sends immediately, intermediate coalesced, stop flushes distinct final
+        ctrl.onUserStartDrag();
+        ctrl.onUserProgress(80);
+        assertEquals(List.of("set:80"), tr.calls);
+        ctrl.onUserProgress(70);
+        ctrl.onUserProgress(60);
+        assertEquals(1, tr.calls.size()); // still in flight
+
+        tr.completeLast(200, snap(80, 204, 38, "launcher", "unavailable", 2));
+        // Still within 120 ms throttle window while dragging
+        assertEquals(1, tr.calls.size());
+        assertEquals(1, sch.pending.size());
+
+        now[0] += 120L;
+        sch.fireAll();
+        assertEquals(List.of("set:80", "set:60"), tr.calls);
+        tr.completeLast(200, snap(60, 153, 76, "launcher", "unavailable", 3));
+
+        // Stale poll with lower revision ignored
+        ctrl.seedFromSnapshotJson(new JSONObject(snap(10, 26, 172, "launcher", "unavailable", 2)));
+        assertEquals(60, ctrl.confirmedPercent());
+
+        // Stop drag flushes distinct final immediately
+        ctrl.onUserStopDrag(40);
+        assertEquals(List.of("set:80", "set:60", "set:40"), tr.calls);
+        tr.completeLast(200, snap(40, 102, 115, "deferred", "unavailable", 4));
+        assertTrue(feedback.contains("Applies on Rox Home"));
+
+        // Rejected executor submission after trailing flush unlocks cleanly with single error
+        tr.reject = true;
+        ctrl.onUserKeyOrA11yChange(20);
+        assertEquals(20, ctrl.percent());
+        assertEquals(1, sch.pending.size());
+        now[0] += 120L;
+        sch.fireAll();
+        assertEquals(40, ctrl.percent());
+        assertTrue(feedback.contains("TV unreachable"));
+
+        // 401 triggers onUnauth
+        tr.reject = false;
+        ctrl.reset();
+        tr.completeLast(401, "{\"ok\":false,\"error\":\"not paired\"}");
+        assertTrue(unauth[0]);
+    }
+}

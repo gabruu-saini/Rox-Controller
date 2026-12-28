@@ -122,10 +122,32 @@ final class Wallpapers {
         return true;
     }
 
-    /** Puts a photo on screen now. */
-    static void show(Context c, String id) {
+    /** Puts an existing user photo on screen now, updating mode from stock/rox to mixed if needed. */
+    static boolean show(Context c, String id) {
         File f = photo(c, id);
-        if (f != null) notifyChanged(f);
+        if (f == null) return false;
+        try {
+            RuntimeConfig.Config cur = RuntimeConfig.load(c);
+            String targetMode = WallpaperPlaylist.nextModeForExplicitShow(cur.wallpaperMode);
+            org.json.JSONObject changes = new org.json.JSONObject().put("use_wallpaper", true);
+            if (!targetMode.equals(cur.wallpaperMode)) {
+                changes.put("wallpaper_mode", targetMode);
+            }
+            if (RuntimeConfig.patch(c, changes) == null) return false;
+            c.getSharedPreferences("home", Context.MODE_PRIVATE)
+                    .edit().putString("pending_photo_id", id).apply();
+            notifyChanged(f);
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    static String consumePendingPhotoId(Context c) {
+        android.content.SharedPreferences p = c.getSharedPreferences("home", Context.MODE_PRIVATE);
+        String id = p.getString("pending_photo_id", null);
+        if (id != null) p.edit().remove("pending_photo_id").apply();
+        return id;
     }
 
     private static boolean isImage(byte[] jpeg) {

@@ -355,6 +355,16 @@ final class TvApi {
     ApiResponse getTvConfig() { return getJson("/api/config"); }
     synchronized ApiResponse postTvConfig(JSONObject cfg) { return postJson("/api/config", cfg); }
     synchronized ApiResponse resetTvConfig() { return postJson("/api/config/reset", null); }
+    ApiResponse brightness() { return getJson("/api/brightness", 4000); }
+    ApiResponse setBrightness(int percent) {
+        int p = Math.max(0, Math.min(100, percent));
+        byte[] bytes = ("{\"percent\":" + p + "}").getBytes(StandardCharsets.UTF_8);
+        return requestJson("POST", "/api/brightness", bytes, "application/json; charset=utf-8", 4000);
+    }
+    ApiResponse resetBrightness() {
+        byte[] bytes = "{\"reset\":true}".getBytes(StandardCharsets.UTF_8);
+        return requestJson("POST", "/api/brightness", bytes, "application/json; charset=utf-8", 4000);
+    }
     ApiResponse uiDump() { return getJson("/api/ui", 6000); }
     ApiResponse tapScreen(int x, int y) { return postJson("/api/tap?x=" + x + "&y=" + y, null); }
     void showSetupOverlay(String title, String detail, int pct) {

@@ -66,9 +66,15 @@ final class TvSettingsController {
     }
 
     private final TvSettingsStore store;
+    private final BrightnessPolicy.Port brightness;
 
     TvSettingsController(TvSettingsStore store) {
+        this(store, null);
+    }
+
+    TvSettingsController(TvSettingsStore store, BrightnessPolicy.Port brightness) {
         this.store = store;
+        this.brightness = brightness;
     }
 
     Reply handle(String method, String path, JSONObject payload) {
@@ -111,14 +117,14 @@ final class TvSettingsController {
         boolean canGlobal = store.canWriteSecureSettings() || store.hasLocalAdb();
         boolean canSecure = store.canWriteSecureSettings() || store.hasLocalAdb();
         boolean canSystem = store.canWriteSettings() || store.hasLocalAdb();
-        boolean hasBrightness = store.hasBrightness() && canSystem;
+        boolean hasBrightness = brightness != null;
         boolean hasHdmiInputs = store.hasHdmiInputs();
         boolean hasHdmiCec = store.hasHdmiCec() && canGlobal;
         boolean hasNetworkTime = canGlobal || canSystem;
         boolean hasSystemPower = store.hasLocalAdb();
         boolean hasAppMgmt = store.hasLocalAdb();
 
-        return new JSONObject()
+        JSONObject caps = new JSONObject()
                 .put("ok", true)
                 .put("apiVersion", SETTINGS_API_VERSION)
                 .put("androidApi", store.apiVersion())
@@ -145,6 +151,10 @@ final class TvSettingsController {
                 .put("hasSystemPower", hasSystemPower)
                 .put("hasApps", true)
                 .put("hasAppManagement", hasAppMgmt);
+        if (brightness != null) {
+            caps.put("brightnessApi", BrightnessPolicy.API_VERSION);
+        }
+        return caps;
     }
 
     JSONObject state() throws Exception {
@@ -155,7 +165,6 @@ final class TvSettingsController {
                 .put("uiSounds", isOne(store.getSystem("sound_effects_enabled"), true));
 
         JSONObject display = new JSONObject()
-                .put("brightness", parseInt(store.getSystem("screen_brightness"), 128))
                 .put("screenTimeoutMs", parseInt(store.getSystem("screen_off_timeout"), 300_000))
                 .put("stayAwake", parseInt(store.getGlobal("stay_on_while_plugged_in"), 0) > 0)
                 .put("fontScale", parseDouble(store.getSystem("font_scale"), 1.0))
@@ -164,6 +173,13 @@ final class TvSettingsController {
                 .put("windowAnimScale", parseDouble(store.getGlobal("window_animation_scale"), 1.0))
                 .put("transitionAnimScale", parseDouble(store.getGlobal("transition_animation_scale"), 1.0))
                 .put("animatorScale", parseDouble(store.getGlobal("animator_duration_scale"), 1.0));
+        if (brightness != null) {
+            BrightnessPolicy.Snapshot bs = brightness.snapshot();
+            display.put("brightness", bs.value);
+            display.put("brightnessState", bs.toJson());
+        } else {
+            display.put("brightness", 255);
+        }
 
         JSONArray inputs = new JSONArray();
         List<TvSettingsStore.HdmiInput> hdmiList = store.listHdmiInputs();
@@ -250,16 +266,17 @@ final class TvSettingsController {
         boolean any = false;
         JSONObject out = new JSONObject().put("ok", true);
         if (body.has("brightness")) {
-            if (!store.hasBrightness()) return err(403, "brightness not supported on this TV");
-            if (!canWriteSystem()) return err(403, "WRITE_SETTINGS not granted");
-            Integer b = parseOptInt(body, "brightness");
-            if (b == null) return err(400, "invalid brightness");
-            int clamped = Math.max(10, Math.min(255, b));
-            if (!store.putSystem("screen_brightness", String.valueOf(clamped))) {
-                return err(403, "unable to update brightness");
-            }
-            out.put("brightness", clamped);
-            any = true;
+            if (body.length() != 1) return err(400, "invalid_request");
+            if (brightness == null) return err(503, "unavailable");
+            Integer b = BrightnessPolicy.parseStrictNumberObject(body.opt("brightness"), 255);
+            if (b == null) return err(400, "invalid_request");
+            int percent = BrightnessPolicy.byteToPercent(b);
+            BrightnessPolicy.Result res = brightness.setPercent(percent, true);
+            if (!res.isOk()) return err(res.httpCode, res.error.isEmpty() ? "unavailable" : res.error);
+            return ok(new JSONObject()
+                    .put("ok", true)
+                    .put("brightness", res.snapshot.value)
+                    .put("brightnessState", res.snapshot.toJson()));
         }
         if (body.has("screenTimeoutMs")) {
             if (!canWriteSystem()) return err(403, "WRITE_SETTINGS not granted");

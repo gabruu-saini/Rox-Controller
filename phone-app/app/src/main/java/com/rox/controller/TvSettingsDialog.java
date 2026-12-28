@@ -35,19 +35,32 @@ final class TvSettingsDialog {
     private final TvApi api;
     private final ExecutorService netPool;
     private final boolean hapticsEnabled;
+    private final BrightnessControl brightnessCtrl;
 
     private Dialog dialog;
     private LinearLayout content;
     private TextView statusBanner;
     private boolean suppressing;
+    private SeekBar brightSeek;
+    private TextView brightReadout;
+    private TextView brightScopeNote;
+    private boolean brightDragging;
+    private BrightnessControl.Observer brightObserver;
 
     TvSettingsDialog(Activity activity, UiKit.Colors colors, TvApi api,
                      ExecutorService netPool, boolean hapticsEnabled) {
+        this(activity, colors, api, netPool, hapticsEnabled, null);
+    }
+
+    TvSettingsDialog(Activity activity, UiKit.Colors colors, TvApi api,
+                     ExecutorService netPool, boolean hapticsEnabled,
+                     BrightnessControl brightnessCtrl) {
         this.activity = activity;
         this.colors = colors;
         this.api = api;
         this.netPool = netPool;
         this.hapticsEnabled = hapticsEnabled;
+        this.brightnessCtrl = brightnessCtrl;
     }
 
     void show() {
@@ -118,10 +131,22 @@ final class TvSettingsDialog {
         root.addView(scroll, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
+        d.setOnDismissListener(ignored -> detachBrightnessObserver());
         d.setContentView(root);
         dialog = d;
         d.show();
         load();
+    }
+
+    private void detachBrightnessObserver() {
+        if (brightnessCtrl != null && brightObserver != null) {
+            brightnessCtrl.removeObserver(brightObserver);
+        }
+        brightObserver = null;
+        brightSeek = null;
+        brightReadout = null;
+        brightScopeNote = null;
+        brightDragging = false;
     }
 
     private void load() {
@@ -170,6 +195,7 @@ final class TvSettingsDialog {
         }
 
         suppressing = true;
+        detachBrightnessObserver();
         try {
             if (snap.showAudio()) renderAudio(snap);
             if (snap.showDisplay()) renderDisplay(snap);
@@ -243,37 +269,137 @@ final class TvSettingsDialog {
         boolean first = true;
 
         if (snap.showBrightness()) {
-            int b = Math.max(10, Math.min(255, disp.optInt("brightness", 128)));
-            LinearLayout bTop = new LinearLayout(activity);
-            bTop.setOrientation(LinearLayout.HORIZONTAL);
-            TextView bLbl = rowTitle("Screen brightness");
-            TextView bRead = new TextView(activity);
-            bRead.setText(Math.round(b * 100f / 255f) + "%");
-            bRead.setTextColor(colors.primary);
-            bRead.setTextSize(13);
-            bTop.addView(bLbl, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            bTop.addView(bRead);
-            c.addView(bTop);
+            if (snap.hasBrightnessApiV1() && brightnessCtrl != null) {
+                BrightnessControl.Snapshot bs = snap.brightnessState();
+                if (bs != null) brightnessCtrl.seedFromSnapshotJson(disp.optJSONObject("brightnessState"));
+                int curPct = brightnessCtrl.isKnown() ? brightnessCtrl.percent()
+                        : (bs != null ? bs.percent : 100);
 
-            SeekBar sb = new SeekBar(activity);
-            sb.setContentDescription("Screen brightness");
-            sb.setMax(245);
-            sb.setProgress(b - 10);
-            sb.setProgressTintList(ColorStateList.valueOf(colors.primary));
-            sb.setThumbTintList(ColorStateList.valueOf(colors.primary));
-            sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-                @Override
-                public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
-                    bRead.setText(Math.round((progress + 10) * 100f / 255f) + "%");
-                }
-                @Override public void onStartTrackingTouch(SeekBar bar) {}
-                @Override
-                public void onStopTrackingTouch(SeekBar bar) {
-                    int val = bar.getProgress() + 10;
-                    postField("display", "brightness", val, "Brightness updated");
-                }
-            });
-            c.addView(sb, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
+                LinearLayout bTop = new LinearLayout(activity);
+                bTop.setOrientation(LinearLayout.HORIZONTAL);
+                bTop.setGravity(Gravity.CENTER_VERTICAL);
+                TextView bLbl = rowTitle("TV brightness");
+                brightReadout = new TextView(activity);
+                brightReadout.setText(brightnessCtrl.isKnown() ? (curPct + "%") : "—");
+                brightReadout.setTextColor(colors.primary);
+                brightReadout.setTextSize(13);
+                brightReadout.setTypeface(UiKit.sansMedium());
+                bTop.addView(bLbl, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                bTop.addView(brightReadout);
+
+                TextView resetBtn = pill("Reset brightness", colors.surfaceHigh, colors.onSurface, 12, 6);
+                resetBtn.setTextSize(11.5f);
+                resetBtn.setOnClickListener(v -> {
+                    UiKit.haptic(activity, hapticsEnabled, true);
+                    brightnessCtrl.reset();
+                });
+                LinearLayout.LayoutParams rstLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                rstLp.leftMargin = dp(8);
+                bTop.addView(resetBtn, rstLp);
+                c.addView(bTop);
+
+                brightScopeNote = new TextView(activity);
+                brightScopeNote.setTextSize(11.5f);
+                brightScopeNote.setTextColor(colors.onSurfaceVariant);
+                brightScopeNote.setPadding(0, dp(2), 0, 0);
+                c.addView(brightScopeNote);
+
+                brightSeek = new SeekBar(activity);
+                brightSeek.setContentDescription("TV brightness");
+                brightSeek.setMax(100);
+                brightSeek.setProgress(curPct);
+                brightSeek.setProgressTintList(ColorStateList.valueOf(colors.primary));
+                brightSeek.setThumbTintList(ColorStateList.valueOf(colors.primary));
+                brightSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                    @Override public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
+                        if (brightReadout != null) brightReadout.setText(progress + "%");
+                        if (android.os.Build.VERSION.SDK_INT >= 30) {
+                            bar.setStateDescription(progress + "%");
+                        }
+                        if (fromUser && !suppressing) {
+                            if (brightDragging) brightnessCtrl.onUserProgress(progress);
+                            else brightnessCtrl.onUserKeyOrA11yChange(progress);
+                        }
+                    }
+                    @Override public void onStartTrackingTouch(SeekBar bar) {
+                        brightDragging = true;
+                        brightnessCtrl.onUserStartDrag();
+                    }
+                    @Override public void onStopTrackingTouch(SeekBar bar) {
+                        brightDragging = false;
+                        brightnessCtrl.onUserStopDrag(bar.getProgress());
+                    }
+                });
+                c.addView(brightSeek, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
+
+                brightObserver = new BrightnessControl.Observer() {
+                    @Override public void onState(int pct, boolean known, String scope, String hw, boolean sending) {
+                        activity.runOnUiThread(() -> {
+                            if (brightSeek == null || dialog == null || !dialog.isShowing()) return;
+                            if (!brightDragging && brightSeek.getProgress() != pct) {
+                                boolean prev = suppressing;
+                                suppressing = true;
+                                try { brightSeek.setProgress(pct); } finally { suppressing = prev; }
+                            }
+                            if (brightReadout != null) brightReadout.setText(known ? (pct + "%") : "—");
+                            if (brightScopeNote != null) {
+                                String note = !known ? "Syncing…"
+                                        : "overlay".equals(scope) ? "Dimming active over apps"
+                                        : "deferred".equals(scope) ? "Applies on Rox Home"
+                                        : "launcher".equals(scope) ? "Rox Home dimming active"
+                                        : "Clear (100%)";
+                                brightScopeNote.setText(sending ? (note + " · Updating…") : note);
+                            }
+                        });
+                    }
+                    @Override public void onFeedback(String message, boolean isError) {
+                        activity.runOnUiThread(() -> {
+                            if (dialog != null && dialog.isShowing()) showStatus(message, isError, true);
+                        });
+                    }
+                    @Override public void onUnauth() {
+                        activity.runOnUiThread(() -> {
+                            if (dialog != null && dialog.isShowing()) {
+                                showStatus("TV is not paired. Reconnect or scan the TV QR code.", true, true);
+                            }
+                        });
+                    }
+                };
+                brightnessCtrl.addObserver(brightObserver);
+                brightnessCtrl.refreshIfStale();
+            } else {
+                // Legacy TV without brightnessApi=1: label honestly as device-dependent.
+                int b = Math.max(10, Math.min(255, disp.optInt("brightness", 128)));
+                LinearLayout bTop = new LinearLayout(activity);
+                bTop.setOrientation(LinearLayout.HORIZONTAL);
+                TextView bLbl = rowTitle("System brightness · device dependent");
+                TextView bRead = new TextView(activity);
+                bRead.setText(Math.round(b * 100f / 255f) + "%");
+                bRead.setTextColor(colors.primary);
+                bRead.setTextSize(13);
+                bTop.addView(bLbl, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                bTop.addView(bRead);
+                c.addView(bTop);
+
+                SeekBar sb = new SeekBar(activity);
+                sb.setContentDescription("System brightness");
+                sb.setMax(245);
+                sb.setProgress(b - 10);
+                sb.setProgressTintList(ColorStateList.valueOf(colors.primary));
+                sb.setThumbTintList(ColorStateList.valueOf(colors.primary));
+                sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                    @Override public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
+                        bRead.setText(Math.round((progress + 10) * 100f / 255f) + "%");
+                    }
+                    @Override public void onStartTrackingTouch(SeekBar bar) {}
+                    @Override public void onStopTrackingTouch(SeekBar bar) {
+                        int val = bar.getProgress() + 10;
+                        postField("display", "brightness", val, "System brightness sent");
+                    }
+                });
+                c.addView(sb, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
+            }
             first = false;
         }
 

@@ -116,8 +116,10 @@ final class StatusOverlay {
         }
         try {
             if (MODE_SETUP.equals(spec.mode)) {
+                BrightnessEngine.get(c).setBlocker(BrightnessEngine.Blocker.STATUS, true);
                 if (!MODE_SETUP.equals(activeMode) || root == null) {
                     clearOnMain();
+                    BrightnessEngine.get(c).setBlocker(BrightnessEngine.Blocker.STATUS, true);
                     attachSetupView();
                 }
                 setupTitle.setText(spec.title.isEmpty() ? "Rox Setup" : spec.title);
@@ -137,8 +139,10 @@ final class StatusOverlay {
                 return true;
             }
             if (MODE_AI.equals(spec.mode)) {
+                BrightnessEngine.get(c).setBlocker(BrightnessEngine.Blocker.STATUS, true);
                 if (!MODE_AI.equals(activeMode) || root == null) {
                     clearOnMain();
+                    BrightnessEngine.get(c).setBlocker(BrightnessEngine.Blocker.STATUS, true);
                     attachAiPill();
                 }
                 String label = spec.text.isEmpty() ? "Thinking…" : spec.text;
@@ -258,5 +262,6 @@ final class StatusOverlay {
         setupBar = null;
         aiPillText = null;
         activeMode = "";
+        BrightnessEngine.get(c).setBlocker(BrightnessEngine.Blocker.STATUS, false);
     }
 }
