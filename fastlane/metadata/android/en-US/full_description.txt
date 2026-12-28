@@ -1,0 +1,11 @@
+Turn your Android phone into a Wi-Fi remote for Android TV. Use the trackpad, D-pad or mouse, type from your phone, adjust volume and open apps.
+
+Choose Material 3 or iOS Glass with Frosted and Liquid finishes. Liquid uses AGSL on supported devices. Customize the TV launcher with your own photos, a slideshow and a screensaver.
+
+Instant offline voice mode handles common commands locally. Offline speech recognition depends on your phone and language packs. Optional AI features let you bring your own API key. Requests to a cloud provider leave your device.
+
+Open the wake-on-share LocalSend v2.1 receiver when you need it. Approve each transfer on the TV. Use only a trusted LAN because transfers use unencrypted HTTP.
+
+Guided setup uses Android debugging with your approval. The phone release includes an offline TV bundle. The TV launcher APK is about 1.05 MiB in v0.14.0. Supported ARM TVs can run tvd, a Rust helper with zero external crates.
+
+Rox Controller is MIT-licensed. Both Android apps use Java 17 source and no AndroidX.

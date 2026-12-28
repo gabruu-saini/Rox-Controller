@@ -1,19 +1,36 @@
+import org.gradle.api.tasks.bundling.AbstractArchiveTask
+
 plugins {
     id 'com.android.application'
 }
 
+def roxSigning = providers.gradleProperty('roxSigning').orElse('auto').get()
+if (!(roxSigning in ['auto', 'unsigned', 'signed'])) {
+    throw new GradleException('Invalid roxSigning mode')
+}
+def unsignedOnly = roxSigning == 'unsigned'
+def reproducible = providers.gradleProperty('roxReproducible').orElse('false').get().toBoolean()
+
 def ksProps = new Properties()
-def ksFile = [rootProject.file('../keystore.properties'), rootProject.file('keystore.properties')].find { it.exists() }
+def ksFile = unsignedOnly ? null : [rootProject.file('../keystore.properties'), rootProject.file('keystore.properties')].find { it.exists() }
 if (ksFile != null) ksFile.withInputStream { ksProps.load(it) }
-def releaseStorePath = System.getenv('ROX_KEYSTORE') ?: ksProps.getProperty('storeFile')
-def releaseStorePw = System.getenv('ROX_KEYSTORE_PASSWORD') ?: ksProps.getProperty('storePassword')
-def releaseKeyAlias = System.getenv('ROX_KEY_ALIAS') ?: ksProps.getProperty('keyAlias')
-def releaseKeyPw = System.getenv('ROX_KEY_PASSWORD') ?: ksProps.getProperty('keyPassword')
-def hasReleaseSigning = releaseStorePath && file(releaseStorePath).exists() && releaseStorePw && releaseKeyAlias && releaseKeyPw
+def releaseStorePath = unsignedOnly ? null : (System.getenv('ROX_KEYSTORE') ?: ksProps.getProperty('storeFile'))
+def releaseStorePw = unsignedOnly ? null : (System.getenv('ROX_KEYSTORE_PASSWORD') ?: ksProps.getProperty('storePassword'))
+def releaseKeyAlias = unsignedOnly ? null : (System.getenv('ROX_KEY_ALIAS') ?: ksProps.getProperty('keyAlias'))
+def releaseKeyPw = unsignedOnly ? null : (System.getenv('ROX_KEY_PASSWORD') ?: ksProps.getProperty('keyPassword'))
+def hasReleaseSigning = !unsignedOnly && releaseStorePath && file(releaseStorePath).exists() && releaseStorePw && releaseKeyAlias && releaseKeyPw
+if (roxSigning == 'signed' && !hasReleaseSigning) {
+    throw new GradleException('Local release signing is not configured')
+}
 
 android {
     namespace 'com.rox.controller'
     compileSdk 34
+
+    dependenciesInfo {
+        includeInApk = false
+        includeInBundle = false
+    }
 
     defaultConfig {
         applicationId 'com.rox.controller'
@@ -36,11 +53,11 @@ android {
 
     buildTypes {
         release {
+            vcsInfo { include = false }
             minifyEnabled true
             shrinkResources true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
-            // Use private release keystore when present; fall back to debug keystore for forks/CI
-            signingConfig hasReleaseSigning ? signingConfigs.release : signingConfigs.debug
+            signingConfig = (!unsignedOnly && hasReleaseSigning) ? signingConfigs.release : null
         }
     }
 
@@ -57,6 +74,11 @@ android {
         abortOnError false
         checkReleaseBuilds false
     }
+}
+
+tasks.withType(AbstractArchiveTask).configureEach {
+    preserveFileTimestamps = false
+    reproducibleFileOrder = true
 }
 
 dependencies {
