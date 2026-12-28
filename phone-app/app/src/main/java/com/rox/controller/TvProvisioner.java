@@ -1240,15 +1240,27 @@ public final class TvProvisioner {
     }
 
     static final String CMD_RESOLVE_HOME_PRIMARY =
-            "cmd package resolve-activity --brief --user 0 -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null";
+            "cmd package resolve-activity --brief --user 0 -a android.intent.action.MAIN -c android.intent.category.HOME";
     static final String CMD_RESOLVE_HOME_PM_FALLBACK =
-            "pm resolve-activity --brief --user 0 -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null";
+            "pm resolve-activity --brief --user 0 -a android.intent.action.MAIN -c android.intent.category.HOME";
     static final String CMD_QUERY_HOME_PRIMARY =
-            "cmd package query-activities --brief --user 0 -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null";
+            "cmd package query-activities --brief --user 0 -a android.intent.action.MAIN -c android.intent.category.HOME";
     static final String CMD_QUERY_HOME_INTENT_FALLBACK =
-            "cmd package query-intent-activities --brief --user 0 -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null";
+            "cmd package query-intent-activities --brief --user 0 -a android.intent.action.MAIN -c android.intent.category.HOME";
     static final String CMD_QUERY_HOME_PM_FALLBACK =
-            "pm query-activities --brief --user 0 -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null";
+            "pm query-activities --brief --user 0 -a android.intent.action.MAIN -c android.intent.category.HOME";
+
+    static final int MAX_HOME_OUTPUT_BYTES = 64 * 1024;
+
+    private static final Pattern HOME_CMD_UNAVAILABLE_LINE = Pattern.compile(
+            "^(?:"
+                    + "(?:error:\\s*)?unknown command(?::\\s*(?:'[a-z0-9_\\-]+'|[a-z0-9_\\-]+)|\\s+'[a-z0-9_\\-]+')?\\.?"
+                    + "|(?:error:\\s*)?no shell command implementation\\.?"
+                    + "|(?:error:\\s*)?can't find service:\\s*package\\.?"
+                    + "|(?:(?:/system/bin/)?sh:\\s*(?:<[^>]+>(?:\\[\\d+\\])?:\\s*)?(?:\\d+:\\s*)?)?(?:cmd|pm):\\s*(?:inaccessible or )?not found\\.?"
+                    + "|cmd:\\s*can't find service:\\s*package\\.?"
+                    + ")$",
+            Pattern.CASE_INSENSITIVE);
 
     private static final Pattern HOME_COUNT_LINE =
             Pattern.compile("^(\\d+)\\s+activit(?:y|ies)\\s+found:?$", Pattern.CASE_INSENSITIVE);
@@ -1259,6 +1271,38 @@ public final class TvProvisioner {
     private static final Pattern HOME_NAME_LINE =
             Pattern.compile("^name=[A-Za-z0-9_.$:/\\-]+$");
 
+    static boolean exceedsHomeOutputByteLimit(String text) {
+        if (text == null) return true;
+        if (text.length() > MAX_HOME_OUTPUT_BYTES) return true;
+        return text.getBytes(StandardCharsets.UTF_8).length > MAX_HOME_OUTPUT_BYTES;
+    }
+
+    private static boolean exceedsCombinedHomeOutputByteLimit(String out, String err) {
+        if (out == null || err == null) return true;
+        if (out.length() > MAX_HOME_OUTPUT_BYTES || err.length() > MAX_HOME_OUTPUT_BYTES) return true;
+        int outBytes = out.getBytes(StandardCharsets.UTF_8).length;
+        if (outBytes > MAX_HOME_OUTPUT_BYTES) return true;
+        int errBytes = err.getBytes(StandardCharsets.UTF_8).length;
+        return errBytes > MAX_HOME_OUTPUT_BYTES - outBytes;
+    }
+
+    static boolean isConfirmedCommandUnavailable(String out, String err) {
+        if (out == null || err == null) return false;
+        if (exceedsCombinedHomeOutputByteLimit(out, err)) return false;
+        boolean sawUnavailableLine = false;
+        for (String part : new String[]{out, err}) {
+            for (String raw : part.split("\\r?\\n", -1)) {
+                String line = raw.trim();
+                if (line.isEmpty()) continue;
+                if (!HOME_CMD_UNAVAILABLE_LINE.matcher(line).matches()) {
+                    return false;
+                }
+                sawUnavailableLine = true;
+            }
+        }
+        return sawUnavailableLine;
+    }
+
     static List<String> queryHomeActivitiesWithFallback(java.util.function.Function<String, String> runner) {
         HomeQueryResult res = queryHomeActivitiesStrictWithFallback(runner);
         return res.valid ? res.components : Collections.emptyList();
@@ -1266,47 +1310,105 @@ public final class TvProvisioner {
 
     static HomeQueryResult queryHomeActivitiesStrictWithFallback(java.util.function.Function<String, String> runner) {
         if (runner == null) return new HomeQueryResult(Collections.emptyList(), false, true);
+        return queryHomeActivitiesFromShell(cmd -> {
+            String out = runner.apply(cmd);
+            if (out == null) return null;
+            return new AdbTransport.ShellResult(0, out, "");
+        });
+    }
+
+    static HomeQueryResult queryHomeActivitiesFromShell(
+            java.util.function.Function<String, AdbTransport.ShellResult> runner) {
+        if (runner == null) return new HomeQueryResult(Collections.emptyList(), false, true);
         String[] cmds = {
                 CMD_QUERY_HOME_PRIMARY,
                 CMD_QUERY_HOME_INTENT_FALLBACK,
                 CMD_QUERY_HOME_PM_FALLBACK
         };
         for (String cmd : cmds) {
-            String out = runner.apply(cmd);
-            if (out == null) {
-                // Null signals transport failure or truncated/oversized output -> fail closed immediately.
+            AdbTransport.ShellResult r = runner.apply(cmd);
+            if (r == null) {
+                // Null signals transport failure -> fail closed immediately.
                 return new HomeQueryResult(Collections.emptyList(), false, true);
+            }
+            String out = r.output == null ? "" : r.output;
+            String err = r.error == null ? "" : r.error;
+            if (exceedsCombinedHomeOutputByteLimit(out, err)) {
+                // Truncated/oversized UTF-8 output -> fail closed immediately.
+                return new HomeQueryResult(Collections.emptyList(), false, true);
+            }
+            if (!r.isOk()) {
+                // Inspect stdout/stderr on non-zero exits; only confirmed unavailability allows fallback.
+                if (isConfirmedCommandUnavailable(out, err)) {
+                    continue;
+                }
+                return new HomeQueryResult(Collections.emptyList(), false, true);
+            }
+            if (!err.trim().isEmpty()) {
+                if (out.trim().isEmpty() && isConfirmedCommandUnavailable(err, "")) {
+                    continue;
+                }
+                return new HomeQueryResult(Collections.emptyList(), false, true);
+            }
+            if (isConfirmedCommandUnavailable(out, "")) {
+                continue;
             }
             HomeQueryResult parsed = parseHomeActivitiesStrict(out);
             if (parsed.valid) {
                 return parsed;
             }
-            if (parsed.sawPartialOrCorrupt) {
-                // Never fall back past a partial/malformed HOME inventory.
-                return new HomeQueryResult(Collections.emptyList(), false, true);
-            }
+            // Empty, partial, or malformed output must never fall back to a secondary command.
+            return new HomeQueryResult(Collections.emptyList(), false, true);
         }
         return new HomeQueryResult(Collections.emptyList(), false, false);
     }
 
     static HomeComponentResult resolveHomeComponentStrictWithFallback(java.util.function.Function<String, String> runner) {
         if (runner == null) return new HomeComponentResult("", false, true);
+        return resolveHomeComponentFromShell(cmd -> {
+            String out = runner.apply(cmd);
+            if (out == null) return null;
+            return new AdbTransport.ShellResult(0, out, "");
+        });
+    }
+
+    static HomeComponentResult resolveHomeComponentFromShell(
+            java.util.function.Function<String, AdbTransport.ShellResult> runner) {
+        if (runner == null) return new HomeComponentResult("", false, true);
         String[] cmds = {
                 CMD_RESOLVE_HOME_PRIMARY,
                 CMD_RESOLVE_HOME_PM_FALLBACK
         };
         for (String cmd : cmds) {
-            String out = runner.apply(cmd);
-            if (out == null) {
+            AdbTransport.ShellResult r = runner.apply(cmd);
+            if (r == null) {
                 return new HomeComponentResult("", false, true);
+            }
+            String out = r.output == null ? "" : r.output;
+            String err = r.error == null ? "" : r.error;
+            if (exceedsCombinedHomeOutputByteLimit(out, err)) {
+                return new HomeComponentResult("", false, true);
+            }
+            if (!r.isOk()) {
+                if (isConfirmedCommandUnavailable(out, err)) {
+                    continue;
+                }
+                return new HomeComponentResult("", false, true);
+            }
+            if (!err.trim().isEmpty()) {
+                if (out.trim().isEmpty() && isConfirmedCommandUnavailable(err, "")) {
+                    continue;
+                }
+                return new HomeComponentResult("", false, true);
+            }
+            if (isConfirmedCommandUnavailable(out, "")) {
+                continue;
             }
             HomeComponentResult parsed = parseHomeComponentStrict(out);
             if (parsed.valid) {
                 return parsed;
             }
-            if (parsed.sawPartialOrCorrupt) {
-                return new HomeComponentResult("", false, true);
-            }
+            return new HomeComponentResult("", false, true);
         }
         return new HomeComponentResult("", false, false);
     }
@@ -1337,8 +1439,8 @@ public final class TvProvisioner {
     }
 
     HomeState readHomeState(AdbTransport adb) {
-        HomeComponentResult resolved = resolveHomeComponentStrictWithFallback(cmd -> strictHomeShell(adb, cmd));
-        HomeQueryResult queried = queryHomeActivitiesStrictWithFallback(cmd -> strictHomeShell(adb, cmd));
+        HomeComponentResult resolved = resolveHomeComponentFromShell(cmd -> strictHomeShellResult(adb, cmd));
+        HomeQueryResult queried = queryHomeActivitiesFromShell(cmd -> strictHomeShellResult(adb, cmd));
         boolean complete = resolved.valid && queried.valid;
         List<String> components = queried.valid ? queried.components : Collections.emptyList();
         List<String> competing = new ArrayList<>();
@@ -1354,14 +1456,9 @@ public final class TvProvisioner {
         return new HomeState(resolved.valid ? resolved.component : "", components, competing, complete);
     }
 
-    private String strictHomeShell(AdbTransport adb, String cmd) {
+    private static AdbTransport.ShellResult strictHomeShellResult(AdbTransport adb, String cmd) {
         try {
-            AdbTransport.ShellResult r = adb.shell(cmd);
-            if (r == null) return null;
-            if (!r.isOk()) return ""; // command unavailable/non-zero -> allow fallback
-            String out = r.output == null ? "" : r.output;
-            if (out.length() > 64 * 1024) return null; // truncated/oversized -> fail closed
-            return out;
+            return adb.shell(cmd);
         } catch (Exception ignored) {
             return null;
         }
@@ -1529,7 +1626,7 @@ public final class TvProvisioner {
     }
 
     static HomeComponentResult parseHomeComponentStrict(String output) {
-        if (output == null) return new HomeComponentResult("", false, true);
+        if (output == null || exceedsHomeOutputByteLimit(output)) return new HomeComponentResult("", false, true);
         if (output.trim().isEmpty()) return new HomeComponentResult("", false, false);
         List<String> found = new ArrayList<>();
         boolean sawUnparseable = false;
@@ -1547,7 +1644,7 @@ public final class TvProvisioner {
             sawUnparseable = true;
         }
         boolean valid = !sawUnparseable && found.size() == 1;
-        boolean sawPartialOrCorrupt = !valid && !found.isEmpty();
+        boolean sawPartialOrCorrupt = !valid && !output.trim().isEmpty();
         return new HomeComponentResult(valid ? found.get(0) : "", valid, sawPartialOrCorrupt);
     }
 
@@ -1557,7 +1654,9 @@ public final class TvProvisioner {
     }
 
     static HomeQueryResult parseHomeActivitiesStrict(String output) {
-        if (output == null) return new HomeQueryResult(Collections.emptyList(), false, true);
+        if (output == null || exceedsHomeOutputByteLimit(output)) {
+            return new HomeQueryResult(Collections.emptyList(), false, true);
+        }
         if (output.trim().isEmpty()) return new HomeQueryResult(Collections.emptyList(), false, false);
         List<String> out = new ArrayList<>();
         Integer declaredCount = null;
@@ -1608,7 +1707,7 @@ public final class TvProvisioner {
         }
         boolean countMatches = declaredCount == null || declaredCount == rawComponentCount;
         boolean valid = !sawUnparseable && !expectComponent && !out.isEmpty() && countMatches;
-        boolean sawPartialOrCorrupt = !valid && (rawComponentCount > 0 || (declaredCount != null && declaredCount > 0));
+        boolean sawPartialOrCorrupt = !valid && !output.trim().isEmpty();
         return new HomeQueryResult(valid ? out : Collections.emptyList(), valid, sawPartialOrCorrupt);
     }
 

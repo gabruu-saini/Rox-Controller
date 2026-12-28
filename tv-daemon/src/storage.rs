@@ -45,6 +45,7 @@ const O_DIRECTORY: i32 = 0o200000;
 const O_NOFOLLOW: i32 = 0o400000;
 
 const AT_FDCWD: i32 = -100;
+const AT_SYMLINK_FOLLOW: i32 = 0x400;
 const RENAME_NOREPLACE: u32 = 1;
 
 #[cfg(target_arch = "aarch64")]
@@ -840,6 +841,26 @@ fn unlinkat_checked(parent_fd: i32, name: &str) -> io::Result<()> {
     }
 }
 
+fn linkat_from_fd_checked(temp_fd: i32, parent_fd: i32, new_name: &str) -> io::Result<()> {
+    let proc_fd = format!("/proc/self/fd/{}", temp_fd);
+    let cold = CString::new(proc_fd).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "nul"))?;
+    let cnew = CString::new(new_name).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "nul"))?;
+    let rc = unsafe {
+        linkat(
+            AT_FDCWD,
+            cold.as_ptr() as *const u8,
+            parent_fd,
+            cnew.as_ptr() as *const u8,
+            AT_SYMLINK_FOLLOW,
+        )
+    };
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 fn linkat_checked(parent_fd: i32, old_name: &str, new_name: &str) -> io::Result<()> {
     let cold = CString::new(old_name).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "nul"))?;
     let cnew = CString::new(new_name).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "nul"))?;
@@ -960,6 +981,7 @@ pub fn open_parent(dest: &Destination, volumes: &[Volume]) -> Result<File, SaveE
     }
 }
 
+#[allow(dead_code)]
 pub struct PinnedFile {
     pub file: File,
     pub name: String,
@@ -1037,7 +1059,13 @@ fn check_reserve(avail: u64, remaining: u64) -> Result<(), SaveError> {
     Ok(())
 }
 
-fn allocate_temp_file(parent: &File) -> Result<PinnedFile, SaveError> {
+fn allocate_temp_file_with_meta<FM>(
+    parent: &File,
+    meta_fn: FM,
+) -> Result<(File, CleanupGuard<'_>), SaveError>
+where
+    FM: Fn(&File) -> io::Result<fs::Metadata>,
+{
     let parent_fd = parent.as_raw_fd();
     let pid = std::process::id();
     for _ in 0..16 {
@@ -1049,16 +1077,20 @@ fn allocate_temp_file(parent: &File) -> Result<PinnedFile, SaveError> {
         let candidate = format!(".rox-tmp-{}-{}-{}", pid, seq, nanos);
         match create_excl_nofollow(parent_fd, &candidate) {
             Ok(file) => {
-                let meta = file.metadata().map_err(|_| SaveError::DestinationUnavailable)?;
+                // Arm cleanup immediately upon exclusive creation — before fstat/metadata or any
+                // other fallible operation — so no hidden `.rox-tmp-*` file can leak on early failure.
+                let mut guard = CleanupGuard {
+                    parent,
+                    name: candidate,
+                    identity: None,
+                    removed: false,
+                };
+                let meta = meta_fn(&file).map_err(|_| SaveError::DestinationUnavailable)?;
                 if !meta.file_type().is_file() {
                     return Err(SaveError::Forbidden);
                 }
-                return Ok(PinnedFile {
-                    file,
-                    name: candidate,
-                    dev: meta.dev(),
-                    ino: meta.ino(),
-                });
+                guard.identity = Some((meta.dev(), meta.ino()));
+                return Ok((file, guard));
             }
             Err(e) => {
                 let errno = e.raw_os_error().unwrap_or(0);
@@ -1078,6 +1110,13 @@ fn allocate_temp_file(parent: &File) -> Result<PinnedFile, SaveError> {
     Err(SaveError::DestinationUnavailable)
 }
 
+fn is_fd_link_fallback_errno(errno: i32) -> bool {
+    // EPERM (1), ENOENT (2), EXDEV (18), EINVAL (22), ENOSYS (38), EOPNOTSUPP/ENOTSUP (95).
+    // Android UID 2000 SELinux policy or restricted /proc may deny /proc/self/fd/<fd> linking,
+    // and FAT32/exFAT/FUSE mounts may reject linkat altogether. EACCES (13) intentionally fails closed.
+    matches!(errno, 1 | 2 | 18 | 22 | 38 | 95)
+}
+
 fn is_hard_link_unsupported_errno(errno: i32) -> bool {
     // EPERM (1), EINVAL (22), ENOSYS (38), EOPNOTSUPP/ENOTSUP (95) on FAT32/exFAT/FUSE.
     matches!(errno, 1 | 22 | 38 | 95)
@@ -1093,69 +1132,213 @@ fn map_promote_err(errno: i32) -> SaveError {
     }
 }
 
-fn candidate_allows_suffix_retry(parent: &File, candidate: &str) -> bool {
-    match lstat_at_path(parent, candidate) {
-        Some(m) => m.file_type().is_file() && !m.file_type().is_symlink(),
-        None => false,
+fn candidate_allows_suffix_retry<FLs>(
+    parent: &File,
+    candidate: &str,
+    lstat_fn: &FLs,
+) -> Result<bool, SaveError>
+where
+    FLs: Fn(&File, &str) -> io::Result<Option<fs::Metadata>>,
+{
+    match lstat_fn(parent, candidate) {
+        Ok(Some(m)) => Ok(m.file_type().is_file() && !m.file_type().is_symlink()),
+        Ok(None) => Ok(false), // ENOENT: target vanished after EEXIST -> refuse blind retry
+        Err(_) => Err(SaveError::DestinationUnavailable),
     }
 }
 
-fn unlink_temp_if_same(parent: &File, temp_name: &str, temp_dev: u64, temp_ino: u64) -> bool {
-    match lstat_at_path(parent, temp_name) {
-        Some(m)
+fn verify_temp_entry_identity<FLs>(
+    parent: &File,
+    temp_name: &str,
+    expected_dev: u64,
+    expected_ino: u64,
+    lstat_fn: &FLs,
+) -> Result<(), SaveError>
+where
+    FLs: Fn(&File, &str) -> io::Result<Option<fs::Metadata>>,
+{
+    match lstat_fn(parent, temp_name) {
+        Ok(Some(m))
             if !m.file_type().is_symlink()
                 && m.file_type().is_file()
-                && m.dev() == temp_dev
-                && m.ino() == temp_ino =>
+                && m.dev() == expected_dev
+                && m.ino() == expected_ino =>
+        {
+            Ok(())
+        }
+        Ok(Some(_)) | Ok(None) => Err(SaveError::Forbidden),
+        Err(_) => Err(SaveError::DestinationUnavailable),
+    }
+}
+
+fn verify_published_entry_identity<FLs>(
+    parent: &File,
+    final_name: &str,
+    expected_dev: u64,
+    expected_ino: u64,
+    lstat_fn: &FLs,
+) -> Result<(), SaveError>
+where
+    FLs: Fn(&File, &str) -> io::Result<Option<fs::Metadata>>,
+{
+    match lstat_fn(parent, final_name) {
+        Ok(Some(m))
+            if !m.file_type().is_symlink()
+                && m.file_type().is_file()
+                && m.dev() == expected_dev
+                && m.ino() == expected_ino =>
+        {
+            Ok(())
+        }
+        Ok(Some(_)) | Ok(None) => {
+            // Only called immediately after a non-clobbering linkat/renameat2 returned Ok(()).
+            let _ = unlinkat_checked(parent.as_raw_fd(), final_name);
+            Err(SaveError::Forbidden)
+        }
+        Err(_) => {
+            let _ = unlinkat_checked(parent.as_raw_fd(), final_name);
+            Err(SaveError::DestinationUnavailable)
+        }
+    }
+}
+
+fn unlink_temp_if_same(
+    parent: &File,
+    temp_name: &str,
+    expected_identity: Option<(u64, u64)>,
+) -> bool {
+    unlink_temp_if_same_with_lstat(parent, temp_name, expected_identity, &lstat_at_path)
+}
+
+fn unlink_temp_if_same_with_lstat<FLs>(
+    parent: &File,
+    temp_name: &str,
+    expected_identity: Option<(u64, u64)>,
+    lstat_fn: &FLs,
+) -> bool
+where
+    FLs: Fn(&File, &str) -> io::Result<Option<fs::Metadata>>,
+{
+    match lstat_fn(parent, temp_name) {
+        Ok(Some(m))
+            if !m.file_type().is_symlink()
+                && m.file_type().is_file()
+                && match expected_identity {
+                    Some((dev, ino)) => m.dev() == dev && m.ino() == ino,
+                    None => true,
+                } =>
         {
             match unlinkat_checked(parent.as_raw_fd(), temp_name) {
                 Ok(()) => true,
                 Err(e) => e.raw_os_error() == Some(2),
             }
         }
-        None => true,
-        Some(_) => false,
+        Ok(None) => true, // ENOENT only
+        Err(_) => false,  // Non-ENOENT lstat error: fail closed (do not treat as absence)
+        Ok(Some(_)) => false,
     }
 }
 
-fn promote_temp_nonclobbering<FL, FR>(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PromoteMode {
+    FdLink,
+    PathLink,
+    RenameNoReplace,
+}
+
+/// Promotes the verified temporary file into `parent` without clobbering any existing entry.
+///
+/// Prefers fd-based promotion (`linkat(AT_FDCWD, "/proc/self/fd/<fd>", parent_fd, name, AT_SYMLINK_FOLLOW)`),
+/// which binds directly to the verified open descriptor and eliminates pathname swap TOCTOU.
+///
+/// Residual limitation: on filesystems or SELinux policies that reject `/proc/self/fd/<fd>` linking
+/// (`EPERM`, `ENOENT`, `EXDEV`, `EINVAL`, `ENOSYS`, or `EOPNOTSUPP`) — e.g., `vfat`/`exfat` USB mounts
+/// or restricted Android `UID 2000` SELinux contexts — promotion falls back to pathname `linkat` and
+/// then `renameat2(RENAME_NOREPLACE)`. Both fallback modes verify exact `(dev, ino)` (non-symlink
+/// regular file) immediately before promotion and immediately confirm `(dev, ino)` of `final_name`
+/// post-promotion (unlinking `final_name` and failing closed on mismatch). On such filesystems a
+/// concurrent writer with directory write access retains a narrow race window between the stat check
+/// and the pathname syscall (and an unverified entry could be briefly visible prior to unlink).
+/// True zero-TOCTOU promotion requires kernel/policy support for fd-based `linkat`.
+#[allow(clippy::too_many_arguments)]
+fn promote_temp_nonclobbering<FF, FL, FR, FLs>(
     parent: &File,
+    temp_fd: i32,
     temp_name: &str,
     temp_dev: u64,
     temp_ino: u64,
     base: &str,
+    fd_link_fn: FF,
     link_fn: FL,
     rename_noreplace_fn: FR,
+    lstat_fn: &FLs,
 ) -> Result<(String, bool), SaveError>
 where
+    FF: Fn(i32, i32, &str) -> io::Result<()>,
     FL: Fn(i32, &str, &str) -> io::Result<()>,
     FR: Fn(i32, &str, &str) -> io::Result<()>,
+    FLs: Fn(&File, &str) -> io::Result<Option<fs::Metadata>>,
 {
     let parent_fd = parent.as_raw_fd();
-    let mut use_rename_noreplace = false;
+    let mut mode = PromoteMode::FdLink;
     for idx in 0..=MAX_SUFFIX {
         let candidate = if idx == 0 {
             base.to_string()
         } else {
             format!("{}-{}", idx, base)
         };
-        if !use_rename_noreplace {
-            match link_fn(parent_fd, temp_name, &candidate) {
+        if mode == PromoteMode::FdLink {
+            match fd_link_fn(temp_fd, parent_fd, &candidate) {
                 Ok(()) => {
                     let _ = parent.sync_all();
-                    let removed = unlink_temp_if_same(parent, temp_name, temp_dev, temp_ino);
+                    let removed = unlink_temp_if_same_with_lstat(
+                        parent,
+                        temp_name,
+                        Some((temp_dev, temp_ino)),
+                        lstat_fn,
+                    );
                     return Ok((candidate, removed));
                 }
                 Err(e) => {
                     let errno = e.raw_os_error().unwrap_or(0);
                     if errno == 17 {
-                        if candidate_allows_suffix_retry(parent, &candidate) {
+                        if candidate_allows_suffix_retry(parent, &candidate, lstat_fn)? {
+                            continue;
+                        }
+                        return Err(SaveError::Forbidden);
+                    }
+                    if is_fd_link_fallback_errno(errno) {
+                        mode = PromoteMode::PathLink;
+                    } else {
+                        return Err(map_promote_err(errno));
+                    }
+                }
+            }
+        }
+        if mode == PromoteMode::PathLink {
+            verify_temp_entry_identity(parent, temp_name, temp_dev, temp_ino, lstat_fn)?;
+            match link_fn(parent_fd, temp_name, &candidate) {
+                Ok(()) => {
+                    verify_published_entry_identity(parent, &candidate, temp_dev, temp_ino, lstat_fn)?;
+                    let _ = parent.sync_all();
+                    let removed = unlink_temp_if_same_with_lstat(
+                        parent,
+                        temp_name,
+                        Some((temp_dev, temp_ino)),
+                        lstat_fn,
+                    );
+                    return Ok((candidate, removed));
+                }
+                Err(e) => {
+                    let errno = e.raw_os_error().unwrap_or(0);
+                    if errno == 17 {
+                        if candidate_allows_suffix_retry(parent, &candidate, lstat_fn)? {
                             continue;
                         }
                         return Err(SaveError::Forbidden);
                     }
                     if is_hard_link_unsupported_errno(errno) {
-                        use_rename_noreplace = true;
+                        mode = PromoteMode::RenameNoReplace;
                     } else {
                         return Err(map_promote_err(errno));
                     }
@@ -1164,15 +1347,17 @@ where
         }
         // Fallback for filesystems without hard links (e.g., FAT32/exFAT): atomic RENAME_NOREPLACE.
         // If unsupported too, fail safely without overwriting any existing target.
+        verify_temp_entry_identity(parent, temp_name, temp_dev, temp_ino, lstat_fn)?;
         match rename_noreplace_fn(parent_fd, temp_name, &candidate) {
             Ok(()) => {
+                verify_published_entry_identity(parent, &candidate, temp_dev, temp_ino, lstat_fn)?;
                 let _ = parent.sync_all();
                 return Ok((candidate, true));
             }
             Err(e) => {
                 let errno = e.raw_os_error().unwrap_or(0);
                 if errno == 17 {
-                    if candidate_allows_suffix_retry(parent, &candidate) {
+                    if candidate_allows_suffix_retry(parent, &candidate, lstat_fn)? {
                         continue;
                     }
                     return Err(SaveError::Forbidden);
@@ -1184,17 +1369,24 @@ where
     Err(SaveError::DestinationUnavailable)
 }
 
-fn lstat_at_path(parent: &File, name: &str) -> Option<fs::Metadata> {
-    // Use /proc/self/fd/<fd>/<name> via symlink_metadata to stay anchored to the pinned parent fd.
+fn lstat_at_path(parent: &File, name: &str) -> io::Result<Option<fs::Metadata>> {
+    if name.is_empty() || name.contains('/') || name.contains('\0') {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid name"));
+    }
+    // Use /proc/self/fd/<fd>/<name> via symlink_metadata (AT_SYMLINK_NOFOLLOW) to stay anchored
+    // to the pinned parent fd. Only ENOENT (2) denotes absence; all other errors propagate.
     let proc_path = format!("/proc/self/fd/{}/{}", parent.as_raw_fd(), name);
-    fs::symlink_metadata(proc_path).ok()
+    match fs::symlink_metadata(proc_path) {
+        Ok(m) => Ok(Some(m)),
+        Err(e) if e.raw_os_error() == Some(2) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 struct CleanupGuard<'a> {
     parent: &'a File,
-    name: &'a str,
-    dev: u64,
-    ino: u64,
+    name: String,
+    identity: Option<(u64, u64)>,
     removed: bool,
 }
 
@@ -1203,8 +1395,8 @@ impl Drop for CleanupGuard<'_> {
         if self.removed {
             return;
         }
-        // Only remove the exact non-symlink hidden temp file this operation created.
-        self.removed = unlink_temp_if_same(self.parent, self.name, self.dev, self.ino);
+        // Only remove a non-symlink regular hidden temp file matching our identity (if captured).
+        self.removed = unlink_temp_if_same(self.parent, &self.name, self.identity);
     }
 }
 
@@ -1235,13 +1427,15 @@ pub fn save_stream_with_cancel<R: Read>(
             f.flush()?;
             f.sync_all()
         },
+        linkat_from_fd_checked,
         linkat_checked,
         renameat2_noreplace_checked,
+        lstat_at_path,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn save_stream_with_ops<R, FW, FS, FL, FR>(
+fn save_stream_with_ops<R, FW, FS, FF, FL, FR, FLs>(
     reader: &mut R,
     meta: &SaveMeta,
     fs: &dyn DestinationFs,
@@ -1249,15 +1443,19 @@ fn save_stream_with_ops<R, FW, FS, FL, FR>(
     max_duration: Duration,
     write_fn: FW,
     sync_fn: FS,
+    fd_link_fn: FF,
     link_fn: FL,
     rename_noreplace_fn: FR,
+    lstat_fn: FLs,
 ) -> Result<Receipt, SaveError>
 where
     R: Read,
     FW: Fn(&mut File, &[u8]) -> io::Result<()>,
     FS: Fn(&mut File) -> io::Result<()>,
+    FF: Fn(i32, i32, &str) -> io::Result<()>,
     FL: Fn(i32, &str, &str) -> io::Result<()>,
     FR: Fn(i32, &str, &str) -> io::Result<()>,
+    FLs: Fn(&File, &str) -> io::Result<Option<fs::Metadata>>,
 {
     validate_basename(&meta.filename)?;
     if meta.content_length > MAX_SAVE_BYTES {
@@ -1268,21 +1466,22 @@ where
     let initial_avail = fs.available_bytes(&parent).map_err(|_| SaveError::Unavailable)?;
     check_reserve(initial_avail, meta.content_length)?;
 
-    // Fast-fail if an existing entry at the base name is a symlink or non-regular file.
-    // Authoritative non-clobber enforcement still happens atomically during promotion.
-    if let Some(m) = lstat_at_path(&parent, &meta.filename) {
-        if m.file_type().is_symlink() || !m.file_type().is_file() {
-            return Err(SaveError::Forbidden);
+    // Fast-fail if an existing entry at the base name is a symlink or non-regular file, or if
+    // lstat fails with anything other than ENOENT. Authoritative non-clobber enforcement still
+    // happens atomically during promotion.
+    match lstat_fn(&parent, &meta.filename) {
+        Ok(Some(m)) => {
+            if m.file_type().is_symlink() || !m.file_type().is_file() {
+                return Err(SaveError::Forbidden);
+            }
         }
+        Ok(None) => {}
+        Err(_) => return Err(SaveError::DestinationUnavailable),
     }
 
-    let mut pinned = allocate_temp_file(&parent)?;
-    let mut guard = CleanupGuard {
-        parent: &parent,
-        name: &pinned.name,
-        dev: pinned.dev,
-        ino: pinned.ino,
-        removed: false,
+    let (mut temp_file, mut guard) = allocate_temp_file_with_meta(&parent, |f| f.metadata())?;
+    let Some((pinned_dev, pinned_ino)) = guard.identity else {
+        return Err(SaveError::DestinationUnavailable);
     };
 
     let started = Instant::now();
@@ -1302,7 +1501,7 @@ where
             Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => return Err(SaveError::Incomplete),
         };
-        if let Err(e) = write_fn(&mut pinned.file, &buf[..n]) {
+        if let Err(e) = write_fn(&mut temp_file, &buf[..n]) {
             let errno = e.raw_os_error().unwrap_or(0);
             if errno == 28 {
                 return Err(SaveError::InsufficientStorage);
@@ -1341,7 +1540,7 @@ where
         return Err(SaveError::Incomplete);
     }
 
-    sync_fn(&mut pinned.file).map_err(|e| {
+    sync_fn(&mut temp_file).map_err(|e| {
         if e.raw_os_error() == Some(28) {
             SaveError::InsufficientStorage
         } else {
@@ -1349,13 +1548,12 @@ where
         }
     })?;
 
-    let final_meta = pinned
-        .file
+    let final_meta = temp_file
         .metadata()
         .map_err(|_| SaveError::DestinationUnavailable)?;
     if !final_meta.file_type().is_file()
-        || final_meta.dev() != pinned.dev
-        || final_meta.ino() != pinned.ino
+        || final_meta.dev() != pinned_dev
+        || final_meta.ino() != pinned_ino
         || final_meta.len() != meta.content_length
     {
         return Err(SaveError::DestinationUnavailable);
@@ -1367,12 +1565,15 @@ where
 
     let (final_name, temp_removed) = promote_temp_nonclobbering(
         &parent,
-        &pinned.name,
-        pinned.dev,
-        pinned.ino,
+        temp_file.as_raw_fd(),
+        &guard.name,
+        pinned_dev,
+        pinned_ino,
         &meta.filename,
+        fd_link_fn,
         link_fn,
         rename_noreplace_fn,
+        &lstat_fn,
     )?;
     guard.removed = temp_removed;
     Ok(Receipt {
@@ -1853,8 +2054,10 @@ mod tests {
                 f.flush()?;
                 f.sync_all()
             },
+            linkat_from_fd_checked,
             linkat_checked,
             renameat2_noreplace_checked,
+            lstat_at_path,
         );
         assert_eq!(werr, Err(SaveError::DestinationUnavailable));
         assert!(!dl_dir.join("writefail.bin").exists());
@@ -1873,8 +2076,10 @@ mod tests {
             MAX_TRANSFER_DURATION,
             |f, buf| f.write_all(buf),
             |_f| Err(io::Error::from_raw_os_error(28)),
+            linkat_from_fd_checked,
             linkat_checked,
             renameat2_noreplace_checked,
+            lstat_at_path,
         );
         assert_eq!(serr, Err(SaveError::InsufficientStorage));
         assert!(!dl_dir.join("syncfail.bin").exists());
@@ -1897,8 +2102,10 @@ mod tests {
                 f.flush()?;
                 f.sync_all()
             },
+            |_tfd, _pfd, _new| Err(io::Error::from_raw_os_error(1)), // EPERM
             |_fd, _old, _new| Err(io::Error::from_raw_os_error(1)), // EPERM
             renameat2_noreplace_checked,
+            lstat_at_path,
         )
         .unwrap();
         let r2 = save_stream_with_ops(
@@ -1916,8 +2123,10 @@ mod tests {
                 f.flush()?;
                 f.sync_all()
             },
+            |_tfd, _pfd, _new| Err(io::Error::from_raw_os_error(95)), // EOPNOTSUPP
             |_fd, _old, _new| Err(io::Error::from_raw_os_error(95)), // EOPNOTSUPP
             renameat2_noreplace_checked,
+            lstat_at_path,
         )
         .unwrap();
         assert_eq!(r1.name, "usb.bin");
@@ -1942,12 +2151,276 @@ mod tests {
                 f.flush()?;
                 f.sync_all()
             },
+            |_tfd, _pfd, _new| Err(io::Error::from_raw_os_error(95)),
             |_fd, _old, _new| Err(io::Error::from_raw_os_error(95)),
             |_fd, _old, _new| Err(io::Error::from_raw_os_error(95)),
+            lstat_at_path,
         );
         assert_eq!(both_unsupported, Err(SaveError::DestinationUnavailable));
         assert_eq!(fs::read(dl_dir.join("usb.bin")).unwrap(), b"first");
         no_tmps();
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_temp_pathname_swap_cannot_publish_unverified_file_or_symlink() {
+        let root = temp_root();
+        let parent = open_anchored(&root, &["Download", "Rox"], 0).unwrap();
+        let dl_dir = root.join("Download/Rox");
+
+        // (A1) Swap replacing temp_name while fd is open (nlink drops to 0): kernel rejects
+        // /proc/self/fd linkat with ENOENT, fallback pre-check catches swapped (dev, ino),
+        // returns Forbidden, and leaves attacker's entry untouched without publishing safe.bin.
+        let (mut verified_a1, mut guard_a1) =
+            allocate_temp_file_with_meta(&parent, |f| f.metadata()).unwrap();
+        verified_a1.write_all(b"verified-data-1").unwrap();
+        verified_a1.sync_all().unwrap();
+        let (dev_a1, ino_a1) = guard_a1.identity.unwrap();
+        let tmp_path_a1 = dl_dir.join(&guard_a1.name);
+        let evil_a1 = dl_dir.join("evil-a1.bin");
+        fs::write(&evil_a1, b"attacker-data-1").unwrap();
+        fs::rename(&evil_a1, &tmp_path_a1).unwrap();
+
+        let res_a1 = promote_temp_nonclobbering(
+            &parent,
+            verified_a1.as_raw_fd(),
+            &guard_a1.name,
+            dev_a1,
+            ino_a1,
+            "safe-a1.bin",
+            linkat_from_fd_checked,
+            linkat_checked,
+            renameat2_noreplace_checked,
+            &lstat_at_path,
+        );
+        assert_eq!(res_a1, Err(SaveError::Forbidden));
+        assert!(fs::symlink_metadata(dl_dir.join("safe-a1.bin")).is_err());
+        assert_eq!(fs::read(&tmp_path_a1).unwrap(), b"attacker-data-1");
+        guard_a1.removed = true;
+        drop(guard_a1);
+        let _ = fs::remove_file(&tmp_path_a1);
+
+        // (A2) True fd-based promotion while verified inode still has nlink >= 1: even if temp_name
+        // is swapped to attacker data before promotion, linkat(/proc/self/fd/<fd>) publishes the
+        // verified inode and leaves attacker's swapped entry at temp_name untouched.
+        let (mut verified_a2, mut guard_a2) =
+            allocate_temp_file_with_meta(&parent, |f| f.metadata()).unwrap();
+        verified_a2.write_all(b"verified-data-2").unwrap();
+        verified_a2.sync_all().unwrap();
+        let (dev_a2, ino_a2) = guard_a2.identity.unwrap();
+        let tmp_path_a2 = dl_dir.join(&guard_a2.name);
+        let pin_a2 = dl_dir.join("pin-a2.bin");
+        fs::hard_link(&tmp_path_a2, &pin_a2).unwrap();
+        let evil_a2 = dl_dir.join("evil-a2.bin");
+        fs::write(&evil_a2, b"attacker-data-2").unwrap();
+        fs::rename(&evil_a2, &tmp_path_a2).unwrap();
+
+        let (name_a2, removed_a2) = promote_temp_nonclobbering(
+            &parent,
+            verified_a2.as_raw_fd(),
+            &guard_a2.name,
+            dev_a2,
+            ino_a2,
+            "safe-a2.bin",
+            linkat_from_fd_checked,
+            linkat_checked,
+            renameat2_noreplace_checked,
+            &lstat_at_path,
+        )
+        .unwrap();
+        guard_a2.removed = removed_a2;
+        assert_eq!(name_a2, "safe-a2.bin");
+        assert!(!removed_a2); // Must not unlink attacker's swapped entry at temp_name
+        assert_eq!(fs::read(dl_dir.join("safe-a2.bin")).unwrap(), b"verified-data-2");
+        assert_eq!(fs::read(&tmp_path_a2).unwrap(), b"attacker-data-2");
+        let _ = fs::remove_file(&pin_a2);
+        let _ = fs::remove_file(&tmp_path_a2);
+
+        // (B) When /proc/self/fd linkat falls back (EPERM), a pre-promotion swap to an unverified
+        // file or symlink is caught by exact (dev, ino) check and never passed to link/rename.
+        for swap_symlink in [false, true] {
+            let (mut verified_b, guard_b) =
+                allocate_temp_file_with_meta(&parent, |f| f.metadata()).unwrap();
+            verified_b.write_all(b"good").unwrap();
+            verified_b.sync_all().unwrap();
+            let (dev_b, ino_b) = guard_b.identity.unwrap();
+            let tmp_path_b = dl_dir.join(&guard_b.name);
+            fs::remove_file(&tmp_path_b).unwrap();
+            if swap_symlink {
+                symlink("/etc/hosts", &tmp_path_b).unwrap();
+            } else {
+                fs::write(&tmp_path_b, b"evil").unwrap();
+            }
+            let target_name = if swap_symlink { "swapped-sym.bin" } else { "swapped-file.bin" };
+            let called_fallback = std::cell::Cell::new(false);
+            let res = promote_temp_nonclobbering(
+                &parent,
+                verified_b.as_raw_fd(),
+                &guard_b.name,
+                dev_b,
+                ino_b,
+                target_name,
+                |_tfd, _pfd, _new| Err(io::Error::from_raw_os_error(1)), // EPERM -> fallback
+                |_fd, _old, _new| {
+                    called_fallback.set(true);
+                    Ok(())
+                },
+                |_fd, _old, _new| {
+                    called_fallback.set(true);
+                    Ok(())
+                },
+                &lstat_at_path,
+            );
+            assert_eq!(res, Err(SaveError::Forbidden));
+            assert!(!called_fallback.get());
+            assert!(fs::symlink_metadata(dl_dir.join(target_name)).is_err());
+            drop(guard_b);
+            let _ = fs::remove_file(&tmp_path_b);
+        }
+
+        // (C) Simulated TOCTOU swap *inside* fallback renameat2 (between pre-check and rename)
+        // is caught by post-promotion (dev, ino) verification, unlinked immediately, and fails closed.
+        for swap_symlink in [false, true] {
+            let (mut verified_c, guard_c) =
+                allocate_temp_file_with_meta(&parent, |f| f.metadata()).unwrap();
+            verified_c.write_all(b"good-c").unwrap();
+            verified_c.sync_all().unwrap();
+            let (dev_c, ino_c) = guard_c.identity.unwrap();
+            let target_name = if swap_symlink { "race-sym.bin" } else { "race-file.bin" };
+            let dl_clone = dl_dir.clone();
+            let res = promote_temp_nonclobbering(
+                &parent,
+                verified_c.as_raw_fd(),
+                &guard_c.name,
+                dev_c,
+                ino_c,
+                target_name,
+                |_tfd, _pfd, _new| Err(io::Error::from_raw_os_error(1)), // EPERM
+                |_fd, _old, _new| Err(io::Error::from_raw_os_error(95)), // EOPNOTSUPP -> rename
+                |pfd, old, new| {
+                    // Inject swap after pre-check right before pathname rename publishes `new`.
+                    let old_path = dl_clone.join(old);
+                    let _ = fs::remove_file(&old_path);
+                    if swap_symlink {
+                        symlink("/etc/hosts", &old_path)?;
+                    } else {
+                        fs::write(&old_path, b"evil-race")?;
+                    }
+                    renameat2_noreplace_checked(pfd, old, new)
+                },
+                &lstat_at_path,
+            );
+            assert_eq!(res, Err(SaveError::Forbidden));
+            let err = fs::symlink_metadata(dl_dir.join(target_name)).unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(2)); // Unlinked so not left published
+            drop(guard_c);
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_cleanup_guard_armed_before_metadata_and_lstat_non_enoent_fails_closed() {
+        let root = temp_root();
+        let parent = open_anchored(&root, &["Download", "Rox"], 0).unwrap();
+        let dl_dir = root.join("Download/Rox");
+        let no_tmps = || {
+            let tmps: Vec<String> = fs::read_dir(&dl_dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with(".rox-tmp-"))
+                .collect();
+            assert!(tmps.is_empty(), "leaked temp files: {:?}", tmps);
+        };
+
+        // (a) Early metadata failure right after exclusive temp-file creation still unlinks `.rox-tmp-*`.
+        let err = allocate_temp_file_with_meta(&parent, |_f| {
+            Err(io::Error::from_raw_os_error(5)) // EIO
+        });
+        assert!(matches!(err, Err(SaveError::DestinationUnavailable)));
+        no_tmps();
+
+        // (b) Non-ENOENT lstat errors (EACCES, EIO, ENAMETOOLONG) fail closed instead of looking absent.
+        let fs_ok = TempFs {
+            dir: root.clone(),
+            avail: MIN_FREE_RESERVE + 1024 * 1024,
+            mounted: true,
+        };
+        let never = || false;
+        for errno in [13, 5, 36] {
+            // Pre-check rejects non-ENOENT lstat error.
+            let pre = save_stream_with_ops(
+                &mut Cursor::new(b"abc".to_vec()),
+                &SaveMeta {
+                    destination: Destination::Download,
+                    filename: "statfail.bin".into(),
+                    content_length: 3,
+                },
+                &fs_ok,
+                &never,
+                MAX_TRANSFER_DURATION,
+                |f, buf| f.write_all(buf),
+                |f| {
+                    f.flush()?;
+                    f.sync_all()
+                },
+                linkat_from_fd_checked,
+                linkat_checked,
+                renameat2_noreplace_checked,
+                |_p, _n| Err(io::Error::from_raw_os_error(errno)),
+            );
+            assert_eq!(pre, Err(SaveError::DestinationUnavailable));
+            no_tmps();
+
+            // EEXIST suffix check fails closed on non-ENOENT lstat error and cleans up temp file.
+            let target = format!("exists-{}.bin", errno);
+            fs::write(dl_dir.join(&target), b"orig").unwrap();
+            let hit = std::cell::Cell::new(false);
+            let suffix_err = save_stream_with_ops(
+                &mut Cursor::new(b"new".to_vec()),
+                &SaveMeta {
+                    destination: Destination::Download,
+                    filename: target.clone(),
+                    content_length: 3,
+                },
+                &fs_ok,
+                &never,
+                MAX_TRANSFER_DURATION,
+                |f, buf| f.write_all(buf),
+                |f| {
+                    f.flush()?;
+                    f.sync_all()
+                },
+                linkat_from_fd_checked,
+                linkat_checked,
+                renameat2_noreplace_checked,
+                |p, name| {
+                    if name == target {
+                        // First call (pre-check) returns regular file; second call (after EEXIST) errors.
+                        if hit.replace(true) {
+                            return Err(io::Error::from_raw_os_error(errno));
+                        }
+                    }
+                    lstat_at_path(p, name)
+                },
+            );
+            assert!(hit.get());
+            assert_eq!(suffix_err, Err(SaveError::DestinationUnavailable));
+            no_tmps();
+
+            // unlink_temp_if_same_with_lstat does not report removed=true on non-ENOENT errors.
+            assert!(!unlink_temp_if_same_with_lstat(
+                &parent,
+                ".rox-tmp-fake",
+                Some((1, 2)),
+                &|_p, _n| Err(io::Error::from_raw_os_error(errno)),
+            ));
+        }
+
+        // Only real ENOENT (2) maps to Ok(None).
+        assert!(lstat_at_path(&parent, "definitely-missing-entry").unwrap().is_none());
 
         let _ = fs::remove_dir_all(&root);
     }

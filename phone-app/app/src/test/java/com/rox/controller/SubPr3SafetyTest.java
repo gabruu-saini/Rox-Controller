@@ -422,4 +422,122 @@ public class SubPr3SafetyTest {
         assertFalse(validApply.contains("pm disable-user --user 0 com.custom.oem.home"));
         assertFalse(validApply.contains("pm disable-user --user 0 com.google.android.tvlauncher"));
     }
+
+    @Test
+    public void homeInventoryFallbackStrictlyBlocksCorruptNonZeroAndUtf8Oversized() {
+        // (a) Standalone "Activity #0:" and malformed component lines mark sawPartialOrCorrupt and block fallback.
+        String standaloneHeader = "  Activity #0:\n";
+        TvProvisioner.HomeQueryResult hdrParsed = TvProvisioner.parseHomeActivitiesStrict(standaloneHeader);
+        assertFalse(hdrParsed.valid);
+        assertTrue(hdrParsed.sawPartialOrCorrupt);
+        java.util.List<String> hdrCalls = new java.util.ArrayList<>();
+        TvProvisioner.HomeQueryResult hdrRes = TvProvisioner.queryHomeActivitiesStrictWithFallback(cmd -> {
+            hdrCalls.add(cmd);
+            return TvProvisioner.CMD_QUERY_HOME_PRIMARY.equals(cmd)
+                    ? standaloneHeader
+                    : "com.google.android.tvlauncher/.MainActivity\n";
+        });
+        assertFalse(hdrRes.valid);
+        assertEquals(Collections.singletonList(TvProvisioner.CMD_QUERY_HOME_PRIMARY), hdrCalls);
+
+        String malformedComp = "com.google.android.tvlauncher/bad..component\n";
+        assertTrue(TvProvisioner.parseHomeComponentStrict(malformedComp).sawPartialOrCorrupt);
+        java.util.List<String> compCalls = new java.util.ArrayList<>();
+        TvProvisioner.HomeComponentResult compRes = TvProvisioner.resolveHomeComponentStrictWithFallback(cmd -> {
+            compCalls.add(cmd);
+            return TvProvisioner.CMD_RESOLVE_HOME_PRIMARY.equals(cmd)
+                    ? malformedComp
+                    : "com.google.android.tvlauncher/.MainActivity\n";
+        });
+        assertFalse(compRes.valid);
+        assertEquals(Collections.singletonList(TvProvisioner.CMD_RESOLVE_HOME_PRIMARY), compCalls);
+
+        // (b) Non-zero exits with partial stdout, partial stderr, mixed unavailable+partial, or empty output block fallback.
+        for (AdbTransport.ShellResult badExit : Arrays.asList(
+                new AdbTransport.ShellResult(1, "  Activity #0:\n", ""),
+                new AdbTransport.ShellResult(255, "", "com.google.android.tvlauncher/.MainActivity\n"),
+                new AdbTransport.ShellResult(127, "  Activity #0:\n", "/system/bin/sh: cmd: not found\n"),
+                new AdbTransport.ShellResult(255, "Unknown command: query-activities\nActivity #0:\n", ""),
+                new AdbTransport.ShellResult(1, "", "")
+        )) {
+            java.util.List<String> exitCalls = new java.util.ArrayList<>();
+            TvProvisioner.HomeQueryResult res = TvProvisioner.queryHomeActivitiesFromShell(cmd -> {
+                exitCalls.add(cmd);
+                return TvProvisioner.CMD_QUERY_HOME_PRIMARY.equals(cmd)
+                        ? badExit
+                        : new AdbTransport.ShellResult(0, "com.google.android.tvlauncher/.MainActivity\n", "");
+            });
+            assertFalse("Expected fail-closed for " + badExit, res.valid);
+            assertEquals("Unexpected fallback for " + badExit,
+                    Collections.singletonList(TvProvisioner.CMD_QUERY_HOME_PRIMARY), exitCalls);
+        }
+
+        // (c) Multi-byte UTF-8 exceeding 65,536 bytes while under 65,536 UTF-16 chars fails closed.
+        StringBuilder multibyte = new StringBuilder(22_000);
+        for (int i = 0; i < 22_000; i++) multibyte.append('\u4E2D'); // 3 UTF-8 bytes per UTF-16 char => 66,000 B
+        String overBytes = multibyte.toString();
+        assertTrue(overBytes.length() < TvProvisioner.MAX_HOME_OUTPUT_BYTES);
+        assertTrue(overBytes.getBytes(StandardCharsets.UTF_8).length > TvProvisioner.MAX_HOME_OUTPUT_BYTES);
+        assertTrue(TvProvisioner.exceedsHomeOutputByteLimit(overBytes));
+        assertFalse(TvProvisioner.parseHomeActivitiesStrict(overBytes).valid);
+        assertFalse(TvProvisioner.parseHomeComponentStrict(overBytes).valid);
+        java.util.List<String> mbCalls = new java.util.ArrayList<>();
+        assertFalse(TvProvisioner.queryHomeActivitiesFromShell(cmd -> {
+            mbCalls.add(cmd);
+            return new AdbTransport.ShellResult(0, overBytes, "");
+        }).valid);
+        assertEquals(Collections.singletonList(TvProvisioner.CMD_QUERY_HOME_PRIMARY), mbCalls);
+
+        // Combined stdout + stderr > 65,536 UTF-8 bytes also fails closed.
+        StringBuilder halfMb = new StringBuilder(12_000);
+        for (int i = 0; i < 12_000; i++) halfMb.append('\u4E2D'); // 36,000 B each => 72,000 B combined
+        String half = halfMb.toString();
+        assertFalse(TvProvisioner.queryHomeActivitiesFromShell(cmd ->
+                new AdbTransport.ShellResult(255, half, half)).valid);
+
+        // (d) Confirmed command unavailability on stdout/stderr still falls back cleanly.
+        String validListing = "2 activities found:\n"
+                + "  Activity #0:\n"
+                + "    priority=2 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=true\n"
+                + "    com.google.android.tvlauncher/.MainActivity\n"
+                + "  Activity #1:\n"
+                + "    priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=true\n"
+                + "    com.rox.controller.tv/.HomeActivity\n";
+        java.util.List<String> fbCalls = new java.util.ArrayList<>();
+        TvProvisioner.HomeQueryResult fbOk = TvProvisioner.queryHomeActivitiesFromShell(cmd -> {
+            fbCalls.add(cmd);
+            if (TvProvisioner.CMD_QUERY_HOME_PRIMARY.equals(cmd)) {
+                return new AdbTransport.ShellResult(127, "", "/system/bin/sh: cmd: not found\n");
+            }
+            if (TvProvisioner.CMD_QUERY_HOME_INTENT_FALLBACK.equals(cmd)) {
+                return new AdbTransport.ShellResult(255, "", "Unknown command: query-intent-activities\n");
+            }
+            return new AdbTransport.ShellResult(0, validListing, "");
+        });
+        assertTrue(fbOk.valid);
+        assertEquals(Arrays.asList(
+                TvProvisioner.CMD_QUERY_HOME_PRIMARY,
+                TvProvisioner.CMD_QUERY_HOME_INTENT_FALLBACK,
+                TvProvisioner.CMD_QUERY_HOME_PM_FALLBACK
+        ), fbCalls);
+        assertEquals(Arrays.asList(
+                "com.google.android.tvlauncher/.MainActivity",
+                "com.rox.controller.tv/.HomeActivity"
+        ), fbOk.components);
+
+        java.util.List<String> resolveFbCalls = new java.util.ArrayList<>();
+        TvProvisioner.HomeComponentResult resolveOk = TvProvisioner.resolveHomeComponentFromShell(cmd -> {
+            resolveFbCalls.add(cmd);
+            if (TvProvisioner.CMD_RESOLVE_HOME_PRIMARY.equals(cmd)) {
+                return new AdbTransport.ShellResult(1, "Error: unknown command 'resolve-activity'\n", "");
+            }
+            return new AdbTransport.ShellResult(0, "com.google.android.tvlauncher/.MainActivity\n", "");
+        });
+        assertTrue(resolveOk.valid);
+        assertEquals("com.google.android.tvlauncher/.MainActivity", resolveOk.component);
+        assertEquals(Arrays.asList(
+                TvProvisioner.CMD_RESOLVE_HOME_PRIMARY,
+                TvProvisioner.CMD_RESOLVE_HOME_PM_FALLBACK
+        ), resolveFbCalls);
+    }
 }
