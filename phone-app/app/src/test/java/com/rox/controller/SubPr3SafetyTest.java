@@ -488,12 +488,59 @@ public class SubPr3SafetyTest {
         }).valid);
         assertEquals(Collections.singletonList(TvProvisioner.CMD_QUERY_HOME_PRIMARY), mbCalls);
 
-        // Combined stdout + stderr > 65,536 UTF-8 bytes also fails closed.
-        StringBuilder halfMb = new StringBuilder(12_000);
-        for (int i = 0; i < 12_000; i++) halfMb.append('\u4E2D'); // 36,000 B each => 72,000 B combined
-        String half = halfMb.toString();
-        assertFalse(TvProvisioner.queryHomeActivitiesFromShell(cmd ->
-                new AdbTransport.ShellResult(255, half, half)).valid);
+        // Combined stdout + stderr > 65,536 UTF-8 bytes fails closed even when BOTH halves
+        // consist exclusively of individually valid HOME_CMD_UNAVAILABLE_LINE diagnostics under 65,536 B.
+        String validDiagLine = "Unknown command: query-activities\n"; // 34 UTF-8 bytes
+        StringBuilder halfValidBuf = new StringBuilder(34_000);
+        for (int i = 0; i < 1_000; i++) halfValidBuf.append(validDiagLine); // 34,000 B each => 68,000 B combined
+        String halfValid = halfValidBuf.toString();
+        assertTrue(halfValid.getBytes(StandardCharsets.UTF_8).length < TvProvisioner.MAX_HOME_OUTPUT_BYTES);
+        assertTrue(halfValid.getBytes(StandardCharsets.UTF_8).length * 2 > TvProvisioner.MAX_HOME_OUTPUT_BYTES);
+        assertTrue(TvProvisioner.isConfirmedCommandUnavailable(halfValid, ""));
+        assertTrue(TvProvisioner.isConfirmedCommandUnavailable("", halfValid));
+        assertFalse(TvProvisioner.isConfirmedCommandUnavailable(halfValid, halfValid));
+        java.util.List<String> combinedCapCalls = new java.util.ArrayList<>();
+        assertFalse(TvProvisioner.queryHomeActivitiesFromShell(cmd -> {
+            combinedCapCalls.add(cmd);
+            return TvProvisioner.CMD_QUERY_HOME_PRIMARY.equals(cmd)
+                    ? new AdbTransport.ShellResult(255, halfValid, halfValid)
+                    : new AdbTransport.ShellResult(0, "com.google.android.tvlauncher/.MainActivity\n", "");
+        }).valid);
+        assertEquals(Collections.singletonList(TvProvisioner.CMD_QUERY_HOME_PRIMARY), combinedCapCalls);
+
+        // Bare "Unknown command" and unrelated command names must NOT trigger fallback.
+        for (String badDiag : Arrays.asList(
+                "Unknown command\n",
+                "Unknown command.\n",
+                "Error: unknown command\n",
+                "Unknown command: foo\n",
+                "Error: unknown command 'foo'\n",
+                "Error: unknown command 'package'\n",
+                "Unknown command: list-packages\n",
+                "Unknown command: 'resolve-activity\n"
+        )) {
+            assertFalse("Unexpected match for: " + badDiag,
+                    TvProvisioner.isConfirmedCommandUnavailable(badDiag, ""));
+            java.util.List<String> qCalls = new java.util.ArrayList<>();
+            assertFalse(TvProvisioner.queryHomeActivitiesFromShell(cmd -> {
+                qCalls.add(cmd);
+                return TvProvisioner.CMD_QUERY_HOME_PRIMARY.equals(cmd)
+                        ? new AdbTransport.ShellResult(255, "", badDiag)
+                        : new AdbTransport.ShellResult(0, "com.google.android.tvlauncher/.MainActivity\n", "");
+            }).valid);
+            assertEquals("Unexpected query fallback for: " + badDiag,
+                    Collections.singletonList(TvProvisioner.CMD_QUERY_HOME_PRIMARY), qCalls);
+
+            java.util.List<String> rCalls = new java.util.ArrayList<>();
+            assertFalse(TvProvisioner.resolveHomeComponentFromShell(cmd -> {
+                rCalls.add(cmd);
+                return TvProvisioner.CMD_RESOLVE_HOME_PRIMARY.equals(cmd)
+                        ? new AdbTransport.ShellResult(255, badDiag, "")
+                        : new AdbTransport.ShellResult(0, "com.google.android.tvlauncher/.MainActivity\n", "");
+            }).valid);
+            assertEquals("Unexpected resolve fallback for: " + badDiag,
+                    Collections.singletonList(TvProvisioner.CMD_RESOLVE_HOME_PRIMARY), rCalls);
+        }
 
         // (d) Confirmed command unavailability on stdout/stderr still falls back cleanly.
         String validListing = "2 activities found:\n"

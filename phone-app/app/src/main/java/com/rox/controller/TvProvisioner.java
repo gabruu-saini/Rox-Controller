@@ -1252,9 +1252,14 @@ public final class TvProvisioner {
 
     static final int MAX_HOME_OUTPUT_BYTES = 64 * 1024;
 
+    private static final String EXPECTED_HOME_SUBCOMMANDS =
+            "(?:resolve-activity|query-activities|query-intent-activities)";
+
     private static final Pattern HOME_CMD_UNAVAILABLE_LINE = Pattern.compile(
             "^(?:"
-                    + "(?:error:\\s*)?unknown command(?::\\s*(?:'[a-z0-9_\\-]+'|[a-z0-9_\\-]+)|\\s+'[a-z0-9_\\-]+')?\\.?"
+                    + "(?:error:\\s*)?unknown command(?::\\s*(?:'"
+                    + EXPECTED_HOME_SUBCOMMANDS + "'|" + EXPECTED_HOME_SUBCOMMANDS
+                    + ")|\\s+'" + EXPECTED_HOME_SUBCOMMANDS + "')\\.?"
                     + "|(?:error:\\s*)?no shell command implementation\\.?"
                     + "|(?:error:\\s*)?can't find service:\\s*package\\.?"
                     + "|(?:(?:/system/bin/)?sh:\\s*(?:<[^>]+>(?:\\[\\d+\\])?:\\s*)?(?:\\d+:\\s*)?)?(?:cmd|pm):\\s*(?:inaccessible or )?not found\\.?"

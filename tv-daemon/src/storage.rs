@@ -167,6 +167,9 @@ pub enum SaveError {
     Busy,
     Unavailable,
     InsufficientStorage,
+    /// Post-promotion identity check failed (mismatch, symlink, ENOENT, or metadata error);
+    /// the destination entry was intentionally left untouched rather than risking unowned unlink.
+    PostPromotionVerificationFailed,
 }
 
 impl SaveError {
@@ -181,7 +184,28 @@ impl SaveError {
             SaveError::Busy => (429, "busy"),
             SaveError::Unavailable => (503, "unavailable"),
             SaveError::InsufficientStorage => (507, "insufficient_storage"),
+            SaveError::PostPromotionVerificationFailed => (409, "post_promotion_verification_failed"),
         }
+    }
+}
+
+impl std::fmt::Display for SaveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let msg = match self {
+            SaveError::InvalidRequest => "invalid request",
+            SaveError::Forbidden => "forbidden",
+            SaveError::DestinationUnavailable => "destination unavailable",
+            SaveError::TooLarge => "file too large",
+            SaveError::UnsupportedType => "unsupported type",
+            SaveError::Incomplete => "transfer incomplete",
+            SaveError::Busy => "storage busy",
+            SaveError::Unavailable => "storage unavailable",
+            SaveError::InsufficientStorage => "insufficient storage",
+            SaveError::PostPromotionVerificationFailed => {
+                "post-promotion verification failed; destination entry was intentionally left untouched"
+            }
+        };
+        f.write_str(msg)
     }
 }
 
@@ -1078,7 +1102,9 @@ where
         match create_excl_nofollow(parent_fd, &candidate) {
             Ok(file) => {
                 // Arm cleanup immediately upon exclusive creation — before fstat/metadata or any
-                // other fallible operation — so no hidden `.rox-tmp-*` file can leak on early failure.
+                // other fallible operation — with `identity: None`. If initial fstat fails so
+                // `(dev, ino)` ownership cannot be verified, CleanupGuard intentionally leaves the
+                // hidden `.rox-tmp-*` entry untouched rather than risking an unowned deletion.
                 let mut guard = CleanupGuard {
                     parent,
                     name: candidate,
@@ -1190,15 +1216,10 @@ where
         {
             Ok(())
         }
-        Ok(Some(_)) | Ok(None) => {
-            // Only called immediately after a non-clobbering linkat/renameat2 returned Ok(()).
-            let _ = unlinkat_checked(parent.as_raw_fd(), final_name);
-            Err(SaveError::Forbidden)
-        }
-        Err(_) => {
-            let _ = unlinkat_checked(parent.as_raw_fd(), final_name);
-            Err(SaveError::DestinationUnavailable)
-        }
+        // Do NOT unlink `final_name` on (dev, ino) mismatch, symlink, ENOENT, or metadata error:
+        // without guaranteed ownership, unlinking risks deleting an unrelated concurrent
+        // replacement. Fail closed immediately and leave the destination entry untouched.
+        Ok(Some(_)) | Ok(None) | Err(_) => Err(SaveError::PostPromotionVerificationFailed),
     }
 }
 
@@ -1219,15 +1240,21 @@ fn unlink_temp_if_same_with_lstat<FLs>(
 where
     FLs: Fn(&File, &str) -> io::Result<Option<fs::Metadata>>,
 {
+    let Some((dev, ino)) = expected_identity else {
+        // Initial fstat failed so `(dev, ino)` ownership could not be established: intentionally
+        // leave the hidden `.rox-tmp-*` entry untouched rather than risking deletion of an
+        // unowned concurrent replacement file.
+        return false;
+    };
     match lstat_fn(parent, temp_name) {
         Ok(Some(m))
             if !m.file_type().is_symlink()
                 && m.file_type().is_file()
-                && match expected_identity {
-                    Some((dev, ino)) => m.dev() == dev && m.ino() == ino,
-                    None => true,
-                } =>
+                && m.dev() == dev
+                && m.ino() == ino =>
         {
+            // Residual POSIX micro-window exists between lstat (fstatat) and unlinkat on
+            // pathname-based cleanup because no fd-bound unlink-by-identity syscall exists.
             match unlinkat_checked(parent.as_raw_fd(), temp_name) {
                 Ok(()) => true,
                 Err(e) => e.raw_os_error() == Some(2),
@@ -1255,10 +1282,12 @@ enum PromoteMode {
 /// (`EPERM`, `ENOENT`, `EXDEV`, `EINVAL`, `ENOSYS`, or `EOPNOTSUPP`) — e.g., `vfat`/`exfat` USB mounts
 /// or restricted Android `UID 2000` SELinux contexts — promotion falls back to pathname `linkat` and
 /// then `renameat2(RENAME_NOREPLACE)`. Both fallback modes verify exact `(dev, ino)` (non-symlink
-/// regular file) immediately before promotion and immediately confirm `(dev, ino)` of `final_name`
-/// post-promotion (unlinking `final_name` and failing closed on mismatch). On such filesystems a
-/// concurrent writer with directory write access retains a narrow race window between the stat check
-/// and the pathname syscall (and an unverified entry could be briefly visible prior to unlink).
+/// regular file) immediately before promotion and immediately check `(dev, ino)` of `final_name`
+/// post-promotion. On such filesystems, pathname fallback carries a residual POSIX race window
+/// between the stat check and the pathname syscall where an unverified entry may briefly or
+/// persistently occupy `final_name`. On post-promotion mismatch, symlink, `ENOENT`, or metadata
+/// error, rollback deliberately avoids unlinking `final_name` (to prevent deleting an unowned
+/// concurrent replacement) and fails closed with `SaveError::PostPromotionVerificationFailed`.
 /// True zero-TOCTOU promotion requires kernel/policy support for fd-based `linkat`.
 #[allow(clippy::too_many_arguments)]
 fn promote_temp_nonclobbering<FF, FL, FR, FLs>(
@@ -1395,7 +1424,8 @@ impl Drop for CleanupGuard<'_> {
         if self.removed {
             return;
         }
-        // Only remove a non-symlink regular hidden temp file matching our identity (if captured).
+        // Only remove a non-symlink regular hidden temp file matching our verified (dev, ino);
+        // if initial fstat failed (identity is None), intentionally leave the entry untouched.
         self.removed = unlink_temp_if_same(self.parent, &self.name, self.identity);
     }
 }
@@ -2280,7 +2310,8 @@ mod tests {
         }
 
         // (C) Simulated TOCTOU swap *inside* fallback renameat2 (between pre-check and rename)
-        // is caught by post-promotion (dev, ino) verification, unlinked immediately, and fails closed.
+        // is caught by post-promotion (dev, ino) verification, fails closed with an explicit error,
+        // and deliberately does NOT unlink `final_name` (avoids unowned deletion).
         for swap_symlink in [false, true] {
             let (mut verified_c, guard_c) =
                 allocate_temp_file_with_meta(&parent, |f| f.metadata()).unwrap();
@@ -2288,6 +2319,7 @@ mod tests {
             verified_c.sync_all().unwrap();
             let (dev_c, ino_c) = guard_c.identity.unwrap();
             let target_name = if swap_symlink { "race-sym.bin" } else { "race-file.bin" };
+            let target_path = dl_dir.join(target_name);
             let dl_clone = dl_dir.clone();
             let res = promote_temp_nonclobbering(
                 &parent,
@@ -2311,10 +2343,199 @@ mod tests {
                 },
                 &lstat_at_path,
             );
-            assert_eq!(res, Err(SaveError::Forbidden));
-            let err = fs::symlink_metadata(dl_dir.join(target_name)).unwrap_err();
-            assert_eq!(err.raw_os_error(), Some(2)); // Unlinked so not left published
+            assert_eq!(res, Err(SaveError::PostPromotionVerificationFailed));
+            let err = res.unwrap_err();
+            assert_eq!(err.status_and_code(), (409, "post_promotion_verification_failed"));
+            assert!(err.to_string().contains("post-promotion verification failed"));
+            assert!(err.to_string().contains("intentionally left untouched"));
+            let meta = fs::symlink_metadata(&target_path).unwrap();
+            if swap_symlink {
+                assert!(meta.file_type().is_symlink());
+            } else {
+                assert!(meta.file_type().is_file());
+                assert_eq!(fs::read(&target_path).unwrap(), b"evil-race");
+            }
             drop(guard_c);
+            let _ = fs::remove_file(&target_path);
+        }
+
+        // (D) Pathname `linkat` hard-link fallback race: injected swap between pre-check and
+        // `linkat` fails closed with PostPromotionVerificationFailed and leaves `final_name`
+        // (and the swapped temp entry) untouched without destructive unlink.
+        for swap_symlink in [false, true] {
+            let (mut verified_d, guard_d) =
+                allocate_temp_file_with_meta(&parent, |f| f.metadata()).unwrap();
+            verified_d.write_all(b"good-d").unwrap();
+            verified_d.sync_all().unwrap();
+            let (dev_d, ino_d) = guard_d.identity.unwrap();
+            let target_name = if swap_symlink {
+                "link-race-sym.bin"
+            } else {
+                "link-race-file.bin"
+            };
+            let target_path = dl_dir.join(target_name);
+            let tmp_path_d = dl_dir.join(&guard_d.name);
+            let dl_clone = dl_dir.clone();
+            let swapped_id = std::cell::Cell::new((0u64, 0u64));
+            let res = promote_temp_nonclobbering(
+                &parent,
+                verified_d.as_raw_fd(),
+                &guard_d.name,
+                dev_d,
+                ino_d,
+                target_name,
+                |_tfd, _pfd, _new| Err(io::Error::from_raw_os_error(1)), // EPERM -> PathLink
+                |pfd, old, new| {
+                    // Inject swap after pre-check right before pathname linkat executes.
+                    let old_path = dl_clone.join(old);
+                    let _ = fs::remove_file(&old_path);
+                    if swap_symlink {
+                        symlink("/etc/hosts", &old_path)?;
+                    } else {
+                        fs::write(&old_path, b"unrelated-link-race")?;
+                    }
+                    let sm = fs::symlink_metadata(&old_path)?;
+                    swapped_id.set((sm.dev(), sm.ino()));
+                    linkat_checked(pfd, old, new)
+                },
+                |_fd, _old, _new| panic!("must not fall through to renameat2 on linkat Ok"),
+                &lstat_at_path,
+            );
+            assert_eq!(res, Err(SaveError::PostPromotionVerificationFailed));
+            let err = res.unwrap_err();
+            assert_eq!(err.status_and_code(), (409, "post_promotion_verification_failed"));
+            assert!(err.to_string().contains("intentionally left untouched"));
+            let meta = fs::symlink_metadata(&target_path).unwrap();
+            assert_eq!((meta.dev(), meta.ino()), swapped_id.get());
+            if swap_symlink {
+                assert!(meta.file_type().is_symlink());
+            } else {
+                assert!(meta.file_type().is_file());
+                assert_eq!(fs::read(&target_path).unwrap(), b"unrelated-link-race");
+            }
+            drop(guard_d);
+            // CleanupGuard must also leave the swapped temp entry untouched.
+            let tmp_after = fs::symlink_metadata(&tmp_path_d).unwrap();
+            assert_eq!((tmp_after.dev(), tmp_after.ino()), swapped_id.get());
+            let _ = fs::remove_file(&tmp_path_d);
+            let _ = fs::remove_file(&target_path);
+        }
+
+        // (E) Concurrent destination replacement during post-promotion verification on BOTH
+        // pathname fallback modes (`linkat` and `renameat2`): replacement file at `final_name`
+        // keeps exact content and inode, and an explicit PostPromotionVerificationFailed error
+        // is returned.
+        for use_rename in [false, true] {
+            let (mut verified_e, guard_e) =
+                allocate_temp_file_with_meta(&parent, |f| f.metadata()).unwrap();
+            verified_e.write_all(b"good-e").unwrap();
+            verified_e.sync_all().unwrap();
+            let (dev_e, ino_e) = guard_e.identity.unwrap();
+            let target_name = if use_rename {
+                "post-replace-rename.bin"
+            } else {
+                "post-replace-link.bin"
+            };
+            let target_path = dl_dir.join(target_name);
+            let staging_path = dl_dir.join(if use_rename {
+                "concurrent-stage-rename.bin"
+            } else {
+                "concurrent-stage-link.bin"
+            });
+            let promoted = std::cell::Cell::new(false);
+            let injected = std::cell::Cell::new(false);
+            let rep_id = std::cell::Cell::new((0u64, 0u64));
+            let res = promote_temp_nonclobbering(
+                &parent,
+                verified_e.as_raw_fd(),
+                &guard_e.name,
+                dev_e,
+                ino_e,
+                target_name,
+                |_tfd, _pfd, _new| Err(io::Error::from_raw_os_error(1)), // EPERM -> fallback
+                |pfd, old, new| {
+                    if use_rename {
+                        Err(io::Error::from_raw_os_error(95)) // EOPNOTSUPP -> RenameNoReplace
+                    } else {
+                        linkat_checked(pfd, old, new)?;
+                        promoted.set(true);
+                        Ok(())
+                    }
+                },
+                |pfd, old, new| {
+                    assert!(use_rename);
+                    renameat2_noreplace_checked(pfd, old, new)?;
+                    promoted.set(true);
+                    Ok(())
+                },
+                &|p, name| {
+                    if promoted.get() && name == target_name && !injected.replace(true) {
+                        fs::write(&staging_path, b"concurrent-replacement-data")?;
+                        let sm = fs::symlink_metadata(&staging_path)?;
+                        rep_id.set((sm.dev(), sm.ino()));
+                        fs::rename(&staging_path, &target_path)?;
+                    }
+                    lstat_at_path(p, name)
+                },
+            );
+            assert!(promoted.get());
+            assert!(injected.get());
+            assert_eq!(res, Err(SaveError::PostPromotionVerificationFailed));
+            let err = res.unwrap_err();
+            assert_eq!(err.status_and_code(), (409, "post_promotion_verification_failed"));
+            assert!(err.to_string().contains("post-promotion verification failed"));
+            assert!(err.to_string().contains("intentionally left untouched"));
+            let after = fs::symlink_metadata(&target_path).unwrap();
+            assert!(after.file_type().is_file() && !after.file_type().is_symlink());
+            assert_eq!((after.dev(), after.ino()), rep_id.get());
+            assert_eq!(fs::read(&target_path).unwrap(), b"concurrent-replacement-data");
+            drop(guard_e);
+            let _ = fs::remove_file(&target_path);
+        }
+
+        // Also verify ENOENT and metadata error during post-promotion verification fail closed
+        // with PostPromotionVerificationFailed without unlinking `final_name`.
+        for mode in ["enoent", "eio"] {
+            let (mut verified_f, guard_f) =
+                allocate_temp_file_with_meta(&parent, |f| f.metadata()).unwrap();
+            verified_f.write_all(b"good-f").unwrap();
+            verified_f.sync_all().unwrap();
+            let (dev_f, ino_f) = guard_f.identity.unwrap();
+            let target_name = format!("post-{}.bin", mode);
+            let target_path = dl_dir.join(&target_name);
+            let promoted = std::cell::Cell::new(false);
+            let res = promote_temp_nonclobbering(
+                &parent,
+                verified_f.as_raw_fd(),
+                &guard_f.name,
+                dev_f,
+                ino_f,
+                &target_name,
+                |_tfd, _pfd, _new| Err(io::Error::from_raw_os_error(1)),
+                |pfd, old, new| {
+                    linkat_checked(pfd, old, new)?;
+                    promoted.set(true);
+                    Ok(())
+                },
+                |_fd, _old, _new| panic!("unexpected renameat2"),
+                &|p, name| {
+                    if promoted.get() && name == target_name {
+                        return if mode == "enoent" {
+                            Ok(None)
+                        } else {
+                            Err(io::Error::from_raw_os_error(5))
+                        };
+                    }
+                    lstat_at_path(p, name)
+                },
+            );
+            assert!(promoted.get());
+            assert_eq!(res, Err(SaveError::PostPromotionVerificationFailed));
+            // `final_name` was intentionally NOT unlinked.
+            let after = fs::symlink_metadata(&target_path).unwrap();
+            assert_eq!((after.dev(), after.ino()), (dev_f, ino_f));
+            drop(guard_f);
+            let _ = fs::remove_file(&target_path);
         }
 
         let _ = fs::remove_dir_all(&root);
@@ -2335,11 +2556,51 @@ mod tests {
             assert!(tmps.is_empty(), "leaked temp files: {:?}", tmps);
         };
 
-        // (a) Early metadata failure right after exclusive temp-file creation still unlinks `.rox-tmp-*`.
+        // (a) Early metadata failure with concurrent replacement of `.rox-tmp-*`: CleanupGuard
+        // has `identity: None` so it intentionally does NOT unlink the temp pathname, leaving the
+        // replacement regular file (content and inode) untouched while returning the metadata error.
+        let replaced_tmp = std::cell::RefCell::new(None::<(PathBuf, u64, u64)>);
         let err = allocate_temp_file_with_meta(&parent, |_f| {
+            let tmps: Vec<PathBuf> = fs::read_dir(&dl_dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| n.starts_with(".rox-tmp-"))
+                        .unwrap_or(false)
+                })
+                .collect();
+            assert_eq!(tmps.len(), 1);
+            let tmp_path = tmps[0].clone();
+            let rep_stage = dl_dir.join("tmp-replacement-stage.bin");
+            fs::write(&rep_stage, b"concurrent-tmp-replacement").unwrap();
+            let rep_meta = fs::symlink_metadata(&rep_stage).unwrap();
+            fs::rename(&rep_stage, &tmp_path).unwrap();
+            *replaced_tmp.borrow_mut() = Some((tmp_path, rep_meta.dev(), rep_meta.ino()));
             Err(io::Error::from_raw_os_error(5)) // EIO
         });
         assert!(matches!(err, Err(SaveError::DestinationUnavailable)));
+        let (rep_path, rep_dev, rep_ino) = replaced_tmp.into_inner().unwrap();
+        let after_rep = fs::symlink_metadata(&rep_path).unwrap();
+        assert!(after_rep.file_type().is_file() && !after_rep.file_type().is_symlink());
+        assert_eq!((after_rep.dev(), after_rep.ino()), (rep_dev, rep_ino));
+        assert_eq!(fs::read(&rep_path).unwrap(), b"concurrent-tmp-replacement");
+        fs::remove_file(&rep_path).unwrap();
+        no_tmps();
+
+        // Direct guard check: `expected_identity == None` refuses to unlink even an existing file.
+        let unowned = dl_dir.join(".rox-tmp-unowned");
+        fs::write(&unowned, b"unowned-data").unwrap();
+        assert!(!unlink_temp_if_same_with_lstat(
+            &parent,
+            ".rox-tmp-unowned",
+            None,
+            &lstat_at_path,
+        ));
+        assert_eq!(fs::read(&unowned).unwrap(), b"unowned-data");
+        fs::remove_file(&unowned).unwrap();
         no_tmps();
 
         // (b) Non-ENOENT lstat errors (EACCES, EIO, ENAMETOOLONG) fail closed instead of looking absent.
