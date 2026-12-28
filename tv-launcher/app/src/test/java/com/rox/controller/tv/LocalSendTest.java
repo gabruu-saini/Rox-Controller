@@ -182,4 +182,34 @@ public class LocalSendTest {
         assertThrows(IOException.class, () -> LocalSendHttp.parseObject("[".repeat(100)));
         assertEquals(4L, new Batch(LocalSendHttp.parseObject(offer().toString()), "peer").total);
     }
+
+    @Test public void enforcesFileAndBatchCapsFreezesDestinationAndTracksPerItemOutcomes() throws Exception {
+        JSONObject tooBig = offer();
+        tooBig.getJSONObject("files").getJSONObject("a").put("size", MAX_FILE_BYTES + 1L);
+        assertThrows(IllegalArgumentException.class, () -> new Batch(tooBig, "sender"));
+
+        JSONObject overBatch = new JSONObject()
+                .put("info", new JSONObject().put("alias", "Laptop"))
+                .put("files", new JSONObject()
+                        .put("f1", file("f1", MAX_FILE_BYTES))
+                        .put("f2", file("f2", MAX_FILE_BYTES))
+                        .put("f3", file("f3", 1L)));
+        assertThrows(IllegalArgumentException.class, () -> new Batch(overBatch, "sender"));
+
+        assertThrows(IllegalArgumentException.class, () -> filename("foo%2fbar.jpg"));
+        assertThrows(IllegalArgumentException.class, () -> filename("foo%5cbar.jpg"));
+        assertThrows(IllegalArgumentException.class, () -> filename("foo%2ebar.jpg"));
+        assertThrows(IllegalArgumentException.class, () -> filename("foo%00bar.jpg"));
+        assertThrows(IllegalArgumentException.class, () -> filename("trail."));
+
+        Batch b = new Batch(offer(), "sender");
+        b.decide(true, "download");
+        b.decide(true, "pictures"); // ignored once frozen
+        assertEquals("download", b.destination());
+        assertFalse(b.finishItem(b.items.get("a"), LocalSendSave.SaveOutcome.SHARED));
+        assertFalse(b.finishItem(b.items.get("a"), LocalSendSave.SaveOutcome.PRIVATE_FALLBACK)); // duplicate ignored
+        assertTrue(b.finishItem(b.items.get("b"), LocalSendSave.SaveOutcome.PRIVATE_FALLBACK));
+        assertEquals(LocalSendSave.SaveOutcome.SHARED, b.items.get("a").outcome);
+        assertEquals(LocalSendSave.SaveOutcome.PRIVATE_FALLBACK, b.items.get("b").outcome);
+    }
 }

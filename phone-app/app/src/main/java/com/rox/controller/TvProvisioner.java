@@ -1161,11 +1161,18 @@ public final class TvProvisioner {
         final String resolvedComponent;
         final List<String> homeComponents;
         final List<String> competingPackages;
+        final boolean inventoryComplete;
 
         HomeState(String resolvedComponent, List<String> homeComponents, List<String> competingPackages) {
+            this(resolvedComponent, homeComponents, competingPackages, true);
+        }
+
+        HomeState(String resolvedComponent, List<String> homeComponents, List<String> competingPackages,
+                  boolean inventoryComplete) {
             this.resolvedComponent = safe(resolvedComponent);
             this.homeComponents = Collections.unmodifiableList(new ArrayList<>(homeComponents));
             this.competingPackages = Collections.unmodifiableList(new ArrayList<>(competingPackages));
+            this.inventoryComplete = inventoryComplete;
         }
 
         boolean hasRoxHome() {
@@ -1174,135 +1181,318 @@ public final class TvProvisioner {
             }
             return false;
         }
+
+        boolean isValidForDisable() {
+            if (!inventoryComplete || homeComponents.isEmpty() || resolvedComponent.isEmpty()) {
+                return false;
+            }
+            if (TvPersonalizePlan.packageFromComponent(resolvedComponent).isEmpty()) {
+                return false;
+            }
+            for (String comp : homeComponents) {
+                if (TvPersonalizePlan.packageFromComponent(comp).isEmpty()) {
+                    return false;
+                }
+            }
+            for (String cp : competingPackages) {
+                if (!TvPersonalizePlan.isValidPackageName(cp)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+
+    static final class HomeQueryResult {
+        final List<String> components;
+        final boolean valid;
+        final boolean sawPartialOrCorrupt;
+
+        HomeQueryResult(List<String> components, boolean valid, boolean sawPartialOrCorrupt) {
+            this.components = Collections.unmodifiableList(new ArrayList<>(components));
+            this.valid = valid;
+            this.sawPartialOrCorrupt = sawPartialOrCorrupt;
+        }
+    }
+
+    static final class HomeComponentResult {
+        final String component;
+        final boolean valid;
+        final boolean sawPartialOrCorrupt;
+
+        HomeComponentResult(String component, boolean valid, boolean sawPartialOrCorrupt) {
+            this.component = safe(component);
+            this.valid = valid;
+            this.sawPartialOrCorrupt = sawPartialOrCorrupt;
+        }
     }
 
     static final class DefaultHomeResult {
         final boolean ok;
         final String resolvedComponent;
-        final List<String> disabledStockPackages;
-        final boolean usedStageB;
         final String message;
 
-        DefaultHomeResult(boolean ok, String resolvedComponent, List<String> disabledStockPackages,
-                          boolean usedStageB, String message) {
+        DefaultHomeResult(boolean ok, String resolvedComponent, String message) {
             this.ok = ok;
             this.resolvedComponent = safe(resolvedComponent);
-            this.disabledStockPackages = Collections.unmodifiableList(new ArrayList<>(disabledStockPackages));
-            this.usedStageB = usedStageB;
             this.message = safe(message);
         }
     }
 
+    static final String CMD_RESOLVE_HOME_PRIMARY =
+            "cmd package resolve-activity --brief --user 0 -a android.intent.action.MAIN -c android.intent.category.HOME";
+    static final String CMD_RESOLVE_HOME_PM_FALLBACK =
+            "pm resolve-activity --brief --user 0 -a android.intent.action.MAIN -c android.intent.category.HOME";
     static final String CMD_QUERY_HOME_PRIMARY =
-            "cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null";
+            "cmd package query-activities --brief --user 0 -a android.intent.action.MAIN -c android.intent.category.HOME";
     static final String CMD_QUERY_HOME_INTENT_FALLBACK =
-            "cmd package query-intent-activities --brief -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null";
+            "cmd package query-intent-activities --brief --user 0 -a android.intent.action.MAIN -c android.intent.category.HOME";
     static final String CMD_QUERY_HOME_PM_FALLBACK =
-            "pm query-activities --brief -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null";
+            "pm query-activities --brief --user 0 -a android.intent.action.MAIN -c android.intent.category.HOME";
 
-    static List<String> queryHomeActivitiesWithFallback(java.util.function.Function<String, String> runner) {
-        if (runner == null) return Collections.emptyList();
-        List<String> components = parseHomeActivities(runner.apply(CMD_QUERY_HOME_PRIMARY));
-        if (components.isEmpty()) {
-            components = parseHomeActivities(runner.apply(CMD_QUERY_HOME_INTENT_FALLBACK));
-        }
-        if (components.isEmpty()) {
-            components = parseHomeActivities(runner.apply(CMD_QUERY_HOME_PM_FALLBACK));
-        }
-        return components;
+    static final int MAX_HOME_OUTPUT_BYTES = 64 * 1024;
+
+    private static final String EXPECTED_HOME_SUBCOMMANDS =
+            "(?:resolve-activity|query-activities|query-intent-activities)";
+
+    private static final Pattern HOME_CMD_UNAVAILABLE_LINE = Pattern.compile(
+            "^(?:"
+                    + "(?:error:\\s*)?unknown command(?::\\s*(?:'"
+                    + EXPECTED_HOME_SUBCOMMANDS + "'|" + EXPECTED_HOME_SUBCOMMANDS
+                    + ")|\\s+'" + EXPECTED_HOME_SUBCOMMANDS + "')\\.?"
+                    + "|(?:error:\\s*)?no shell command implementation\\.?"
+                    + "|(?:error:\\s*)?can't find service:\\s*package\\.?"
+                    + "|(?:(?:/system/bin/)?sh:\\s*(?:<[^>]+>(?:\\[\\d+\\])?:\\s*)?(?:\\d+:\\s*)?)?(?:cmd|pm):\\s*(?:inaccessible or )?not found\\.?"
+                    + "|cmd:\\s*can't find service:\\s*package\\.?"
+                    + ")$",
+            Pattern.CASE_INSENSITIVE);
+
+    private static final Pattern HOME_COUNT_LINE =
+            Pattern.compile("^(\\d+)\\s+activit(?:y|ies)\\s+found:?$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern HOME_ACTIVITY_HEADER =
+            Pattern.compile("^Activity\\s+#\\d+:$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern HOME_PRIORITY_LINE =
+            Pattern.compile("^priority=-?\\d+(?:\\s+[A-Za-z][A-Za-z0-9_]*=[A-Za-z0-9_.:\\-]+)*$");
+    private static final Pattern HOME_NAME_LINE =
+            Pattern.compile("^name=[A-Za-z0-9_.$:/\\-]+$");
+
+    static boolean exceedsHomeOutputByteLimit(String text) {
+        if (text == null) return true;
+        if (text.length() > MAX_HOME_OUTPUT_BYTES) return true;
+        return text.getBytes(StandardCharsets.UTF_8).length > MAX_HOME_OUTPUT_BYTES;
     }
 
-    HomeState readHomeState(AdbTransport adb) {
-        String resolved = parseHomeComponent(safeShell(adb,
-                "cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null"
-                        + " || pm resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null"));
-        List<String> components = queryHomeActivitiesWithFallback(cmd -> safeShell(adb, cmd));
-        Set<String> enabledPkgs = parsePackageList(safeShell(adb, "pm list packages -e"));
-        List<String> competing = new ArrayList<>();
-        for (String comp : components) {
-            String pkg = TvPersonalizePlan.packageFromComponent(comp);
-            if (pkg.isEmpty() || !TvPersonalizePlan.isSafeCompetingHomePackage(pkg)) continue;
-            if (!enabledPkgs.isEmpty() && !enabledPkgs.contains(pkg)) continue;
-            if (!competing.contains(pkg)) competing.add(pkg);
+    private static boolean exceedsCombinedHomeOutputByteLimit(String out, String err) {
+        if (out == null || err == null) return true;
+        if (out.length() > MAX_HOME_OUTPUT_BYTES || err.length() > MAX_HOME_OUTPUT_BYTES) return true;
+        int outBytes = out.getBytes(StandardCharsets.UTF_8).length;
+        if (outBytes > MAX_HOME_OUTPUT_BYTES) return true;
+        int errBytes = err.getBytes(StandardCharsets.UTF_8).length;
+        return errBytes > MAX_HOME_OUTPUT_BYTES - outBytes;
+    }
+
+    static boolean isConfirmedCommandUnavailable(String out, String err) {
+        if (out == null || err == null) return false;
+        if (exceedsCombinedHomeOutputByteLimit(out, err)) return false;
+        boolean sawUnavailableLine = false;
+        for (String part : new String[]{out, err}) {
+            for (String raw : part.split("\\r?\\n", -1)) {
+                String line = raw.trim();
+                if (line.isEmpty()) continue;
+                if (!HOME_CMD_UNAVAILABLE_LINE.matcher(line).matches()) {
+                    return false;
+                }
+                sawUnavailableLine = true;
+            }
         }
-        return new HomeState(resolved, components, competing);
+        return sawUnavailableLine;
+    }
+
+    static List<String> queryHomeActivitiesWithFallback(java.util.function.Function<String, String> runner) {
+        HomeQueryResult res = queryHomeActivitiesStrictWithFallback(runner);
+        return res.valid ? res.components : Collections.emptyList();
+    }
+
+    static HomeQueryResult queryHomeActivitiesStrictWithFallback(java.util.function.Function<String, String> runner) {
+        if (runner == null) return new HomeQueryResult(Collections.emptyList(), false, true);
+        return queryHomeActivitiesFromShell(cmd -> {
+            String out = runner.apply(cmd);
+            if (out == null) return null;
+            return new AdbTransport.ShellResult(0, out, "");
+        });
+    }
+
+    static HomeQueryResult queryHomeActivitiesFromShell(
+            java.util.function.Function<String, AdbTransport.ShellResult> runner) {
+        if (runner == null) return new HomeQueryResult(Collections.emptyList(), false, true);
+        String[] cmds = {
+                CMD_QUERY_HOME_PRIMARY,
+                CMD_QUERY_HOME_INTENT_FALLBACK,
+                CMD_QUERY_HOME_PM_FALLBACK
+        };
+        for (String cmd : cmds) {
+            AdbTransport.ShellResult r = runner.apply(cmd);
+            if (r == null) {
+                // Null signals transport failure -> fail closed immediately.
+                return new HomeQueryResult(Collections.emptyList(), false, true);
+            }
+            String out = r.output == null ? "" : r.output;
+            String err = r.error == null ? "" : r.error;
+            if (exceedsCombinedHomeOutputByteLimit(out, err)) {
+                // Truncated/oversized UTF-8 output -> fail closed immediately.
+                return new HomeQueryResult(Collections.emptyList(), false, true);
+            }
+            if (!r.isOk()) {
+                // Inspect stdout/stderr on non-zero exits; only confirmed unavailability allows fallback.
+                if (isConfirmedCommandUnavailable(out, err)) {
+                    continue;
+                }
+                return new HomeQueryResult(Collections.emptyList(), false, true);
+            }
+            if (!err.trim().isEmpty()) {
+                if (out.trim().isEmpty() && isConfirmedCommandUnavailable(err, "")) {
+                    continue;
+                }
+                return new HomeQueryResult(Collections.emptyList(), false, true);
+            }
+            if (isConfirmedCommandUnavailable(out, "")) {
+                continue;
+            }
+            HomeQueryResult parsed = parseHomeActivitiesStrict(out);
+            if (parsed.valid) {
+                return parsed;
+            }
+            // Empty, partial, or malformed output must never fall back to a secondary command.
+            return new HomeQueryResult(Collections.emptyList(), false, true);
+        }
+        return new HomeQueryResult(Collections.emptyList(), false, false);
+    }
+
+    static HomeComponentResult resolveHomeComponentStrictWithFallback(java.util.function.Function<String, String> runner) {
+        if (runner == null) return new HomeComponentResult("", false, true);
+        return resolveHomeComponentFromShell(cmd -> {
+            String out = runner.apply(cmd);
+            if (out == null) return null;
+            return new AdbTransport.ShellResult(0, out, "");
+        });
+    }
+
+    static HomeComponentResult resolveHomeComponentFromShell(
+            java.util.function.Function<String, AdbTransport.ShellResult> runner) {
+        if (runner == null) return new HomeComponentResult("", false, true);
+        String[] cmds = {
+                CMD_RESOLVE_HOME_PRIMARY,
+                CMD_RESOLVE_HOME_PM_FALLBACK
+        };
+        for (String cmd : cmds) {
+            AdbTransport.ShellResult r = runner.apply(cmd);
+            if (r == null) {
+                return new HomeComponentResult("", false, true);
+            }
+            String out = r.output == null ? "" : r.output;
+            String err = r.error == null ? "" : r.error;
+            if (exceedsCombinedHomeOutputByteLimit(out, err)) {
+                return new HomeComponentResult("", false, true);
+            }
+            if (!r.isOk()) {
+                if (isConfirmedCommandUnavailable(out, err)) {
+                    continue;
+                }
+                return new HomeComponentResult("", false, true);
+            }
+            if (!err.trim().isEmpty()) {
+                if (out.trim().isEmpty() && isConfirmedCommandUnavailable(err, "")) {
+                    continue;
+                }
+                return new HomeComponentResult("", false, true);
+            }
+            if (isConfirmedCommandUnavailable(out, "")) {
+                continue;
+            }
+            HomeComponentResult parsed = parseHomeComponentStrict(out);
+            if (parsed.valid) {
+                return parsed;
+            }
+            return new HomeComponentResult("", false, true);
+        }
+        return new HomeComponentResult("", false, false);
     }
 
     /**
-     * Verified two-stage default launcher activation:
-     * - Pre-check guardrail ensures com.rox.controller.tv/.HomeActivity is present in HOME query
-     *   results before disabling any stock launcher.
-     * - Stage A: set-home-activity (with --user 0, fallback without) + resolve-activity check.
-     * - Stage B (only if Stage A didn't stick and allowDisableCompeting is true): reversibly
-     *   disables competing stock launchers via pm disable-user --user 0 (never uninstall),
-     *   re-runs set-home-activity, launches HOME, and re-verifies resolve-activity.
+     * Fail-closed guard before any {@code pm disable-user}: requires a valid non-protected
+     * package and a verified, complete HOME inventory (including resolved component) with zero matches.
      */
-    DefaultHomeResult activateDefaultHome(AdbTransport adb, boolean allowDisableCompeting, ProgressListener listener) {
-        List<String> disabled = new ArrayList<>();
+    static boolean mayDisable(String pkg, HomeState homes, TvProfile profile) {
+        if (pkg == null) return false;
+        String p = pkg.trim();
+        if (!TvPersonalizePlan.isValidPackageName(p)) return false;
+        if (TvPersonalizePlan.isProtectedPackage(p, profile)) return false;
+        if (homes == null || !homes.isValidForDisable()) {
+            return false;
+        }
+        String resolvedPkg = TvPersonalizePlan.packageFromComponent(homes.resolvedComponent);
+        if (resolvedPkg.isEmpty() || p.equals(resolvedPkg)) return false;
+        for (String comp : homes.homeComponents) {
+            String cp = TvPersonalizePlan.packageFromComponent(comp);
+            if (cp.isEmpty()) return false; // malformed/incomplete inventory -> fail closed
+            if (p.equals(cp)) return false;
+        }
+        for (String cp : homes.competingPackages) {
+            if (p.equals(cp)) return false;
+        }
+        return true;
+    }
+
+    HomeState readHomeState(AdbTransport adb) {
+        HomeComponentResult resolved = resolveHomeComponentFromShell(cmd -> strictHomeShellResult(adb, cmd));
+        HomeQueryResult queried = queryHomeActivitiesFromShell(cmd -> strictHomeShellResult(adb, cmd));
+        boolean complete = resolved.valid && queried.valid;
+        List<String> components = queried.valid ? queried.components : Collections.emptyList();
+        List<String> competing = new ArrayList<>();
+        if (queried.valid) {
+            Set<String> enabledPkgs = parsePackageList(safeShell(adb, "pm list packages -e"));
+            for (String comp : components) {
+                String pkg = TvPersonalizePlan.packageFromComponent(comp);
+                if (pkg.isEmpty() || !TvPersonalizePlan.isRestorableHomePackage(pkg)) continue;
+                if (!enabledPkgs.isEmpty() && !enabledPkgs.contains(pkg)) continue;
+                if (!competing.contains(pkg)) competing.add(pkg);
+            }
+        }
+        return new HomeState(resolved.valid ? resolved.component : "", components, competing, complete);
+    }
+
+    private static AdbTransport.ShellResult strictHomeShellResult(AdbTransport adb, String cmd) {
+        try {
+            return adb.shell(cmd);
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    /**
+     * Non-destructive default launcher request:
+     * - Preflight verifies com.rox.controller.tv/.HomeActivity is present in HOME query results.
+     * - Runs set-home-activity (with --user 0, fallback without) and verifies resolve-activity.
+     * - Never disables any stock or competing launcher.
+     */
+    DefaultHomeResult activateDefaultHome(AdbTransport adb, ProgressListener listener) {
         HomeState before = readHomeState(adb);
         if (!before.hasRoxHome()) {
             String msg = "Guardrail: Rox TV Launcher HOME activity was not found; left existing launchers untouched.";
             emitLog(listener, msg);
-            return new DefaultHomeResult(false, before.resolvedComponent, disabled, false, msg);
-        }
-
-        // Stage A: direct set-home-activity
-        runSetHomeActivity(adb, TV_HOME_ACTIVITY, listener);
-        String afterA = readResolvedHomeComponent(adb);
-        if (afterA.startsWith(TV_PKG + "/")) {
-            emitLog(listener, "Default HOME verified (Stage A): " + afterA);
-            return new DefaultHomeResult(true, afterA, disabled, false, "Rox Launcher set as default home.");
-        }
-
-        if (!allowDisableCompeting) {
-            String msg = "TV kept " + afterA + " as default home (competing launcher disable skipped).";
-            emitLog(listener, msg);
-            return new DefaultHomeResult(false, afterA, disabled, false, msg);
-        }
-
-        // Stage B: prioritize known stock launchers, then any other safe competing HOME launcher.
-        List<String> candidates = new ArrayList<>();
-        for (String pkg : before.competingPackages) {
-            if (TvPersonalizePlan.isStockLauncherPackage(pkg) && !candidates.contains(pkg)) {
-                candidates.add(pkg);
-            }
-        }
-        for (String pkg : before.competingPackages) {
-            if (!candidates.contains(pkg)) candidates.add(pkg);
-        }
-
-        if (candidates.isEmpty()) {
-            String msg = "TV still resolves HOME to " + afterA + "; no safe competing stock launcher found to disable.";
-            emitLog(listener, msg);
-            return new DefaultHomeResult(false, afterA, disabled, true, msg);
-        }
-
-        for (String pkg : candidates) {
-            if (!TvPersonalizePlan.isSafeCompetingHomePackage(pkg)) continue;
-            String cmd = "pm disable-user --user 0 " + pkg;
-            if (!TvBackupStore.isSafeShellCommand(cmd)) continue;
-            try {
-                AdbTransport.ShellResult r = adb.shell(cmd);
-                if (r.isOk()) {
-                    disabled.add(pkg);
-                    emitLog(listener, "Reversibly disabled competing launcher: " + pkg);
-                } else {
-                    emitLog(listener, "Could not disable launcher " + pkg + ": " + r.combined());
-                }
-            } catch (Exception e) {
-                emitLog(listener, "Launcher disable skipped (" + pkg + "): " + safeMsg(e));
-            }
+            return new DefaultHomeResult(false, before.resolvedComponent, msg);
         }
 
         runSetHomeActivity(adb, TV_HOME_ACTIVITY, listener);
-        amStartLauncher(adb, listener);
-        String afterB = readResolvedHomeComponent(adb);
-        boolean ok = afterB.startsWith(TV_PKG + "/");
-        String msg = ok
-                ? ("Default HOME verified (Stage B): " + afterB + " (" + disabled.size() + " competing launcher(s) disabled).")
-                : ("Default HOME verification failed after Stage B (still " + afterB + ").");
+        String after = readResolvedHomeComponent(adb);
+        if (after.startsWith(TV_PKG + "/")) {
+            emitLog(listener, "Default HOME verified: " + after);
+            return new DefaultHomeResult(true, after, "Rox Launcher set as default home.");
+        }
+
+        String msg = "TV kept " + after + " as default home. Select Rox in Default apps → Home (other launchers stay enabled).";
         emitLog(listener, msg);
-        return new DefaultHomeResult(ok, afterB, disabled, true, msg);
+        return new DefaultHomeResult(false, after, msg);
     }
 
     private String readResolvedHomeComponent(AdbTransport adb) {
@@ -1440,36 +1630,95 @@ public final class TvProvisioner {
         }
     }
 
-    static String parseHomeComponent(String output) {
-        if (output == null || output.isEmpty()) return "";
-        String[] lines = output.trim().split("\\r?\\n");
-        for (int i = lines.length - 1; i >= 0; i--) {
-            String line = lines[i].trim();
-            if (line.isEmpty() || line.startsWith("priority=") || line.startsWith("name=")
-                    || line.startsWith("Activity #") || line.contains("activities found")) {
+    static HomeComponentResult parseHomeComponentStrict(String output) {
+        if (output == null || exceedsHomeOutputByteLimit(output)) return new HomeComponentResult("", false, true);
+        if (output.trim().isEmpty()) return new HomeComponentResult("", false, false);
+        List<String> found = new ArrayList<>();
+        boolean sawUnparseable = false;
+        for (String raw : output.split("\\r?\\n", -1)) {
+            String line = raw.trim();
+            if (line.isEmpty()) continue;
+            if (HOME_PRIORITY_LINE.matcher(line).matches()
+                    || HOME_NAME_LINE.matcher(line).matches()) {
                 continue;
             }
             if (TvPersonalizePlan.isValidComponentName(line)) {
-                return line;
+                found.add(line);
+                continue;
             }
+            sawUnparseable = true;
         }
-        return "";
+        boolean valid = !sawUnparseable && found.size() == 1;
+        boolean sawPartialOrCorrupt = !valid && !output.trim().isEmpty();
+        return new HomeComponentResult(valid ? found.get(0) : "", valid, sawPartialOrCorrupt);
+    }
+
+    static String parseHomeComponent(String output) {
+        HomeComponentResult res = parseHomeComponentStrict(output);
+        return res.valid ? res.component : "";
+    }
+
+    static HomeQueryResult parseHomeActivitiesStrict(String output) {
+        if (output == null || exceedsHomeOutputByteLimit(output)) {
+            return new HomeQueryResult(Collections.emptyList(), false, true);
+        }
+        if (output.trim().isEmpty()) return new HomeQueryResult(Collections.emptyList(), false, false);
+        List<String> out = new ArrayList<>();
+        Integer declaredCount = null;
+        int rawComponentCount = 0;
+        boolean expectComponent = false;
+        boolean sawUnparseable = false;
+        for (String raw : output.split("\\r?\\n", -1)) {
+            String line = raw.trim();
+            if (line.isEmpty()) continue;
+            Matcher countMatcher = HOME_COUNT_LINE.matcher(line);
+            if (countMatcher.matches()) {
+                if (expectComponent) {
+                    sawUnparseable = true;
+                    continue;
+                }
+                try {
+                    int count = Integer.parseInt(countMatcher.group(1));
+                    if (declaredCount != null && declaredCount != count) {
+                        sawUnparseable = true;
+                    } else {
+                        declaredCount = count;
+                    }
+                } catch (NumberFormatException e) {
+                    sawUnparseable = true;
+                }
+                continue;
+            }
+            if (HOME_ACTIVITY_HEADER.matcher(line).matches()) {
+                if (expectComponent) {
+                    sawUnparseable = true;
+                }
+                expectComponent = true;
+                continue;
+            }
+            if (HOME_PRIORITY_LINE.matcher(line).matches()
+                    || HOME_NAME_LINE.matcher(line).matches()) {
+                continue;
+            }
+            if (TvPersonalizePlan.isValidComponentName(line)) {
+                rawComponentCount++;
+                expectComponent = false;
+                if (!out.contains(line)) {
+                    out.add(line);
+                }
+                continue;
+            }
+            sawUnparseable = true;
+        }
+        boolean countMatches = declaredCount == null || declaredCount == rawComponentCount;
+        boolean valid = !sawUnparseable && !expectComponent && !out.isEmpty() && countMatches;
+        boolean sawPartialOrCorrupt = !valid && !output.trim().isEmpty();
+        return new HomeQueryResult(valid ? out : Collections.emptyList(), valid, sawPartialOrCorrupt);
     }
 
     static List<String> parseHomeActivities(String output) {
-        List<String> out = new ArrayList<>();
-        if (output == null || output.isEmpty()) return out;
-        for (String raw : output.split("\\r?\\n")) {
-            String line = raw.trim();
-            if (line.isEmpty() || line.startsWith("priority=") || line.startsWith("name=")
-                    || line.startsWith("Activity #") || line.contains("activities found")) {
-                continue;
-            }
-            if (TvPersonalizePlan.isValidComponentName(line) && !out.contains(line)) {
-                out.add(line);
-            }
-        }
-        return out;
+        HomeQueryResult res = parseHomeActivitiesStrict(output);
+        return res.valid ? res.components : Collections.emptyList();
     }
 
     static String parseHomePackage(String output) {

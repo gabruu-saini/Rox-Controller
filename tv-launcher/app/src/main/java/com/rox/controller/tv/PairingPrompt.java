@@ -49,26 +49,31 @@ final class PairingPrompt {
         root = new FrameLayout(c) {
             @Override
             public boolean dispatchKeyEvent(KeyEvent e) {
-                if (e.getAction() != KeyEvent.ACTION_DOWN) return true;
-                switch (e.getKeyCode()) {
-                    case KeyEvent.KEYCODE_DPAD_LEFT:
-                        setFocus(0);
-                        return true;
-                    case KeyEvent.KEYCODE_DPAD_RIGHT:
-                        setFocus(1);
-                        return true;
-                    case KeyEvent.KEYCODE_DPAD_CENTER:
-                    case KeyEvent.KEYCODE_ENTER:
-                    case KeyEvent.KEYCODE_NUMPAD_ENTER:
-                        dismiss(focus == 1);
-                        return true;
-                    case KeyEvent.KEYCODE_BACK:
-                    case KeyEvent.KEYCODE_ESCAPE:
-                        dismiss(false);
-                        return true;
-                    default:
-                        return true;   // the prompt owns the remote while it is up
+                int code = e.getKeyCode();
+                boolean down = e.getAction() == KeyEvent.ACTION_DOWN;
+                int repeat = e.getRepeatCount();
+                if (FocusLinks.isBackKey(code)) {
+                    if (FocusGraph.acceptPress(down, repeat)) {
+                        dismiss(FocusGraph.back(FocusGraph.Surface.PAIRING_PROMPT) != FocusGraph.BackAction.DECLINE);
+                    }
+                    return true;
                 }
+                if (!down) return true;
+                if (code == KeyEvent.KEYCODE_DPAD_LEFT) {
+                    setFocus(FocusGraph.neighbor(new int[]{2}, focus, FocusGraph.LEFT));
+                    return true;
+                }
+                if (code == KeyEvent.KEYCODE_DPAD_RIGHT) {
+                    setFocus(FocusGraph.neighbor(new int[]{2}, focus, FocusGraph.RIGHT));
+                    return true;
+                }
+                if (FocusLinks.isConfirmKey(code)) {
+                    if (FocusGraph.acceptPress(true, repeat)) {
+                        dismiss(focus == 1);
+                    }
+                    return true;
+                }
+                return true;   // the prompt owns the remote while it is up
             }
         };
         root.setBackgroundColor(0x99000000);
@@ -99,10 +104,16 @@ final class PairingPrompt {
         row.setGravity(Gravity.END);
         String[] labels = {"Don't allow", "Allow"};
         for (int i = 0; i < 2; i++) {
+            final int idx = i;
             buttons[i] = Ui.text(c, 500, 16, 0xFFFFFFFF);
             buttons[i].setText(labels[i]);
             buttons[i].setGravity(Gravity.CENTER);
             buttons[i].setPadding(Ui.dp(c, 22), 0, Ui.dp(c, 22), 0);
+            buttons[i].setFocusable(true);
+            buttons[i].setOnClickListener(v -> dismiss(idx == 1));
+            buttons[i].setOnFocusChangeListener((v, hasFocus) -> {
+                if (hasFocus) setFocus(idx);
+            });
             LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(-2, Ui.dp(c, 42));
             if (i > 0) blp.leftMargin = Ui.dp(c, 10);
             row.addView(buttons[i], blp);
@@ -112,6 +123,7 @@ final class PairingPrompt {
         card.addView(row, rlp);
 
         root.addView(card, new FrameLayout.LayoutParams(Ui.dp(c, 520), -2, Gravity.CENTER));
+        FocusLinks.bind(java.util.Collections.singletonList(new View[]{buttons[0], buttons[1]}), 0, false);
         setFocus(0);
 
         WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
@@ -119,8 +131,12 @@ final class PairingPrompt {
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,   // focusable: takes the remote's keys
                 PixelFormat.TRANSLUCENT);
-        wm.addView(root, lp);
-        root.requestFocus();
+        try {
+            wm.addView(root, lp);
+            FocusLinks.focus(buttons[0]);
+        } catch (Throwable failed) {
+            dismiss(false);
+        }
     }
 
     /** Closes the prompt; a prompt closed without an answer counts as "Don't allow". */

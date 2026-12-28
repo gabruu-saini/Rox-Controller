@@ -100,4 +100,64 @@ public class TvdClientTest {
         assertEquals(0, PhoneServer.validateKillOnePackage("com.netflix.ninja"));
         assertEquals(0, PhoneServer.validateKillOnePackage("in.startv.hotstar"));
     }
+
+    @Test
+    public void strictCapabilitiesAndHybridGateForWatchdogAndStorage() {
+        TvdClient capClient = new TvdClient(8080, "sec", (m, p, b, s, port) -> {
+            if ("/internal/ping".equals(p)) {
+                return new TvdClient.HttpResp(200,
+                        "{\"ok\":true,\"daemon\":\"tvd\",\"version\":\"0.14.0\",\"shellOps\":true,\"homeWatchdog\":true,\"storageSave\":true}");
+            }
+            if ("/internal/watchdog".equals(p)) {
+                return new TvdClient.HttpResp(200, "{\"ok\":true,\"enabled\":false,\"active\":false,\"status\":\"off\"}");
+            }
+            if ("/internal/storage/destinations".equals(p)) {
+                return new TvdClient.HttpResp(200, "{\"ok\":true,\"destinations\":[\"download\",\"pictures\"]}");
+            }
+            return new TvdClient.HttpResp(404, "not found");
+        }, (path, headers, len, body, port, tracker) -> {
+            assertEquals("/internal/storage/save", path);
+            assertEquals("download", headers.get("X-Rox-Destination"));
+            assertEquals("6c616b652e6a7067", headers.get("X-Rox-Filename-Hex"));
+            assertEquals(3L, len);
+            return new TvdClient.HttpResp(200, "{\"ok\":true,\"destination\":\"download\",\"name\":\"lake.jpg\",\"bytes\":3}");
+        }, 0);
+
+        // Before hybrid mode is activated, new feature calls stay unhandled.
+        assertFalse(capClient.getWatchdog().handled);
+        assertFalse(capClient.storageDestinations().handled);
+
+        capClient.setHybridActive(true);
+        TvdClient.PingInfo info = capClient.probe(true);
+        assertTrue(info.validDaemon);
+        assertTrue(info.homeWatchdog);
+        assertTrue(info.storageSave);
+        assertTrue(capClient.getWatchdog().ok);
+        assertTrue(capClient.storageDestinations().ok);
+        TvdClient.Result saved = capClient.saveStorage("download", "lake.jpg", 3,
+                new java.io.ByteArrayInputStream(new byte[]{1, 2, 3}), null);
+        assertTrue(saved.ok);
+
+        // Wrong daemon identity or string flags must never enable capabilities.
+        TvdClient bogus = new TvdClient(8080, "sec", (m, p, b, s, port) ->
+                new TvdClient.HttpResp(200,
+                        "{\"ok\":true,\"daemon\":\"other\",\"homeWatchdog\":\"true\",\"storageSave\":true}"), 0);
+        bogus.setHybridActive(true);
+        assertFalse(bogus.probe(true).homeWatchdog);
+        assertFalse(bogus.probe(true).storageSave);
+        assertFalse(bogus.getWatchdog().handled);
+
+        // Uncertain upload marks down and preserves uncertain flag.
+        TvdClient uncertain = new TvdClient(8080, "sec", (m, p, b, s, port) ->
+                new TvdClient.HttpResp(200,
+                        "{\"ok\":true,\"daemon\":\"tvd\",\"homeWatchdog\":false,\"storageSave\":true}"),
+                (path, headers, len, body, port, tracker) -> new TvdClient.HttpResp(-1, "", true), 60_000L);
+        uncertain.setHybridActive(true);
+        TvdClient.Result ur = uncertain.saveStorage("download", "a.jpg", 1,
+                new java.io.ByteArrayInputStream(new byte[]{7}), null);
+        assertTrue(ur.handled);
+        assertFalse(ur.ok);
+        assertTrue(ur.uncertain);
+        assertEquals("", uncertain.tvdVersion());
+    }
 }

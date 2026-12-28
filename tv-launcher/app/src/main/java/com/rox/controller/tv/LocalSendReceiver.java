@@ -4,12 +4,17 @@ import android.content.Context;
 import android.os.Environment;
 import android.os.StatFs;
 import android.os.SystemClock;
+import android.system.Os;
+import android.system.OsConstants;
+import android.system.StructStat;
 
 import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.BufferedInputStream;
 import java.io.File;
+import java.io.FileDescriptor;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
@@ -17,11 +22,13 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.security.MessageDigest;
+import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -29,12 +36,17 @@ import java.util.concurrent.atomic.AtomicLong;
 
 import static com.rox.controller.tv.LocalSendProtocol.*;
 
-/** Created for one visible receive window only. No daemon, alarm or persistent service. */
+/**
+ * Created for one visible receive window only. No daemon, alarm, or persistent service.
+ * Stores verified files in app-private {@code filesDir/Rox/received} first, then optionally
+ * streams approved items to {@code tvd} for public Download/Pictures/USB destinations.
+ */
 final class LocalSendReceiver implements AutoCloseable {
     interface Listener {
         void waiting(String alias);
         void offer(Batch batch);
         void progress(long received, long total);
+        default void saving(long done, long total, String destinationLabel) {}
         void finished(Batch batch);
         void stopped(String reason);
     }
@@ -43,16 +55,22 @@ final class LocalSendReceiver implements AutoCloseable {
     private final Listener listener;
     private final String alias;
     private final String fingerprint;
+    private final String sessionDirName = UUID.randomUUID().toString();
     private final ReceiveWindow window = new ReceiveWindow(now());
     private final AtomicLong bytes = new AtomicLong();
+    private final AtomicLong exportDone = new AtomicLong();
     private final AtomicLong lastUpdate = new AtomicLong();
     private final Set<Socket> sockets = ConcurrentHashMap.newKeySet();
+    private final Set<Socket> exportSockets = ConcurrentHashMap.newKeySet();
+    private final Semaphore exportGate = new Semaphore(1);
     private final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor();
     private final ThreadPoolExecutor clients = new ThreadPoolExecutor(0, 8, 15,
             TimeUnit.SECONDS, new SynchronousQueue<>());
     private volatile boolean closed;
     private volatile Batch batch;
-    private File directory;
+    private File receivedDir;
+    private File stagingRoot;
+    private File sessionDir;
     private ServerSocket server;
     private LocalSendDiscovery discovery;
 
@@ -75,14 +93,20 @@ final class LocalSendReceiver implements AutoCloseable {
         new Thread(this::listen, "Rox receive").start();
     }
 
+    List<String> storageChoices() {
+        return LocalSendSave.choices(TvdClient.shared());
+    }
+
     private void listen() {
         try {
-            File downloads = app.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
-            if (downloads == null) throw new IOException();
-            directory = new File(downloads, "Rox");
-            if (!directory.isDirectory() && !directory.mkdirs()) throw new IOException();
-            File[] abandoned = directory.listFiles((d,n) -> n.startsWith(".rox-") && n.endsWith(".part"));
-            if (abandoned != null) for (File f : abandoned) f.delete();
+            File base = app.getFilesDir();
+            if (base == null) throw new IOException();
+            File roxRoot = ensurePrivateDir(base, "Rox");
+            receivedDir = ensurePrivateDir(roxRoot, "received");
+            stagingRoot = ensurePrivateDir(roxRoot, "staging");
+            reclaimAbandonedStaging(stagingRoot);
+            sessionDir = ensurePrivateDir(stagingRoot, sessionDirName);
+
             synchronized (this) {
                 if (closed) return;
                 server = new ServerSocket();
@@ -115,6 +139,52 @@ final class LocalSendReceiver implements AutoCloseable {
         } catch (Exception e) {
             if (!closed) stop("Could not open receiver. Check storage and port 53317");
         }
+    }
+
+    private static File ensurePrivateDir(File parent, String child) throws Exception {
+        String parentCanon = parent.getCanonicalPath();
+        File target = new File(parent, child);
+        if (target.exists() || isSymlink(target)) {
+            StructStat st = Os.lstat(target.getAbsolutePath());
+            if (!OsConstants.S_ISDIR(st.st_mode) || OsConstants.S_ISLNK(st.st_mode)) {
+                throw new IOException("unsafe dir");
+            }
+        } else if (!target.mkdir()) {
+            throw new IOException("mkdir failed");
+        }
+        String targetCanon = target.getCanonicalPath();
+        if (!targetCanon.equals(parentCanon + File.separator + child)) {
+            throw new IOException("canonical mismatch");
+        }
+        return target;
+    }
+
+    private static boolean isSymlink(File f) {
+        try {
+            return OsConstants.S_ISLNK(Os.lstat(f.getAbsolutePath()).st_mode);
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private void reclaimAbandonedStaging(File root) {
+        File[] children = root.listFiles();
+        if (children == null) return;
+        for (File child : children) {
+            if (child.getName().equals(sessionDirName)) continue;
+            if (child.getName().startsWith("preview-")) continue;
+            if (isSymlink(child)) continue;
+            deleteQuietly(child);
+        }
+    }
+
+    private static void deleteQuietly(File f) {
+        if (f == null || isSymlink(f)) return;
+        if (f.isDirectory()) {
+            File[] list = f.listFiles();
+            if (list != null) for (File c : list) deleteQuietly(c);
+        }
+        f.delete();
     }
 
     private void handle(Socket socket) {
@@ -191,20 +261,103 @@ final class LocalSendReceiver implements AutoCloseable {
     }
 
     private long free() {
-        return Math.min(new StatFs(directory.getAbsolutePath()).getAvailableBytes(),
+        return Math.min(new StatFs(receivedDir.getAbsolutePath()).getAvailableBytes(),
                 new StatFs(Environment.getDataDirectory().getAbsolutePath()).getAvailableBytes());
+    }
+
+    private File createExclusivePartial(Batch current) throws Exception {
+        for (int attempt = 0; attempt < 8; attempt++) {
+            File candidate = new File(sessionDir, ".rox-" + UUID.randomUUID() + ".part");
+            try {
+                FileDescriptor fd = Os.open(
+                        candidate.getAbsolutePath(),
+                        OsConstants.O_WRONLY | OsConstants.O_CREAT | OsConstants.O_EXCL
+                                | OsConstants.O_NOFOLLOW | OsConstants.O_CLOEXEC,
+                        0600);
+                Os.close(fd);
+                current.trackPartial(candidate);
+                return candidate;
+            } catch (android.system.ErrnoException e) {
+                if (e.errno != OsConstants.EEXIST) throw new IOException("create partial failed");
+            }
+        }
+        throw new IOException("partial collision");
+    }
+
+    private File commitExclusiveToReceived(File temp, Item item) throws Exception {
+        for (int n = 0; n <= 999; n++) {
+            String candidateName = n == 0 ? item.name : (n + "-" + item.name);
+            File dest = new File(receivedDir, candidateName);
+            try {
+                Os.link(temp.getAbsolutePath(), dest.getAbsolutePath());
+                temp.delete();
+                return dest;
+            } catch (android.system.ErrnoException e) {
+                if (e.errno == OsConstants.EEXIST) continue;
+                // Fallback for filesystems without hard links: exclusive create + copy + sync.
+                if (e.errno == OsConstants.EXDEV || e.errno == OsConstants.EPERM) {
+                    return copyExclusiveAndSync(temp, candidateName);
+                }
+                throw new IOException("link failed");
+            }
+        }
+        throw new IOException("suffix exhausted");
+    }
+
+    private File copyExclusiveAndSync(File src, String baseName) throws Exception {
+        for (int n = 0; n <= 999; n++) {
+            String candidateName = n == 0 ? baseName : (n + "-" + baseName);
+            File dest = new File(receivedDir, candidateName);
+            FileDescriptor fd;
+            try {
+                fd = Os.open(
+                        dest.getAbsolutePath(),
+                        OsConstants.O_WRONLY | OsConstants.O_CREAT | OsConstants.O_EXCL
+                                | OsConstants.O_NOFOLLOW | OsConstants.O_CLOEXEC,
+                        0600);
+            } catch (android.system.ErrnoException e) {
+                if (e.errno == OsConstants.EEXIST) continue;
+                throw new IOException("dest open failed");
+            }
+            try (FileInputStream in = new FileInputStream(src);
+                 FileOutputStream out = new FileOutputStream(fd)) {
+                byte[] buf = new byte[64 * 1024];
+                int r;
+                while ((r = in.read(buf)) > 0) out.write(buf, 0, r);
+                out.flush();
+                out.getFD().sync();
+            } catch (Exception ex) {
+                dest.delete();
+                throw ex;
+            } finally {
+                try { Os.close(fd); } catch (Exception ignored) {}
+            }
+            src.delete();
+            return dest;
+        }
+        throw new IOException("suffix exhausted");
+    }
+
+    private boolean isFirstOfferImage(Batch current, Item target) {
+        for (Item it : current.items.values()) {
+            if (it.image()) return it == target;
+        }
+        return false;
     }
 
     private void receive(LocalSendHttp r, Batch current, Item item, OutputStream out) throws IOException {
         int status = 400;
         boolean done = false;
+        File temp = null;
         try {
             if (r.length >= 0 && r.length != item.size) throw new IOException();
             if (!fits(item.size, free())) { status = 507; throw new IOException(); }
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            File temp = current.begin(directory);
+            temp = createExclusivePartial(current);
             long received = 0, checkAt = 0;
-            try (FileOutputStream file = current.open(temp)) {
+            FileDescriptor fd = Os.open(temp.getAbsolutePath(),
+                    OsConstants.O_WRONLY | OsConstants.O_NOFOLLOW | OsConstants.O_CLOEXEC, 0600);
+            try (FileOutputStream file = new FileOutputStream(fd)) {
                 byte[] buf = new byte[64 * 1024];
                 for (int n; (n = r.read(buf)) >= 0;) {
                     if (closed || n > item.size - received) throw new IOException();
@@ -223,15 +376,52 @@ final class LocalSendReceiver implements AutoCloseable {
                     }
                 }
                 if (received != item.size) throw new IOException();
+                file.flush();
                 file.getFD().sync();
             }
             if (!item.digest.isEmpty() && !hex(digest.digest()).equalsIgnoreCase(item.digest)) {
                 status = 422;
                 throw new IOException();
             }
-            done = current.commit(temp, item);
+            File committed = commitExclusiveToReceived(temp, item);
+            current.removePartial(temp);
+            temp = null;
+            item.saved = committed;
+
+            // Optional export to public Download/Pictures/USB via UID 2000 tvd loopback stream.
+            String chosenDest = current.destination();
+            LocalSendSave.SaveOutcome outcome = LocalSendSave.SaveOutcome.PRIVATE;
+            if (!LocalSendSave.PRIVATE.equals(chosenDest) && !closed) {
+                window.activity(now());
+                listener.saving(exportDone.get(), current.total, LocalSendSave.displayLabel(chosenDest));
+                outcome = exportWithPermit(item, committed, chosenDest);
+                exportDone.addAndGet(item.size);
+                window.activity(now());
+                listener.saving(exportDone.get(), current.total, LocalSendSave.displayLabel(chosenDest));
+                if (outcome == LocalSendSave.SaveOutcome.SHARED) {
+                    if (isFirstOfferImage(current, item)) {
+                        // Move preview copy into dedicated staging subdir so 3 s listener close won't remove it.
+                        File previewDir = ensurePrivateDir(stagingRoot, "preview-" + sessionDirName);
+                        File moved = new File(previewDir, committed.getName());
+                        if (committed.renameTo(moved)) {
+                            item.saved = moved;
+                        }
+                    } else {
+                        if (!committed.delete()) {
+                            item.displayName = item.displayName + " (also in App storage)";
+                        } else {
+                            item.saved = null;
+                        }
+                    }
+                }
+            }
+            done = current.finishItem(item, outcome);
             status = 200;
         } catch (Exception failed) {
+            if (temp != null) {
+                current.removePartial(temp);
+                temp.delete();
+            }
             try { LocalSendHttp.send(out, status, null); }
             finally { stop(status == 507 ? "Not enough free space" : "Transfer failed"); }
             return;
@@ -243,6 +433,31 @@ final class LocalSendReceiver implements AutoCloseable {
                 window.complete(now());
                 listener.finished(current);
             }
+        }
+    }
+
+    private LocalSendSave.SaveOutcome exportWithPermit(Item item, File committed, String destId) {
+        if (closed) return LocalSendSave.SaveOutcome.PRIVATE_FALLBACK;
+        boolean acquired = false;
+        try {
+            acquired = exportGate.tryAcquire(2, TimeUnit.SECONDS);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            return LocalSendSave.SaveOutcome.PRIVATE_FALLBACK;
+        }
+        if (!acquired) return LocalSendSave.SaveOutcome.PRIVATE_FALLBACK;
+        try {
+            TvdClient client = TvdClient.shared();
+            if (client == null || !client.isHybridActive()) {
+                return LocalSendSave.SaveOutcome.PRIVATE_FALLBACK;
+            }
+            return LocalSendSave.deliver(item, committed, destId,
+                    (id, name, len, in) -> client.saveStorage(id, name, len, in, sock -> {
+                        if (sock != null) exportSockets.add(sock);
+                    }));
+        } finally {
+            exportSockets.clear();
+            exportGate.release();
         }
     }
 
@@ -263,6 +478,9 @@ final class LocalSendReceiver implements AutoCloseable {
         if (discovery != null) discovery.close();
         if (server != null) try { server.close(); } catch (IOException ignored) {}
         for (Socket socket : sockets) try { socket.close(); } catch (IOException ignored) {}
+        for (Socket socket : exportSockets) try { socket.close(); } catch (IOException ignored) {}
+        exportSockets.clear();
+        if (sessionDir != null) deleteQuietly(sessionDir);
         clients.shutdownNow();
         timer.shutdownNow();
         if (reason != null) listener.stopped(reason);

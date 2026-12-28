@@ -244,6 +244,7 @@ final class TvApi {
             URL url = new URL(baseUrl() + path);
             conn = (HttpURLConnection) url.openConnection();
             conn.setRequestMethod(method);
+            conn.setInstanceFollowRedirects(false);
             conn.setConnectTimeout(4500);
             conn.setReadTimeout(timeoutMs);
             conn.setUseCaches(false);
@@ -276,6 +277,7 @@ final class TvApi {
         try {
             URL url = new URL(baseUrl() + path);
             conn = (HttpURLConnection) url.openConnection();
+            conn.setInstanceFollowRedirects(false);
             conn.setConnectTimeout(4500);
             conn.setReadTimeout(timeoutMs);
             conn.setUseCaches(false);
@@ -341,6 +343,15 @@ final class TvApi {
         return postJson(start ? "/api/localsend/start" : "/api/localsend/stop", null);
     }
 
+    ApiResponse getWatchdog() {
+        return getJson("/api/watchdog", 4000);
+    }
+
+    ApiResponse setWatchdog(boolean enabled) {
+        byte[] bytes = ("{\"enabled\":" + (enabled ? "true" : "false") + "}").getBytes(StandardCharsets.UTF_8);
+        return requestJson("POST", "/api/watchdog", bytes, "application/json; charset=utf-8", 4000);
+    }
+
     ApiResponse getTvConfig() { return getJson("/api/config"); }
     synchronized ApiResponse postTvConfig(JSONObject cfg) { return postJson("/api/config", cfg); }
     synchronized ApiResponse resetTvConfig() { return postJson("/api/config/reset", null); }
@@ -403,6 +414,7 @@ final class TvApi {
         try {
             URL url = new URL("https://www.youtube.com/results?search_query=" + enc(query.trim()));
             conn = (HttpURLConnection) url.openConnection();
+            conn.setInstanceFollowRedirects(false);
             conn.setConnectTimeout(4500);
             conn.setReadTimeout(6500);
             conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36");

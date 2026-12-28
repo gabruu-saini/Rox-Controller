@@ -54,7 +54,7 @@ final class TvPersonalizePlan {
 
     static final Pattern PKG_PATTERN = Pattern.compile("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+$");
     static final Pattern HOME_COMPONENT_PATTERN =
-            Pattern.compile("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+/\\.?[A-Za-z0-9_$.]+$");
+            Pattern.compile("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+/\\.?[A-Za-z0-9_$]+(\\.[A-Za-z0-9_$]+)*$");
     static final Pattern SAFE_HDMI_LABEL_PATTERN = Pattern.compile("^[A-Za-z0-9 _.()\\-]{1,40}$");
 
     static final String DNS_ADGUARD = "dns.adguard-dns.com";
@@ -308,11 +308,10 @@ final class TvPersonalizePlan {
     }
 
     /**
-     * Strict guardrail for Stage B fallback: determines whether a detected competing HOME package
-     * may be reversibly disabled via {@code pm disable-user --user 0}. Never allows disabling
-     * Rox packages, Settings/FallbackHome, Remote Service, TV inputs, or protected system packages.
+     * Enumeration filter for backup/rollback discovery of competing HOME packages.
+     * Never used as a permission check to disable a package.
      */
-    static boolean isSafeCompetingHomePackage(String pkg) {
+    static boolean isRestorableHomePackage(String pkg) {
         if (pkg == null) return false;
         String p = pkg.trim();
         if (!isValidPackageName(p)) return false;
@@ -342,15 +341,12 @@ final class TvPersonalizePlan {
     static boolean isProtectedPackage(String pkg, TvProfile profile) {
         if (isProtectedPackage(pkg)) return true;
         String p = pkg.trim();
-        boolean isStock = isStockLauncherPackage(p);
-        boolean roxInstalled = profile != null && profile.hasInstalled(LAUNCHER_PKG);
-        if (isStock && !roxInstalled) {
+        // Always protect known stock launchers and the active Home package regardless of Rox installation.
+        if (isStockLauncherPackage(p)) {
             return true;
         }
         if (profile != null && !profile.homePkg.isEmpty() && p.equals(profile.homePkg)) {
-            // Only allow flagging the active home package if it is a known stock launcher
-            // AND Rox TV Launcher is confirmed installed (and it will be medium-risk, opt-in).
-            return !(isStock && roxInstalled);
+            return true;
         }
         return false;
     }
@@ -615,14 +611,6 @@ final class TvPersonalizePlan {
                     if (candidates.size() >= MAX_DISABLE_CANDIDATES) {
                         addNote(notes, "Capped disable_candidates at " + MAX_DISABLE_CANDIDATES);
                         break;
-                    }
-                    boolean isStock = isStockLauncherPackage(pkg);
-                    if (isStock) {
-                        risk = "medium";
-                        if (enabled) {
-                            addNote(notes, "Stock launcher requires manual toggle before disabling: " + pkg);
-                        }
-                        enabled = false; // NEVER auto-disable stock launcher!
                     }
                     String finalLabel = (label == null || label.trim().isEmpty())
                             ? (profile != null ? profile.appLabel(pkg) : pkg)

@@ -1819,7 +1819,7 @@ final class TvSetupWizard {
             optCard.addView(makeText("Optimization & Privacy", 13.5f, () -> colors.onSurface, true));
             defaultHomeSwitch = makeSwitchRow(optCard,
                     "Set Rox Launcher as default home",
-                    "Reversibly disables competing stock launchers if needed (can be undone anytime)",
+                    "Requests Rox as Home. Other launchers stay enabled.",
                     prefs.setDefaultHome, (checked) -> prefs.setDefaultHome = checked);
 
             debloatSwitch = makeSwitchRow(optCard,

@@ -87,10 +87,6 @@ final class TvAiPlanner {
         KNOWN_BLOAT_PACKAGES.put("com.google.android.videos", new String[]{"medium", "Google Play Movies / TV app"});
         KNOWN_BLOAT_PACKAGES.put("com.google.android.music", new String[]{"medium", "Legacy Google Play Music stub"});
         KNOWN_BLOAT_PACKAGES.put("com.google.android.marvin.talkback", new String[]{"medium", "Accessibility reader (keep if needed)"});
-        KNOWN_BLOAT_PACKAGES.put(TvPersonalizePlan.STOCK_TV_LAUNCHER,
-                new String[]{"medium", "Stock Android TV launcher (only after Rox TV Launcher is default)"});
-        KNOWN_BLOAT_PACKAGES.put(TvPersonalizePlan.STOCK_GOOGLE_TV_LAUNCHERX,
-                new String[]{"medium", "Stock Google TV launcher (only after Rox TV Launcher is default)"});
     }
 
     static final class UserPrefs {
@@ -316,11 +312,7 @@ final class TvAiPlanner {
 
                 String risk = meta[0];
                 String reason = meta[1];
-                boolean isStock = TvPersonalizePlan.isStockLauncherPackage(app.pkg);
-                if (isStock) {
-                    risk = "medium";
-                }
-                boolean autoEnabled = "low".equals(risk) && !isStock;
+                boolean autoEnabled = "low".equals(risk);
                 added.add(app.pkg);
                 candidates.add(new TvPersonalizePlan.DisableCandidate(
                         app.pkg, app.label, reason, autoEnabled, risk));
@@ -476,7 +468,7 @@ final class TvAiPlanner {
                 + "- Only pick dock_packages from enabled apps in the provided list (prefer streaming apps; never include com.rox.controller.tv).\n"
                 + "- NEVER emit shell commands, scripts, or arbitrary DNS hostnames.\n"
                 + "- NEVER suggest disabling system/critical/Google Play/input method/Wi-Fi/Bluetooth/live TV/Rox packages.\n"
-                + "- Only populate disable_candidates when optimize_debloat is true; keep stock launchers enabled:false and risk:\"medium\".\n"
+                + "- Only populate disable_candidates when optimize_debloat is true; NEVER include any Home or stock launcher.\n"
                 + "- For RAM <= 1536 MB prefer anim_scale 0.5 (or 0.0 for speed preset) and trim_caches true.";
     }
 

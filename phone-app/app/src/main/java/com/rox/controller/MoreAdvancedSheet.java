@@ -35,6 +35,7 @@ final class MoreAdvancedSheet {
         void openHealth();
         void openAbout();
         void receiveFiles(boolean start);
+        void watchdog(Boolean desired, java.util.function.Consumer<WatchdogUiState> done);
     }
 
     interface SetupPairingCallbacks {
@@ -90,7 +91,7 @@ final class MoreAdvancedSheet {
         list.addView(appearance, lp);
 
         addRow(activity, colors, list, "Receive Files on TV", "LocalSend · Approve each transfer on the TV",
-                "Open", colors.primaryContainer, colors.onPrimaryContainer, 18, 18, () -> {
+                "Open", colors.primaryContainer, colors.onPrimaryContainer, 18, 6, () -> {
                     d.dismiss();
                     RoxTheme.alert(activity).setTitle("Receive Files on TV")
                             .setMessage("Start LocalSend on a trusted network. Transfers use unencrypted HTTP. Accept or decline on the TV.")
@@ -99,11 +100,13 @@ final class MoreAdvancedSheet {
                             .setPositiveButton("Start", (dialog, which) -> cb.receiveFiles(true)).show();
                 });
 
+        bindWatchdogRow(activity, colors, list, cb, d);
+
         // 1. Bloatware Scanner
         addRow(activity, colors, list,
                 "Bloatware Scanner",
                 "AI-assisted scan · toggles default OFF · reversible Undo",
-                "Scan", colors.primaryContainer, colors.onPrimaryContainer, 18, 6,
+                "Scan", colors.primaryContainer, colors.onPrimaryContainer, 6, 6,
                 () -> { d.dismiss(); cb.openBloatScanner(); });
 
         // 2. Learned Voice Shortcuts
@@ -168,6 +171,107 @@ final class MoreAdvancedSheet {
         sv.addView(list);
         root.addView(sv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         presentSheet(activity, d, root, 0.85f);
+    }
+
+    private static void bindWatchdogRow(MainActivity activity, UiKit.Colors colors,
+                                        LinearLayout list, AdvancedCallbacks cb, Dialog d) {
+        LinearLayout row = new LinearLayout(activity);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(dp(activity, 48));
+        row.setBackground(UiKit.shapeRadii(activity, colors.surfaceLow, 6, 6));
+        row.setPadding(dp(activity, 14), dp(activity, 10), dp(activity, 12), dp(activity, 10));
+
+        LinearLayout txt = new LinearLayout(activity);
+        txt.setOrientation(LinearLayout.VERTICAL);
+        TextView title = new TextView(activity);
+        title.setText("Keep Rox as Home");
+        title.setTextColor(colors.onSurface);
+        title.setTextSize(14.5f);
+        title.setTypeface(UiKit.sansMedium());
+        txt.addView(title);
+
+        TextView badge = new TextView(activity);
+        badge.setTextSize(11.5f);
+        badge.setTypeface(UiKit.sansMedium());
+        badge.setTextColor(colors.onSurfaceVariant);
+        txt.addView(badge);
+
+        TextView detail = new TextView(activity);
+        detail.setTextSize(11f);
+        detail.setTextColor(colors.onSurfaceMuted);
+        detail.setSingleLine(false);
+        txt.addView(detail);
+        row.addView(txt, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        Switch sw = new Switch(activity);
+        RoxTheme.styleSwitch(sw);
+        sw.setContentDescription("Keep Rox as Home");
+        sw.setMinWidth(dp(activity, 48));
+        sw.setMinHeight(dp(activity, 48));
+        row.addView(sw);
+
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(activity, 2);
+        list.addView(row, lp);
+
+        final int[] gen = {0};
+        final Runnable[] periodic = new Runnable[1];
+        final android.widget.CompoundButton.OnCheckedChangeListener[] listenerRef = new android.widget.CompoundButton.OnCheckedChangeListener[1];
+
+        java.util.function.Consumer<WatchdogUiState> render = st -> {
+            if (st == null || !d.isShowing() || activity.isFinishing()) return;
+            sw.setOnCheckedChangeListener(null);
+            sw.setChecked(st.checked);
+            sw.setEnabled(st.canChange);
+            row.setEnabled(st.canChange);
+            badge.setText(st.badge);
+            detail.setText(st.detail);
+            row.setContentDescription("Keep Rox as Home. " + st.badge + ". " + st.detail);
+            sw.setOnCheckedChangeListener(listenerRef[0]);
+        };
+
+        listenerRef[0] = (btn, checked) -> {
+            int myGen = ++gen[0];
+            sw.setEnabled(false);
+            row.setEnabled(false);
+            badge.setText("Updating…");
+            cb.watchdog(checked, st -> {
+                if (myGen == gen[0]) render.accept(st);
+            });
+        };
+
+        row.setOnClickListener(v -> {
+            if (sw.isEnabled()) sw.toggle();
+        });
+
+        render.accept(WatchdogUiState.loading());
+
+        Runnable poll = () -> {
+            int myGen = gen[0];
+            cb.watchdog(null, st -> {
+                if (myGen == gen[0]) render.accept(st);
+            });
+        };
+        periodic[0] = new Runnable() {
+            @Override public void run() {
+                if (!d.isShowing() || !row.isAttachedToWindow()) return;
+                poll.run();
+                row.postDelayed(this, 45_000L);
+            }
+        };
+        row.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override public void onViewAttachedToWindow(View v) {
+                row.removeCallbacks(periodic[0]);
+                row.postDelayed(periodic[0], 45_000L);
+            }
+            @Override public void onViewDetachedFromWindow(View v) {
+                gen[0]++;
+                row.removeCallbacks(periodic[0]);
+            }
+        });
+        poll.run();
     }
 
     static void showSetupPairing(Activity activity, UiKit.Colors colors, SetupPairingCallbacks cb) {

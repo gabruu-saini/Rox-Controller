@@ -1998,6 +1998,23 @@ public final class MainActivity extends Activity {
                             });
                         });
                     }
+                    @Override public void watchdog(Boolean desired, java.util.function.Consumer<WatchdogUiState> done) {
+                        TvApi peer = api.pairedSnapshot();
+                        if (peer == null) {
+                            main.post(() -> done.accept(WatchdogUiState.unpaired()));
+                            return;
+                        }
+                        safeNetExec(() -> {
+                            TvApi.ApiResponse result = desired == null
+                                    ? peer.getWatchdog()
+                                    : peer.setWatchdog(desired);
+                            WatchdogUiState state = WatchdogUiState.from(result);
+                            main.post(() -> {
+                                if (destroyed || !api.samePairing(peer)) return;
+                                done.accept(state);
+                            });
+                        });
+                    }
                 }));
         moreAdvancedSubView = (TextView) ((LinearLayout) advRow.getChildAt(0)).getChildAt(1);
         moreAdvancedBadgeView = (TextView) advRow.getChildAt(1);

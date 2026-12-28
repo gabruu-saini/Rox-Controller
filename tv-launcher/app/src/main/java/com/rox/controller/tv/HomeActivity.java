@@ -66,6 +66,11 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
     private final InactivityTimer inactivity = new InactivityTimer();
     private boolean resumed;
     private int restoreTray = -1;
+    private String restoreTrayKey;
+    private String pendingOriginKey;
+    private int pendingOriginTopIdx = -1;
+    private boolean pendingOriginFromTray;
+    private QrPairDialog qrDialog;
     private int wallpaperRequest;
     private LinearLayout ambient;
     private TextView ambientTime, ambientDate;
@@ -126,10 +131,14 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
         RuntimeConfig.importFromStagingIfPresent(this);
         activeCfg = RuntimeConfig.load(this);
         theme = TvTheme.from(this, activeCfg);
-        if (b != null) restoreTray = b.getInt("tray", -1);
+        if (b != null) {
+            restoreTray = b.getInt("tray", -1);
+            restoreTrayKey = b.getString("tray_key");
+        }
         COLS = activeCfg.columns;
         DOCK_COLS = activeCfg.dockColumns;
-        zone = Zone.values()[prefs.getInt("zone", Zone.DOCK.ordinal())];
+        int zOrd = prefs.getInt("zone", Zone.DOCK.ordinal());
+        zone = (zOrd >= 0 && zOrd < Zone.values().length) ? Zone.values()[zOrd] : Zone.DOCK;
         topIdx = Math.max(0, Math.min(PILLS - 1, prefs.getInt("top", 0)));
         dockIdx = prefs.getInt("dock", 0);
         gridIdx = prefs.getInt("grid", 0);
@@ -176,8 +185,13 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
         updateWifi();
         if (inputs.isOpen()) inputs.close();
         tray.close();
-        tray.restorePosition(restoreTray);
-        restoreTray = -1;
+        if (restoreTray >= 0 || (restoreTrayKey != null && !restoreTrayKey.isEmpty())) {
+            tray.restorePosition(restoreTray, restoreTrayKey);
+            restoreTray = -1;
+            restoreTrayKey = null;
+        } else {
+            restoreOriginOnce();
+        }
         scheduleMinute();
         scheduleWallpaper();
         showRecents();   // refreshes the "2 h ago" labels
@@ -207,6 +221,7 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
     @Override protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
         out.putInt("tray", tray.savedPosition());
+        out.putString("tray_key", tray.currentCellKey());
     }
 
     @Override public void onConfigurationChanged(android.content.res.Configuration config) {
@@ -254,6 +269,8 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
         if (show) {
             main.removeCallbacks(shelfSettle);
             hideShelf(500);
+            clearPendingOrigin();
+            if (qrDialog != null) { qrDialog.dismiss(); qrDialog = null; }
             tray.close();
             if (inputs.isOpen()) inputs.close();
             updateClock();
@@ -266,6 +283,7 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
             ambient.animate().cancel();
             ambient.setVisibility(View.GONE);
             content.setAlpha(1);
+            applyFocus(false);
         }
     }
 
@@ -284,6 +302,8 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        clearPendingOrigin();
+        if (qrDialog != null) { qrDialog.dismiss(); qrDialog = null; }
         if (inactivity.showing()) {
             inactivity.configure(activeCfg.screensaverTimeoutSec, android.os.SystemClock.uptimeMillis());
             showAmbient(false);
@@ -302,6 +322,8 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
 
     @Override
     protected void onDestroy() {
+        clearPendingOrigin();
+        if (qrDialog != null) { qrDialog.dismiss(); qrDialog = null; }
         tray.close();
         main.removeCallbacksAndMessages(null);
         RuntimeConfig.removeListener(this);
@@ -928,13 +950,12 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
         }
         boolean nav = k == KeyEvent.KEYCODE_DPAD_UP || k == KeyEvent.KEYCODE_DPAD_DOWN
                 || k == KeyEvent.KEYCODE_DPAD_LEFT || k == KeyEvent.KEYCODE_DPAD_RIGHT
-                || k == KeyEvent.KEYCODE_DPAD_CENTER || k == KeyEvent.KEYCODE_ENTER
-                || k == KeyEvent.KEYCODE_NUMPAD_ENTER || k == KeyEvent.KEYCODE_BACK;
+                || FocusLinks.isConfirmKey(k) || FocusLinks.isBackKey(k);
         if (!nav) return super.dispatchKeyEvent(e);
         if (e.getAction() != KeyEvent.ACTION_DOWN) return true;
 
-        boolean select = k == KeyEvent.KEYCODE_DPAD_CENTER || k == KeyEvent.KEYCODE_ENTER
-                || k == KeyEvent.KEYCODE_NUMPAD_ENTER;
+        boolean select = FocusLinks.isConfirmKey(k);
+        boolean back = FocusLinks.isBackKey(k);
         if (tray.isOpen()) {
             tray.onKey(k, select, e.getRepeatCount() > 0);
             return true;
@@ -942,29 +963,43 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
         if (inputs.isOpen()) {
             if (k == KeyEvent.KEYCODE_DPAD_UP) inputs.move(-1);
             else if (k == KeyEvent.KEYCODE_DPAD_DOWN) inputs.move(1);
-            else if (select && e.getRepeatCount() == 0) {
-                Intent i = inputs.selected();
-                inputs.close();
-                if (i != null) launch(i);
-            } else inputs.close();   // back, left, right
+            else if (k == KeyEvent.KEYCODE_DPAD_LEFT || k == KeyEvent.KEYCODE_DPAD_RIGHT) {
+                // Keep horizontal arrows self-linked inside the Inputs menu.
+            } else if (select) {
+                if (FocusGraph.acceptPress(true, e.getRepeatCount())) {
+                    Intent i = inputs.selected();
+                    inputs.close();
+                    if (i != null) launch(i);
+                    else restoreOriginOnce();
+                }
+            } else if (back && FocusGraph.acceptPress(true, e.getRepeatCount())) {
+                if (FocusGraph.back(FocusGraph.Surface.INPUTS_MENU) == FocusGraph.BackAction.CLOSE_INPUTS) {
+                    inputs.close();
+                    restoreOriginOnce();
+                }
+            }
             return true;
         }
 
         if (isArrow(k) && e.getRepeatCount() == 0) pressStartAt = e.getEventTime();
         if (isArrow(k) && e.getRepeatCount() > 0 && !takeRepeat(e)) return true;
+        if (back) {
+            if (FocusGraph.acceptPress(true, e.getRepeatCount())) {
+                FocusGraph.Surface s = zone == Zone.GRID ? FocusGraph.Surface.HOME_GRID : FocusGraph.Surface.HOME_DOCK;
+                if (FocusGraph.back(s) == FocusGraph.BackAction.RETURN_TO_DOCK) {
+                    zone = dockAdapter.getItemCount() > 0 ? Zone.DOCK : Zone.TOP;
+                    applyFocus(true);
+                }
+            }
+            return true;
+        }
         switch (k) {
             case KeyEvent.KEYCODE_DPAD_UP: up(); break;
             case KeyEvent.KEYCODE_DPAD_DOWN: down(); break;
             case KeyEvent.KEYCODE_DPAD_LEFT: left(); break;
             case KeyEvent.KEYCODE_DPAD_RIGHT: right(); break;
-            case KeyEvent.KEYCODE_BACK:
-                if (zone != Zone.DOCK && dockAdapter.getItemCount() > 0) {
-                    zone = Zone.DOCK;
-                    applyFocus(true);
-                }
-                break;
             default:
-                if (e.getRepeatCount() == 0) activate();
+                if (FocusGraph.acceptPress(true, e.getRepeatCount())) activate();
         }
         return true;
     }
@@ -987,14 +1022,25 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
 
     private void down() {
         int ng = gridAdapter.getItemCount();
-        if (zone == Zone.TOP || zone == Zone.RECENT) {
+        if (zone == Zone.TOP) {
+            if (!recents.isEmpty()) {
+                zone = Zone.RECENT;
+                recentIdx = 0;
+            } else if (dockAdapter.getItemCount() > 0) {
+                zone = Zone.DOCK;
+            } else if (ng > 0) {
+                zone = Zone.GRID;
+            } else return;
+        } else if (zone == Zone.RECENT) {
             if (dockAdapter.getItemCount() > 0) zone = Zone.DOCK;
             else if (ng > 0) zone = Zone.GRID;
             else return;
         } else if (zone == Zone.DOCK) {
             if (ng == 0) return;
             zone = Zone.GRID;
-            gridIdx = Math.min(dockIdx, ng - 1);
+            // Clamp to the first grid row (never skip row 0 on a wide dock).
+            int firstRowMax = Math.min(COLS, ng) - 1;
+            gridIdx = Math.max(0, Math.min(dockIdx, firstRowMax));
         } else {
             if (gridIdx + COLS < ng) gridIdx += COLS;
             else if (gridIdx / COLS < (ng - 1) / COLS) gridIdx = ng - 1;
@@ -1024,8 +1070,14 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
     private void activate() {
         if (zone == Zone.TOP) {
             if (topIdx == 0) {
+                pendingOriginFromTray = false;
+                pendingOriginTopIdx = 0;
+                pendingOriginKey = null;
                 openInputs();
             } else if (topIdx == 1) {
+                pendingOriginFromTray = false;
+                pendingOriginTopIdx = 1;
+                pendingOriginKey = null;
                 launch(new Intent(Settings.ACTION_WIFI_SETTINGS));
             } else {
                 openTray();
@@ -1037,6 +1089,34 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
             pressThen(dockAdapter, dockIdx, AppRepo.launchIntent(getPackageManager(), dockAdapter.apps.get(dockIdx)));
         } else if (zone == Zone.GRID && gridIdx < gridAdapter.getItemCount()) {
             pressThen(gridAdapter, gridIdx, AppRepo.launchIntent(getPackageManager(), gridAdapter.apps.get(gridIdx)));
+        }
+    }
+
+    void rememberTrayOrigin(String key) {
+        pendingOriginFromTray = true;
+        pendingOriginKey = key;
+        pendingOriginTopIdx = -1;
+    }
+
+    private void clearPendingOrigin() {
+        pendingOriginFromTray = false;
+        pendingOriginKey = null;
+        pendingOriginTopIdx = -1;
+    }
+
+    private void restoreOriginOnce() {
+        if (pendingOriginFromTray) {
+            String key = pendingOriginKey;
+            clearPendingOrigin();
+            if (key != null && !key.isEmpty() && !isFinishing() && !isDestroyed()) {
+                tray.openAtKey(key);
+            }
+        } else if (pendingOriginTopIdx >= 0 && pendingOriginTopIdx < PILLS) {
+            int p = pendingOriginTopIdx;
+            clearPendingOrigin();
+            zone = Zone.TOP;
+            topIdx = p;
+            applyFocus(true);
         }
     }
 
@@ -1090,7 +1170,22 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
 
         @Override
         public void openQrPair() {
-            new QrPairDialog(HomeActivity.this).show();
+            if (qrDialog != null) qrDialog.dismiss();
+            qrDialog = new QrPairDialog(HomeActivity.this);
+            qrDialog.show(() -> {
+                qrDialog = null;
+                if (resumed && !isFinishing() && !isDestroyed()) restoreOriginOnce();
+            });
+        }
+
+        @Override
+        public void openReceiveFiles() {
+            LocalSendActivity.open(HomeActivity.this);
+        }
+
+        @Override
+        public void rememberTrayOrigin(String key) {
+            HomeActivity.this.rememberTrayOrigin(key);
         }
     };
 
