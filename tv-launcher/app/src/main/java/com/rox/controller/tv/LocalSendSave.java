@@ -35,29 +35,41 @@ final class LocalSendSave {
         TvdClient.Result save(String id, String name, long bytes, InputStream in) throws IOException;
     }
 
-    private static final String[] RESERVED_STORAGE = {
-            "emulated", "self", "sdcard", "primary", "legacy", "null"
-    };
-
     private LocalSendSave() {}
 
+    /**
+     * Accepts only strict filesystem UUID formats produced by Android {@code vold}:
+     * FAT/exFAT ({@code XXXX-XXXX} hex) or RFC 4122 / GUID ({@code 8-4-4-4-12} hex).
+     */
     static boolean isValidUsbUuid(String uuid) {
-        if (uuid == null || uuid.length() < 4 || uuid.length() > 64) return false;
-        String lower = uuid.toLowerCase(Locale.ROOT);
-        for (String r : RESERVED_STORAGE) if (r.equals(lower)) return false;
-        char first = uuid.charAt(0), last = uuid.charAt(uuid.length() - 1);
-        if (!isAsciiAlnum(first) || !isAsciiAlnum(last)) return false;
-        boolean hasAlnum = false;
-        for (int i = 0; i < uuid.length(); i++) {
-            char ch = uuid.charAt(i);
-            if (isAsciiAlnum(ch)) hasAlnum = true;
-            else if (ch != '-') return false;
+        if (uuid == null) return false;
+        int len = uuid.length();
+        if (len == 9) {
+            return uuid.charAt(4) == '-' && isHexSpan(uuid, 0, 4) && isHexSpan(uuid, 5, 9);
         }
-        return hasAlnum;
+        if (len == 36) {
+            return uuid.charAt(8) == '-'
+                    && uuid.charAt(13) == '-'
+                    && uuid.charAt(18) == '-'
+                    && uuid.charAt(23) == '-'
+                    && isHexSpan(uuid, 0, 8)
+                    && isHexSpan(uuid, 9, 13)
+                    && isHexSpan(uuid, 14, 18)
+                    && isHexSpan(uuid, 19, 23)
+                    && isHexSpan(uuid, 24, 36);
+        }
+        return false;
     }
 
-    private static boolean isAsciiAlnum(char ch) {
-        return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9');
+    private static boolean isHexSpan(String s, int start, int end) {
+        for (int i = start; i < end; i++) {
+            char ch = s.charAt(i);
+            boolean hex = (ch >= '0' && ch <= '9')
+                    || (ch >= 'a' && ch <= 'f')
+                    || (ch >= 'A' && ch <= 'F');
+            if (!hex) return false;
+        }
+        return true;
     }
 
     static boolean isValidDestinationId(String id) {

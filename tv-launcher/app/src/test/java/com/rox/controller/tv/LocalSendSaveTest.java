@@ -28,6 +28,36 @@ public class LocalSendSaveTest {
         return new Batch(req, "peer");
     }
 
+    @Test public void strictUsbUuidValidationAcceptsOnlyFatOrRfc4122Formats() {
+        for (String ok : new String[]{
+                "ABCD-1234",
+                "0a1b-2c3d",
+                "DEAD-BEEF",
+                "12345678-9abc-def0-1234-56789abcdef0",
+                "550E8400-E29B-41D4-A716-446655440000"
+        }) {
+            assertTrue("Expected valid UUID: " + ok, LocalSendSave.isValidUsbUuid(ok));
+        }
+        for (String bad : new String[]{
+                null,
+                "",
+                "emulated",
+                "self",
+                "abcd-efgh",
+                "my-usb-1",
+                "ABCD1234",
+                "ABCD-123",
+                "ABCD-12345",
+                "12345678-9abc-def0-1234-56789abcdef",
+                "12345678_9abc_def0_1234_56789abcdef0",
+                "12345678-9abc-def0-1234-56789abcdefg",
+                "../ABCD-1234",
+                "ABCD-1234\n"
+        }) {
+            assertFalse("Expected invalid UUID: " + bad, LocalSendSave.isValidUsbUuid(bad));
+        }
+    }
+
     @Test public void choicesAlwaysStartWithPrivateAndFilterInvalidUsb() {
         assertEquals(Collections.singletonList("private"), LocalSendSave.choices(null));
 
@@ -37,10 +67,16 @@ public class LocalSendSaveTest {
                         "{\"ok\":true,\"daemon\":\"tvd\",\"homeWatchdog\":false,\"storageSave\":true}");
             }
             return new TvdClient.HttpResp(200,
-                    "{\"ok\":true,\"destinations\":[\"download\",\"pictures\",\"usb:ABCD-1234\",\"usb:emulated\",\"usb:../evil\"]}");
+                    "{\"ok\":true,\"destinations\":[\"download\",\"pictures\",\"usb:ABCD-1234\",\"usb:550E8400-E29B-41D4-A716-446655440000\",\"usb:abcd-efgh\",\"usb:my-usb-1\",\"usb:emulated\",\"usb:../evil\"]}");
         }, 0);
         client.setHybridActive(true);
-        assertEquals(Arrays.asList("private", "download", "pictures", "usb:ABCD-1234"), LocalSendSave.choices(client));
+        assertEquals(Arrays.asList(
+                "private",
+                "download",
+                "pictures",
+                "usb:ABCD-1234",
+                "usb:550E8400-E29B-41D4-A716-446655440000"),
+                LocalSendSave.choices(client));
     }
 
     @Test public void deliverCoversPrivateSharedFallbackAndUncertain() throws Exception {

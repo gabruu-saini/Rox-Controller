@@ -54,7 +54,7 @@ final class TvPersonalizePlan {
 
     static final Pattern PKG_PATTERN = Pattern.compile("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+$");
     static final Pattern HOME_COMPONENT_PATTERN =
-            Pattern.compile("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+/\\.?[A-Za-z0-9_$.]+$");
+            Pattern.compile("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+/\\.?[A-Za-z0-9_$]+(\\.[A-Za-z0-9_$]+)*$");
     static final Pattern SAFE_HDMI_LABEL_PATTERN = Pattern.compile("^[A-Za-z0-9 _.()\\-]{1,40}$");
 
     static final String DNS_ADGUARD = "dns.adguard-dns.com";

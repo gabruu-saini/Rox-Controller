@@ -1043,7 +1043,7 @@ mod tests {
     #[test]
     fn test_run_cmd_with_timeout_kills_hung_child() {
         let mut hung = Command::new("sh");
-        hung.args(["-c", "sleep 5"]);
+        hung.args(["-c", "exec sleep 5"]);
         let start = Instant::now();
         let res = run_cmd_with_timeout(hung, Duration::from_millis(150));
         assert_eq!(res, Err("timeout"));

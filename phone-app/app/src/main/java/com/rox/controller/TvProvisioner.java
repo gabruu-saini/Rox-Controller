@@ -1161,11 +1161,18 @@ public final class TvProvisioner {
         final String resolvedComponent;
         final List<String> homeComponents;
         final List<String> competingPackages;
+        final boolean inventoryComplete;
 
         HomeState(String resolvedComponent, List<String> homeComponents, List<String> competingPackages) {
+            this(resolvedComponent, homeComponents, competingPackages, true);
+        }
+
+        HomeState(String resolvedComponent, List<String> homeComponents, List<String> competingPackages,
+                  boolean inventoryComplete) {
             this.resolvedComponent = safe(resolvedComponent);
             this.homeComponents = Collections.unmodifiableList(new ArrayList<>(homeComponents));
             this.competingPackages = Collections.unmodifiableList(new ArrayList<>(competingPackages));
+            this.inventoryComplete = inventoryComplete;
         }
 
         boolean hasRoxHome() {
@@ -1173,6 +1180,50 @@ public final class TvProvisioner {
                 if (comp.startsWith(TV_PKG + "/")) return true;
             }
             return false;
+        }
+
+        boolean isValidForDisable() {
+            if (!inventoryComplete || homeComponents.isEmpty() || resolvedComponent.isEmpty()) {
+                return false;
+            }
+            if (TvPersonalizePlan.packageFromComponent(resolvedComponent).isEmpty()) {
+                return false;
+            }
+            for (String comp : homeComponents) {
+                if (TvPersonalizePlan.packageFromComponent(comp).isEmpty()) {
+                    return false;
+                }
+            }
+            for (String cp : competingPackages) {
+                if (!TvPersonalizePlan.isValidPackageName(cp)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+
+    static final class HomeQueryResult {
+        final List<String> components;
+        final boolean valid;
+        final boolean sawPartialOrCorrupt;
+
+        HomeQueryResult(List<String> components, boolean valid, boolean sawPartialOrCorrupt) {
+            this.components = Collections.unmodifiableList(new ArrayList<>(components));
+            this.valid = valid;
+            this.sawPartialOrCorrupt = sawPartialOrCorrupt;
+        }
+    }
+
+    static final class HomeComponentResult {
+        final String component;
+        final boolean valid;
+        final boolean sawPartialOrCorrupt;
+
+        HomeComponentResult(String component, boolean valid, boolean sawPartialOrCorrupt) {
+            this.component = safe(component);
+            this.valid = valid;
+            this.sawPartialOrCorrupt = sawPartialOrCorrupt;
         }
     }
 
@@ -1188,6 +1239,10 @@ public final class TvProvisioner {
         }
     }
 
+    static final String CMD_RESOLVE_HOME_PRIMARY =
+            "cmd package resolve-activity --brief --user 0 -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null";
+    static final String CMD_RESOLVE_HOME_PM_FALLBACK =
+            "pm resolve-activity --brief --user 0 -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null";
     static final String CMD_QUERY_HOME_PRIMARY =
             "cmd package query-activities --brief --user 0 -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null";
     static final String CMD_QUERY_HOME_INTENT_FALLBACK =
@@ -1195,28 +1250,77 @@ public final class TvProvisioner {
     static final String CMD_QUERY_HOME_PM_FALLBACK =
             "pm query-activities --brief --user 0 -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null";
 
+    private static final Pattern HOME_COUNT_LINE =
+            Pattern.compile("^(\\d+)\\s+activit(?:y|ies)\\s+found:?$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern HOME_ACTIVITY_HEADER =
+            Pattern.compile("^Activity\\s+#\\d+:$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern HOME_PRIORITY_LINE =
+            Pattern.compile("^priority=-?\\d+(?:\\s+[A-Za-z][A-Za-z0-9_]*=[A-Za-z0-9_.:\\-]+)*$");
+    private static final Pattern HOME_NAME_LINE =
+            Pattern.compile("^name=[A-Za-z0-9_.$:/\\-]+$");
+
     static List<String> queryHomeActivitiesWithFallback(java.util.function.Function<String, String> runner) {
-        if (runner == null) return Collections.emptyList();
-        List<String> components = parseHomeActivities(runner.apply(CMD_QUERY_HOME_PRIMARY));
-        if (components.isEmpty()) {
-            components = parseHomeActivities(runner.apply(CMD_QUERY_HOME_INTENT_FALLBACK));
+        HomeQueryResult res = queryHomeActivitiesStrictWithFallback(runner);
+        return res.valid ? res.components : Collections.emptyList();
+    }
+
+    static HomeQueryResult queryHomeActivitiesStrictWithFallback(java.util.function.Function<String, String> runner) {
+        if (runner == null) return new HomeQueryResult(Collections.emptyList(), false, true);
+        String[] cmds = {
+                CMD_QUERY_HOME_PRIMARY,
+                CMD_QUERY_HOME_INTENT_FALLBACK,
+                CMD_QUERY_HOME_PM_FALLBACK
+        };
+        for (String cmd : cmds) {
+            String out = runner.apply(cmd);
+            if (out == null) {
+                // Null signals transport failure or truncated/oversized output -> fail closed immediately.
+                return new HomeQueryResult(Collections.emptyList(), false, true);
+            }
+            HomeQueryResult parsed = parseHomeActivitiesStrict(out);
+            if (parsed.valid) {
+                return parsed;
+            }
+            if (parsed.sawPartialOrCorrupt) {
+                // Never fall back past a partial/malformed HOME inventory.
+                return new HomeQueryResult(Collections.emptyList(), false, true);
+            }
         }
-        if (components.isEmpty()) {
-            components = parseHomeActivities(runner.apply(CMD_QUERY_HOME_PM_FALLBACK));
+        return new HomeQueryResult(Collections.emptyList(), false, false);
+    }
+
+    static HomeComponentResult resolveHomeComponentStrictWithFallback(java.util.function.Function<String, String> runner) {
+        if (runner == null) return new HomeComponentResult("", false, true);
+        String[] cmds = {
+                CMD_RESOLVE_HOME_PRIMARY,
+                CMD_RESOLVE_HOME_PM_FALLBACK
+        };
+        for (String cmd : cmds) {
+            String out = runner.apply(cmd);
+            if (out == null) {
+                return new HomeComponentResult("", false, true);
+            }
+            HomeComponentResult parsed = parseHomeComponentStrict(out);
+            if (parsed.valid) {
+                return parsed;
+            }
+            if (parsed.sawPartialOrCorrupt) {
+                return new HomeComponentResult("", false, true);
+            }
         }
-        return components;
+        return new HomeComponentResult("", false, false);
     }
 
     /**
      * Fail-closed guard before any {@code pm disable-user}: requires a valid non-protected
-     * package and a complete HOME inventory (including resolved component) with zero matches.
+     * package and a verified, complete HOME inventory (including resolved component) with zero matches.
      */
     static boolean mayDisable(String pkg, HomeState homes, TvProfile profile) {
         if (pkg == null) return false;
         String p = pkg.trim();
         if (!TvPersonalizePlan.isValidPackageName(p)) return false;
         if (TvPersonalizePlan.isProtectedPackage(p, profile)) return false;
-        if (homes == null || homes.homeComponents.isEmpty() || homes.resolvedComponent.isEmpty()) {
+        if (homes == null || !homes.isValidForDisable()) {
             return false;
         }
         String resolvedPkg = TvPersonalizePlan.packageFromComponent(homes.resolvedComponent);
@@ -1226,34 +1330,40 @@ public final class TvProvisioner {
             if (cp.isEmpty()) return false; // malformed/incomplete inventory -> fail closed
             if (p.equals(cp)) return false;
         }
+        for (String cp : homes.competingPackages) {
+            if (p.equals(cp)) return false;
+        }
         return true;
     }
 
     HomeState readHomeState(AdbTransport adb) {
-        String resolved = parseHomeComponent(safeShell(adb,
-                "cmd package resolve-activity --brief --user 0 -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null"
-                        + " || pm resolve-activity --brief --user 0 -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null"));
-        List<String> components = queryHomeActivitiesWithFallback(cmd -> strictHomeShell(adb, cmd));
-        Set<String> enabledPkgs = parsePackageList(safeShell(adb, "pm list packages -e"));
+        HomeComponentResult resolved = resolveHomeComponentStrictWithFallback(cmd -> strictHomeShell(adb, cmd));
+        HomeQueryResult queried = queryHomeActivitiesStrictWithFallback(cmd -> strictHomeShell(adb, cmd));
+        boolean complete = resolved.valid && queried.valid;
+        List<String> components = queried.valid ? queried.components : Collections.emptyList();
         List<String> competing = new ArrayList<>();
-        for (String comp : components) {
-            String pkg = TvPersonalizePlan.packageFromComponent(comp);
-            if (pkg.isEmpty() || !TvPersonalizePlan.isRestorableHomePackage(pkg)) continue;
-            if (!enabledPkgs.isEmpty() && !enabledPkgs.contains(pkg)) continue;
-            if (!competing.contains(pkg)) competing.add(pkg);
+        if (queried.valid) {
+            Set<String> enabledPkgs = parsePackageList(safeShell(adb, "pm list packages -e"));
+            for (String comp : components) {
+                String pkg = TvPersonalizePlan.packageFromComponent(comp);
+                if (pkg.isEmpty() || !TvPersonalizePlan.isRestorableHomePackage(pkg)) continue;
+                if (!enabledPkgs.isEmpty() && !enabledPkgs.contains(pkg)) continue;
+                if (!competing.contains(pkg)) competing.add(pkg);
+            }
         }
-        return new HomeState(resolved, components, competing);
+        return new HomeState(resolved.valid ? resolved.component : "", components, competing, complete);
     }
 
     private String strictHomeShell(AdbTransport adb, String cmd) {
         try {
             AdbTransport.ShellResult r = adb.shell(cmd);
-            if (r == null || !r.isOk()) return "";
+            if (r == null) return null;
+            if (!r.isOk()) return ""; // command unavailable/non-zero -> allow fallback
             String out = r.output == null ? "" : r.output;
-            if (out.length() > 64 * 1024) return ""; // reject truncated/oversized output
+            if (out.length() > 64 * 1024) return null; // truncated/oversized -> fail closed
             return out;
         } catch (Exception ignored) {
-            return "";
+            return null;
         }
     }
 
@@ -1418,36 +1528,93 @@ public final class TvProvisioner {
         }
     }
 
-    static String parseHomeComponent(String output) {
-        if (output == null || output.isEmpty()) return "";
-        String[] lines = output.trim().split("\\r?\\n");
-        for (int i = lines.length - 1; i >= 0; i--) {
-            String line = lines[i].trim();
-            if (line.isEmpty() || line.startsWith("priority=") || line.startsWith("name=")
-                    || line.startsWith("Activity #") || line.contains("activities found")) {
+    static HomeComponentResult parseHomeComponentStrict(String output) {
+        if (output == null) return new HomeComponentResult("", false, true);
+        if (output.trim().isEmpty()) return new HomeComponentResult("", false, false);
+        List<String> found = new ArrayList<>();
+        boolean sawUnparseable = false;
+        for (String raw : output.split("\\r?\\n", -1)) {
+            String line = raw.trim();
+            if (line.isEmpty()) continue;
+            if (HOME_PRIORITY_LINE.matcher(line).matches()
+                    || HOME_NAME_LINE.matcher(line).matches()) {
                 continue;
             }
             if (TvPersonalizePlan.isValidComponentName(line)) {
-                return line;
+                found.add(line);
+                continue;
             }
+            sawUnparseable = true;
         }
-        return "";
+        boolean valid = !sawUnparseable && found.size() == 1;
+        boolean sawPartialOrCorrupt = !valid && !found.isEmpty();
+        return new HomeComponentResult(valid ? found.get(0) : "", valid, sawPartialOrCorrupt);
+    }
+
+    static String parseHomeComponent(String output) {
+        HomeComponentResult res = parseHomeComponentStrict(output);
+        return res.valid ? res.component : "";
+    }
+
+    static HomeQueryResult parseHomeActivitiesStrict(String output) {
+        if (output == null) return new HomeQueryResult(Collections.emptyList(), false, true);
+        if (output.trim().isEmpty()) return new HomeQueryResult(Collections.emptyList(), false, false);
+        List<String> out = new ArrayList<>();
+        Integer declaredCount = null;
+        int rawComponentCount = 0;
+        boolean expectComponent = false;
+        boolean sawUnparseable = false;
+        for (String raw : output.split("\\r?\\n", -1)) {
+            String line = raw.trim();
+            if (line.isEmpty()) continue;
+            Matcher countMatcher = HOME_COUNT_LINE.matcher(line);
+            if (countMatcher.matches()) {
+                if (expectComponent) {
+                    sawUnparseable = true;
+                    continue;
+                }
+                try {
+                    int count = Integer.parseInt(countMatcher.group(1));
+                    if (declaredCount != null && declaredCount != count) {
+                        sawUnparseable = true;
+                    } else {
+                        declaredCount = count;
+                    }
+                } catch (NumberFormatException e) {
+                    sawUnparseable = true;
+                }
+                continue;
+            }
+            if (HOME_ACTIVITY_HEADER.matcher(line).matches()) {
+                if (expectComponent) {
+                    sawUnparseable = true;
+                }
+                expectComponent = true;
+                continue;
+            }
+            if (HOME_PRIORITY_LINE.matcher(line).matches()
+                    || HOME_NAME_LINE.matcher(line).matches()) {
+                continue;
+            }
+            if (TvPersonalizePlan.isValidComponentName(line)) {
+                rawComponentCount++;
+                expectComponent = false;
+                if (!out.contains(line)) {
+                    out.add(line);
+                }
+                continue;
+            }
+            sawUnparseable = true;
+        }
+        boolean countMatches = declaredCount == null || declaredCount == rawComponentCount;
+        boolean valid = !sawUnparseable && !expectComponent && !out.isEmpty() && countMatches;
+        boolean sawPartialOrCorrupt = !valid && (rawComponentCount > 0 || (declaredCount != null && declaredCount > 0));
+        return new HomeQueryResult(valid ? out : Collections.emptyList(), valid, sawPartialOrCorrupt);
     }
 
     static List<String> parseHomeActivities(String output) {
-        List<String> out = new ArrayList<>();
-        if (output == null || output.isEmpty()) return out;
-        for (String raw : output.split("\\r?\\n")) {
-            String line = raw.trim();
-            if (line.isEmpty() || line.startsWith("priority=") || line.startsWith("name=")
-                    || line.startsWith("Activity #") || line.contains("activities found")) {
-                continue;
-            }
-            if (TvPersonalizePlan.isValidComponentName(line) && !out.contains(line)) {
-                out.add(line);
-            }
-        }
-        return out;
+        HomeQueryResult res = parseHomeActivitiesStrict(output);
+        return res.valid ? res.components : Collections.emptyList();
     }
 
     static String parseHomePackage(String output) {

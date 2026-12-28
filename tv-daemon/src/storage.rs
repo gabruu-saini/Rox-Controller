@@ -7,8 +7,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const MAX_SAVE_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
 pub const MIN_FREE_RESERVE: u64 = 134_217_728; // 128 MiB
@@ -26,10 +26,6 @@ const PRIMARY_DOWNLOAD: &str = "/storage/emulated/0/Download/Rox";
 const PRIMARY_PICTURES: &str = "/storage/emulated/0/Pictures/Rox";
 const ALIAS_DOWNLOAD: &str = "/sdcard/Download/Rox";
 const ALIAS_PICTURES: &str = "/sdcard/Pictures/Rox";
-
-const RESERVED_STORAGE_NAMES: &[&str] = &[
-    "emulated", "self", "sdcard", "primary", "legacy", "null",
-];
 
 // Architecture-specific open(2)/openat(2) flags verified against Android NDK 27 & glibc headers.
 const O_RDONLY: i32 = 0;
@@ -49,11 +45,31 @@ const O_DIRECTORY: i32 = 0o200000;
 const O_NOFOLLOW: i32 = 0o400000;
 
 const AT_FDCWD: i32 = -100;
+const RENAME_NOREPLACE: u32 = 1;
+
+#[cfg(target_arch = "aarch64")]
+const SYS_RENAMEAT2: isize = 276;
+#[cfg(target_arch = "arm")]
+const SYS_RENAMEAT2: isize = 382;
+#[cfg(target_arch = "x86_64")]
+const SYS_RENAMEAT2: isize = 316;
+#[cfg(target_arch = "x86")]
+const SYS_RENAMEAT2: isize = 353;
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 extern "C" {
     fn openat(dirfd: i32, pathname: *const u8, flags: i32, ...) -> i32;
     fn mkdirat(dirfd: i32, pathname: *const u8, mode: u32) -> i32;
     fn unlinkat(dirfd: i32, pathname: *const u8, flags: i32) -> i32;
+    fn linkat(
+        olddirfd: i32,
+        oldpath: *const u8,
+        newdirfd: i32,
+        newpath: *const u8,
+        flags: i32,
+    ) -> i32;
+    fn syscall(number: isize, ...) -> isize;
 }
 
 /// Nonblocking single-permit gate for `/internal/storage/save` so at most one worker copies at a time.
@@ -168,28 +184,30 @@ impl SaveError {
     }
 }
 
+fn is_hex_span(bytes: &[u8], start: usize, end: usize) -> bool {
+    bytes[start..end].iter().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Accepts only strict filesystem UUID formats produced by Android `vold`:
+/// - FAT/exFAT volume serial: `XXXX-XXXX` (8 hex digits)
+/// - RFC 4122 / GUID / ext4 / NTFS UUID: `8-4-4-4-12` hex digits
 pub fn is_valid_usb_uuid(uuid: &str) -> bool {
-    let len = uuid.len();
-    if len < 4 || len > 64 {
-        return false;
-    }
-    let lower = uuid.to_ascii_lowercase();
-    if RESERVED_STORAGE_NAMES.contains(&lower.as_str()) {
-        return false;
-    }
-    let bytes = uuid.as_bytes();
-    if !bytes[0].is_ascii_alphanumeric() || !bytes[len - 1].is_ascii_alphanumeric() {
-        return false;
-    }
-    let mut has_alnum = false;
-    for &b in bytes {
-        if b.is_ascii_alphanumeric() {
-            has_alnum = true;
-        } else if b != b'-' {
-            return false;
+    let b = uuid.as_bytes();
+    match b.len() {
+        9 => b[4] == b'-' && is_hex_span(b, 0, 4) && is_hex_span(b, 5, 9),
+        36 => {
+            b[8] == b'-'
+                && b[13] == b'-'
+                && b[18] == b'-'
+                && b[23] == b'-'
+                && is_hex_span(b, 0, 8)
+                && is_hex_span(b, 9, 13)
+                && is_hex_span(b, 14, 18)
+                && is_hex_span(b, 19, 23)
+                && is_hex_span(b, 24, 36)
         }
+        _ => false,
     }
-    has_alnum
 }
 
 pub fn parse_destination(id: &str, volumes: &[Volume]) -> Result<Destination, SaveError> {
@@ -469,21 +487,19 @@ fn primary_mount_id(mountinfo: &str, dest: &Destination) -> Option<String> {
     if !e.writable {
         return None;
     }
-    if has_nested_mount_below(&entries, &e.mount_point) {
-        // Reject if any nested mount overlays the target tree (or /storage/emulated/0 itself
-        // unless `e` already IS /storage/emulated/0).
-        let target_parent = target.rsplit_once('/').map(|(p, _)| p).unwrap_or(target);
-        for other in &entries {
-            if other.mount_point == e.mount_point {
-                continue;
-            }
-            if other.mount_point == target
-                || other.mount_point == target_parent
-                || other.mount_point.starts_with(&format!("{}/", target))
-                || target.starts_with(&format!("{}/", other.mount_point))
-            {
-                return None;
-            }
+    // Scope nested-mount checks strictly below the chosen primary mount point so ancestor mounts
+    // (such as `/storage`) and unrelated sibling mounts (such as `/storage/<USB>/...`) are ignored.
+    let mount_prefix = format!("{}/", e.mount_point);
+    let target_prefix = format!("{}/", target);
+    for other in &entries {
+        if !other.mount_point.starts_with(&mount_prefix) {
+            continue;
+        }
+        if other.mount_point == target
+            || other.mount_point.starts_with(&target_prefix)
+            || target.starts_with(&format!("{}/", other.mount_point))
+        {
+            return None;
         }
     }
     Some(e.mount_id.clone())
@@ -824,6 +840,45 @@ fn unlinkat_checked(parent_fd: i32, name: &str) -> io::Result<()> {
     }
 }
 
+fn linkat_checked(parent_fd: i32, old_name: &str, new_name: &str) -> io::Result<()> {
+    let cold = CString::new(old_name).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "nul"))?;
+    let cnew = CString::new(new_name).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "nul"))?;
+    let rc = unsafe {
+        linkat(
+            parent_fd,
+            cold.as_ptr() as *const u8,
+            parent_fd,
+            cnew.as_ptr() as *const u8,
+            0,
+        )
+    };
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn renameat2_noreplace_checked(parent_fd: i32, old_name: &str, new_name: &str) -> io::Result<()> {
+    let cold = CString::new(old_name).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "nul"))?;
+    let cnew = CString::new(new_name).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "nul"))?;
+    let rc = unsafe {
+        syscall(
+            SYS_RENAMEAT2,
+            parent_fd,
+            cold.as_ptr() as *const u8,
+            parent_fd,
+            cnew.as_ptr() as *const u8,
+            RENAME_NOREPLACE,
+        )
+    };
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 fn same_identity(a: &fs::Metadata, b: &fs::Metadata) -> bool {
     a.dev() == b.dev() && a.ino() == b.ino()
 }
@@ -982,14 +1037,16 @@ fn check_reserve(avail: u64, remaining: u64) -> Result<(), SaveError> {
     Ok(())
 }
 
-fn allocate_nonclobbering_file(parent: &File, base: &str) -> Result<PinnedFile, SaveError> {
+fn allocate_temp_file(parent: &File) -> Result<PinnedFile, SaveError> {
     let parent_fd = parent.as_raw_fd();
-    for idx in 0..=MAX_SUFFIX {
-        let candidate = if idx == 0 {
-            base.to_string()
-        } else {
-            format!("{}-{}", idx, base)
-        };
+    let pid = std::process::id();
+    for _ in 0..16 {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let candidate = format!(".rox-tmp-{}-{}-{}", pid, seq, nanos);
         match create_excl_nofollow(parent_fd, &candidate) {
             Ok(file) => {
                 let meta = file.metadata().map_err(|_| SaveError::DestinationUnavailable)?;
@@ -1005,29 +1062,122 @@ fn allocate_nonclobbering_file(parent: &File, base: &str) -> Result<PinnedFile, 
             }
             Err(e) => {
                 let errno = e.raw_os_error().unwrap_or(0);
-                // EEXIST (17): inspect existing entry; only regular files allow trying a suffix.
                 if errno == 17 {
-                    let path_stat = lstat_at_path(parent, &candidate);
-                    match path_stat {
-                        Some(m) if m.file_type().is_file() && !m.file_type().is_symlink() => {
-                            continue;
-                        }
-                        _ => return Err(SaveError::Forbidden),
-                    }
+                    continue; // EEXIST: retry with fresh unique name
                 }
-                // ELOOP (40) -> symlink at candidate
                 if errno == 40 {
                     return Err(SaveError::Forbidden);
                 }
-                // ENOSPC (28)
                 if errno == 28 {
                     return Err(SaveError::InsufficientStorage);
                 }
-                // EROFS (30) / ENODEV (19) / ENOENT (2) / EIO (5)
-                if matches!(errno, 30 | 19 | 2 | 5) {
-                    return Err(SaveError::DestinationUnavailable);
-                }
                 return Err(SaveError::DestinationUnavailable);
+            }
+        }
+    }
+    Err(SaveError::DestinationUnavailable)
+}
+
+fn is_hard_link_unsupported_errno(errno: i32) -> bool {
+    // EPERM (1), EINVAL (22), ENOSYS (38), EOPNOTSUPP/ENOTSUP (95) on FAT32/exFAT/FUSE.
+    matches!(errno, 1 | 22 | 38 | 95)
+}
+
+fn map_promote_err(errno: i32) -> SaveError {
+    if errno == 40 {
+        SaveError::Forbidden
+    } else if errno == 28 {
+        SaveError::InsufficientStorage
+    } else {
+        SaveError::DestinationUnavailable
+    }
+}
+
+fn candidate_allows_suffix_retry(parent: &File, candidate: &str) -> bool {
+    match lstat_at_path(parent, candidate) {
+        Some(m) => m.file_type().is_file() && !m.file_type().is_symlink(),
+        None => false,
+    }
+}
+
+fn unlink_temp_if_same(parent: &File, temp_name: &str, temp_dev: u64, temp_ino: u64) -> bool {
+    match lstat_at_path(parent, temp_name) {
+        Some(m)
+            if !m.file_type().is_symlink()
+                && m.file_type().is_file()
+                && m.dev() == temp_dev
+                && m.ino() == temp_ino =>
+        {
+            match unlinkat_checked(parent.as_raw_fd(), temp_name) {
+                Ok(()) => true,
+                Err(e) => e.raw_os_error() == Some(2),
+            }
+        }
+        None => true,
+        Some(_) => false,
+    }
+}
+
+fn promote_temp_nonclobbering<FL, FR>(
+    parent: &File,
+    temp_name: &str,
+    temp_dev: u64,
+    temp_ino: u64,
+    base: &str,
+    link_fn: FL,
+    rename_noreplace_fn: FR,
+) -> Result<(String, bool), SaveError>
+where
+    FL: Fn(i32, &str, &str) -> io::Result<()>,
+    FR: Fn(i32, &str, &str) -> io::Result<()>,
+{
+    let parent_fd = parent.as_raw_fd();
+    let mut use_rename_noreplace = false;
+    for idx in 0..=MAX_SUFFIX {
+        let candidate = if idx == 0 {
+            base.to_string()
+        } else {
+            format!("{}-{}", idx, base)
+        };
+        if !use_rename_noreplace {
+            match link_fn(parent_fd, temp_name, &candidate) {
+                Ok(()) => {
+                    let _ = parent.sync_all();
+                    let removed = unlink_temp_if_same(parent, temp_name, temp_dev, temp_ino);
+                    return Ok((candidate, removed));
+                }
+                Err(e) => {
+                    let errno = e.raw_os_error().unwrap_or(0);
+                    if errno == 17 {
+                        if candidate_allows_suffix_retry(parent, &candidate) {
+                            continue;
+                        }
+                        return Err(SaveError::Forbidden);
+                    }
+                    if is_hard_link_unsupported_errno(errno) {
+                        use_rename_noreplace = true;
+                    } else {
+                        return Err(map_promote_err(errno));
+                    }
+                }
+            }
+        }
+        // Fallback for filesystems without hard links (e.g., FAT32/exFAT): atomic RENAME_NOREPLACE.
+        // If unsupported too, fail safely without overwriting any existing target.
+        match rename_noreplace_fn(parent_fd, temp_name, &candidate) {
+            Ok(()) => {
+                let _ = parent.sync_all();
+                return Ok((candidate, true));
+            }
+            Err(e) => {
+                let errno = e.raw_os_error().unwrap_or(0);
+                if errno == 17 {
+                    if candidate_allows_suffix_retry(parent, &candidate) {
+                        continue;
+                    }
+                    return Err(SaveError::Forbidden);
+                }
+                return Err(map_promote_err(errno));
             }
         }
     }
@@ -1045,24 +1195,16 @@ struct CleanupGuard<'a> {
     name: &'a str,
     dev: u64,
     ino: u64,
-    committed: bool,
+    removed: bool,
 }
 
 impl Drop for CleanupGuard<'_> {
     fn drop(&mut self) {
-        if self.committed {
+        if self.removed {
             return;
         }
-        // Only remove the exact non-symlink file this operation created.
-        if let Some(m) = lstat_at_path(self.parent, self.name) {
-            if !m.file_type().is_symlink()
-                && m.file_type().is_file()
-                && m.dev() == self.dev
-                && m.ino() == self.ino
-            {
-                let _ = unlinkat_checked(self.parent.as_raw_fd(), self.name);
-            }
-        }
+        // Only remove the exact non-symlink hidden temp file this operation created.
+        self.removed = unlink_temp_if_same(self.parent, self.name, self.dev, self.ino);
     }
 }
 
@@ -1082,6 +1224,41 @@ pub fn save_stream_with_cancel<R: Read>(
     cancelled: &dyn Fn() -> bool,
     max_duration: Duration,
 ) -> Result<Receipt, SaveError> {
+    save_stream_with_ops(
+        reader,
+        meta,
+        fs,
+        cancelled,
+        max_duration,
+        |f, buf| f.write_all(buf),
+        |f| {
+            f.flush()?;
+            f.sync_all()
+        },
+        linkat_checked,
+        renameat2_noreplace_checked,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_stream_with_ops<R, FW, FS, FL, FR>(
+    reader: &mut R,
+    meta: &SaveMeta,
+    fs: &dyn DestinationFs,
+    cancelled: &dyn Fn() -> bool,
+    max_duration: Duration,
+    write_fn: FW,
+    sync_fn: FS,
+    link_fn: FL,
+    rename_noreplace_fn: FR,
+) -> Result<Receipt, SaveError>
+where
+    R: Read,
+    FW: Fn(&mut File, &[u8]) -> io::Result<()>,
+    FS: Fn(&mut File) -> io::Result<()>,
+    FL: Fn(i32, &str, &str) -> io::Result<()>,
+    FR: Fn(i32, &str, &str) -> io::Result<()>,
+{
     validate_basename(&meta.filename)?;
     if meta.content_length > MAX_SAVE_BYTES {
         return Err(SaveError::TooLarge);
@@ -1091,13 +1268,21 @@ pub fn save_stream_with_cancel<R: Read>(
     let initial_avail = fs.available_bytes(&parent).map_err(|_| SaveError::Unavailable)?;
     check_reserve(initial_avail, meta.content_length)?;
 
-    let mut pinned = allocate_nonclobbering_file(&parent, &meta.filename)?;
+    // Fast-fail if an existing entry at the base name is a symlink or non-regular file.
+    // Authoritative non-clobber enforcement still happens atomically during promotion.
+    if let Some(m) = lstat_at_path(&parent, &meta.filename) {
+        if m.file_type().is_symlink() || !m.file_type().is_file() {
+            return Err(SaveError::Forbidden);
+        }
+    }
+
+    let mut pinned = allocate_temp_file(&parent)?;
     let mut guard = CleanupGuard {
         parent: &parent,
         name: &pinned.name,
         dev: pinned.dev,
         ino: pinned.ino,
-        committed: false,
+        removed: false,
     };
 
     let started = Instant::now();
@@ -1117,7 +1302,7 @@ pub fn save_stream_with_cancel<R: Read>(
             Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => return Err(SaveError::Incomplete),
         };
-        if let Err(e) = pinned.file.write_all(&buf[..n]) {
+        if let Err(e) = write_fn(&mut pinned.file, &buf[..n]) {
             let errno = e.raw_os_error().unwrap_or(0);
             if errno == 28 {
                 return Err(SaveError::InsufficientStorage);
@@ -1156,7 +1341,7 @@ pub fn save_stream_with_cancel<R: Read>(
         return Err(SaveError::Incomplete);
     }
 
-    pinned.file.sync_all().map_err(|e| {
+    sync_fn(&mut pinned.file).map_err(|e| {
         if e.raw_os_error() == Some(28) {
             SaveError::InsufficientStorage
         } else {
@@ -1180,10 +1365,19 @@ pub fn save_stream_with_cancel<R: Read>(
         return Err(SaveError::DestinationUnavailable);
     }
 
-    guard.committed = true;
+    let (final_name, temp_removed) = promote_temp_nonclobbering(
+        &parent,
+        &pinned.name,
+        pinned.dev,
+        pinned.ino,
+        &meta.filename,
+        link_fn,
+        rename_noreplace_fn,
+    )?;
+    guard.removed = temp_removed;
     Ok(Receipt {
         destination: meta.destination.id(),
-        name: pinned.name.clone(),
+        name: final_name,
         bytes: written,
     })
 }
@@ -1342,20 +1536,54 @@ mod tests {
     }
 
     #[test]
+    fn test_strict_usb_uuid_validation() {
+        for ok in [
+            "ABCD-1234",
+            "0a1b-2c3d",
+            "DEAD-BEEF",
+            "12345678-9abc-def0-1234-56789abcdef0",
+            "550E8400-E29B-41D4-A716-446655440000",
+        ] {
+            assert!(is_valid_usb_uuid(ok), "expected valid UUID: {}", ok);
+        }
+        for bad in [
+            "",
+            "emulated",
+            "self",
+            "abcd-efgh",
+            "my-usb-1",
+            "ABCD1234",
+            "ABCD-123",
+            "ABCD-12345",
+            "SDCARD-99",
+            "RO-USB-11",
+            "12345678-9abc-def0-1234-56789abcdef",
+            "12345678_9abc_def0_1234_56789abcdef0",
+            "12345678-9abc-def0-1234-56789abcdefg",
+            "../ABCD-1234",
+            "ABCD-1234\n",
+        ] {
+            assert!(!is_valid_usb_uuid(bad), "expected invalid UUID: {}", bad);
+        }
+    }
+
+    #[test]
     fn test_mounted_usb_cross_checks_and_primary_mount() {
         let mountinfo = concat!(
-            "100 1 0:30 / /storage/emulated rw,nosuid,nodev - fuse /dev/fuse rw\n",
-            "101 1 8:1 / /storage/ABCD-1234 rw,nosuid,nodev - vfat /dev/block/sda1 rw\n",
-            "102 1 8:2 / /storage/SDCARD-99 rw,nosuid,nodev - vfat /dev/block/mmcblk0p1 rw\n",
-            "103 1 8:3 / /storage/RO-USB-11 ro,nosuid,nodev - vfat /dev/block/sdb1 ro\n",
-            "104 1 8:4 / /storage/NEST-1234 rw,nosuid,nodev - vfat /dev/block/sdc1 rw\n",
-            "105 104 8:5 / /storage/NEST-1234/Rox rw - tmpfs tmpfs rw\n",
+            "50 1 0:20 / /storage rw,nosuid,nodev - tmpfs tmpfs rw\n",
+            "100 50 0:30 / /storage/emulated rw,nosuid,nodev - fuse /dev/fuse rw\n",
+            "101 50 8:1 / /storage/ABCD-1234 rw,nosuid,nodev - vfat /dev/block/sda1 rw\n",
+            "102 50 8:2 / /storage/CAFE-0099 rw,nosuid,nodev - vfat /dev/block/mmcblk0p1 rw\n",
+            "103 50 8:3 / /storage/FEED-0011 ro,nosuid,nodev - vfat /dev/block/sdb1 ro\n",
+            "104 50 8:4 / /storage/BEEF-1234 rw,nosuid,nodev - vfat /dev/block/sdc1 rw\n",
+            "105 104 8:5 / /storage/BEEF-1234/Rox rw - tmpfs tmpfs rw\n",
+            "106 100 0:31 / /storage/emulated/0/Android/obb rw - fuse /dev/fuse rw\n",
         );
         let sm = concat!(
             "public:8,1 mounted ABCD-1234\n",
-            "public:8,2 mounted SDCARD-99\n",
-            "public:8,3 mounted RO-USB-11\n",
-            "public:8,4 mounted NEST-1234\n",
+            "public:8,2 mounted CAFE-0099\n",
+            "public:8,3 mounted FEED-0011\n",
+            "public:8,4 mounted BEEF-1234\n",
         );
         let dump = concat!(
             "DiskInfo{disk:8,0: flags=USB}\n",
@@ -1363,9 +1591,9 @@ mod tests {
             "DiskInfo{disk:8,32: flags=USB}\n",
             "DiskInfo{disk:8,48: flags=USB}\n",
             "VolumeInfo{public:8,1: type=PUBLIC diskId=disk:8,0 fsUuid=ABCD-1234 path=/storage/ABCD-1234 state=MOUNTED}\n",
-            "VolumeInfo{public:8,2: type=PUBLIC diskId=disk:8,16 fsUuid=SDCARD-99 path=/storage/SDCARD-99 state=MOUNTED}\n",
-            "VolumeInfo{public:8,3: type=PUBLIC diskId=disk:8,32 fsUuid=RO-USB-11 path=/storage/RO-USB-11 state=MOUNTED}\n",
-            "VolumeInfo{public:8,4: type=PUBLIC diskId=disk:8,48 fsUuid=NEST-1234 path=/storage/NEST-1234 state=MOUNTED}\n",
+            "VolumeInfo{public:8,2: type=PUBLIC diskId=disk:8,16 fsUuid=CAFE-0099 path=/storage/CAFE-0099 state=MOUNTED}\n",
+            "VolumeInfo{public:8,3: type=PUBLIC diskId=disk:8,32 fsUuid=FEED-0011 path=/storage/FEED-0011 state=MOUNTED}\n",
+            "VolumeInfo{public:8,4: type=PUBLIC diskId=disk:8,48 fsUuid=BEEF-1234 path=/storage/BEEF-1234 state=MOUNTED}\n",
         );
         let vols = mounted_usb(mountinfo, sm, dump);
         assert_eq!(vols.len(), 1);
@@ -1373,8 +1601,40 @@ mod tests {
         assert!(check_primary_mount(mountinfo, &Destination::Download));
         assert!(check_primary_mount(mountinfo, &Destination::Pictures));
         assert_eq!(parse_destination("usb:ABCD-1234", &vols), Ok(Destination::Usb("ABCD-1234".into())));
-        assert_eq!(parse_destination("usb:SDCARD-99", &vols), Err(SaveError::DestinationUnavailable));
+        assert_eq!(parse_destination("usb:CAFE-0099", &vols), Err(SaveError::DestinationUnavailable));
         assert_eq!(parse_destination("usb:abcd-1234", &vols), Err(SaveError::DestinationUnavailable));
+        assert_eq!(parse_destination("usb:my-usb-1", &vols), Err(SaveError::InvalidRequest));
+    }
+
+    #[test]
+    fn test_primary_mount_ignores_sibling_nested_mounts_under_storage() {
+        let mountinfo = concat!(
+            "50 1 0:20 / /storage rw,nosuid,nodev - tmpfs tmpfs rw\n",
+            "100 50 0:30 / /storage/emulated rw,nosuid,nodev - fuse /dev/fuse rw\n",
+            "101 50 8:1 / /storage/ABCD-1234 rw,nosuid,nodev - vfat /dev/block/sda1 rw\n",
+            "102 101 8:2 / /storage/ABCD-1234/sub rw - tmpfs tmpfs rw\n",
+            "103 100 0:31 / /storage/emulated/0/Android/obb rw - fuse /dev/fuse rw\n",
+            "104 100 0:32 / /storage/emulated/0/Pictures/Rox rw - tmpfs tmpfs rw\n",
+        );
+        // Download is unaffected by /storage ancestor, sibling /storage/ABCD-1234/sub, Android/obb, or Pictures/Rox.
+        assert!(check_primary_mount(mountinfo, &Destination::Download));
+        // Pictures is directly overlaid and must still be rejected.
+        assert!(!check_primary_mount(mountinfo, &Destination::Pictures));
+
+        let overlaid_dl_parent = concat!(
+            "50 1 0:20 / /storage rw,nosuid,nodev - tmpfs tmpfs rw\n",
+            "100 50 0:30 / /storage/emulated rw,nosuid,nodev - fuse /dev/fuse rw\n",
+            "101 100 0:31 / /storage/emulated/0/Download rw - tmpfs tmpfs rw\n",
+        );
+        assert!(!check_primary_mount(overlaid_dl_parent, &Destination::Download));
+        assert!(check_primary_mount(overlaid_dl_parent, &Destination::Pictures));
+
+        let overlaid_dl_sub = concat!(
+            "50 1 0:20 / /storage rw,nosuid,nodev - tmpfs tmpfs rw\n",
+            "100 50 0:30 / /storage/emulated rw,nosuid,nodev - fuse /dev/fuse rw\n",
+            "101 100 0:31 / /storage/emulated/0/Download/Rox/sub rw - tmpfs tmpfs rw\n",
+        );
+        assert!(!check_primary_mount(overlaid_dl_sub, &Destination::Download));
     }
 
     #[test]
@@ -1544,7 +1804,151 @@ mod tests {
         );
         assert!(!root.join("Download/Rox/um.jpg").exists());
 
+        // Confirm no hidden temp files were left behind by any failure path.
+        let leftover_tmps: Vec<String> = fs::read_dir(root.join("Download/Rox"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".rox-tmp-"))
+            .collect();
+        assert!(leftover_tmps.is_empty(), "leftover temp files: {:?}", leftover_tmps);
+
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&root2);
+    }
+
+    #[test]
+    fn test_atomic_temp_write_sync_errors_and_link_fallback() {
+        let root = temp_root();
+        let fs_ok = TempFs {
+            dir: root.clone(),
+            avail: MIN_FREE_RESERVE + 1024 * 1024,
+            mounted: true,
+        };
+        let dl_dir = root.join("Download/Rox");
+        let no_tmps = || {
+            let tmps: Vec<String> = fs::read_dir(&dl_dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with(".rox-tmp-"))
+                .collect();
+            assert!(tmps.is_empty(), "leftover temp files: {:?}", tmps);
+        };
+        let never = || false;
+
+        // Write failure leaves no final file and no hidden temp file.
+        let werr = save_stream_with_ops(
+            &mut Cursor::new(b"hello".to_vec()),
+            &SaveMeta {
+                destination: Destination::Download,
+                filename: "writefail.bin".into(),
+                content_length: 5,
+            },
+            &fs_ok,
+            &never,
+            MAX_TRANSFER_DURATION,
+            |_f, _buf| Err(io::Error::from_raw_os_error(5)),
+            |f| {
+                f.flush()?;
+                f.sync_all()
+            },
+            linkat_checked,
+            renameat2_noreplace_checked,
+        );
+        assert_eq!(werr, Err(SaveError::DestinationUnavailable));
+        assert!(!dl_dir.join("writefail.bin").exists());
+        no_tmps();
+
+        // Sync failure leaves no final file and no hidden temp file.
+        let serr = save_stream_with_ops(
+            &mut Cursor::new(b"hello".to_vec()),
+            &SaveMeta {
+                destination: Destination::Download,
+                filename: "syncfail.bin".into(),
+                content_length: 5,
+            },
+            &fs_ok,
+            &never,
+            MAX_TRANSFER_DURATION,
+            |f, buf| f.write_all(buf),
+            |_f| Err(io::Error::from_raw_os_error(28)),
+            linkat_checked,
+            renameat2_noreplace_checked,
+        );
+        assert_eq!(serr, Err(SaveError::InsufficientStorage));
+        assert!(!dl_dir.join("syncfail.bin").exists());
+        no_tmps();
+
+        // Hard-link unsupported (e.g. FAT32/exFAT EPERM) falls back to atomic RENAME_NOREPLACE
+        // without clobbering existing targets.
+        let r1 = save_stream_with_ops(
+            &mut Cursor::new(b"first".to_vec()),
+            &SaveMeta {
+                destination: Destination::Download,
+                filename: "usb.bin".into(),
+                content_length: 5,
+            },
+            &fs_ok,
+            &never,
+            MAX_TRANSFER_DURATION,
+            |f, buf| f.write_all(buf),
+            |f| {
+                f.flush()?;
+                f.sync_all()
+            },
+            |_fd, _old, _new| Err(io::Error::from_raw_os_error(1)), // EPERM
+            renameat2_noreplace_checked,
+        )
+        .unwrap();
+        let r2 = save_stream_with_ops(
+            &mut Cursor::new(b"second".to_vec()),
+            &SaveMeta {
+                destination: Destination::Download,
+                filename: "usb.bin".into(),
+                content_length: 6,
+            },
+            &fs_ok,
+            &never,
+            MAX_TRANSFER_DURATION,
+            |f, buf| f.write_all(buf),
+            |f| {
+                f.flush()?;
+                f.sync_all()
+            },
+            |_fd, _old, _new| Err(io::Error::from_raw_os_error(95)), // EOPNOTSUPP
+            renameat2_noreplace_checked,
+        )
+        .unwrap();
+        assert_eq!(r1.name, "usb.bin");
+        assert_eq!(r2.name, "1-usb.bin");
+        assert_eq!(fs::read(dl_dir.join("usb.bin")).unwrap(), b"first");
+        assert_eq!(fs::read(dl_dir.join("1-usb.bin")).unwrap(), b"second");
+        no_tmps();
+
+        // Both hard_link and RENAME_NOREPLACE unsupported -> fail safely without overwriting.
+        let both_unsupported = save_stream_with_ops(
+            &mut Cursor::new(b"overwrite".to_vec()),
+            &SaveMeta {
+                destination: Destination::Download,
+                filename: "usb.bin".into(),
+                content_length: 9,
+            },
+            &fs_ok,
+            &never,
+            MAX_TRANSFER_DURATION,
+            |f, buf| f.write_all(buf),
+            |f| {
+                f.flush()?;
+                f.sync_all()
+            },
+            |_fd, _old, _new| Err(io::Error::from_raw_os_error(95)),
+            |_fd, _old, _new| Err(io::Error::from_raw_os_error(95)),
+        );
+        assert_eq!(both_unsupported, Err(SaveError::DestinationUnavailable));
+        assert_eq!(fs::read(dl_dir.join("usb.bin")).unwrap(), b"first");
+        no_tmps();
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

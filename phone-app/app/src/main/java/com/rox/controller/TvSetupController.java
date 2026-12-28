@@ -366,6 +366,9 @@ final class TvSetupController implements TvSetupWizard.Host {
                         homeState = prov.readHomeState(adb);
                         prevHomeActivity = homeState.resolvedComponent;
                         prevHomePackages.addAll(homeState.competingPackages);
+                        if (!homeState.isValidForDisable()) {
+                            emitLog(sink, "HOME inventory invalid/incomplete; app disables will be blocked for safety.");
+                        }
                         emitLog(sink, "Captured original HOME: "
                                 + (prevHomeActivity.isEmpty() ? "(none)" : prevHomeActivity)
                                 + " (competing launchers: " + prevHomePackages.size() + ").");
@@ -376,7 +379,7 @@ final class TvSetupController implements TvSetupWizard.Host {
 
                 // Build & atomically save rollback snapshot before modifying anything on TV
                 List<String> plannedDisable = new ArrayList<>();
-                if (homeState != null) {
+                if (homeState != null && homeState.isValidForDisable()) {
                     for (TvPersonalizePlan.DisableCandidate dc : plan.disableCandidates) {
                         if (dc.enabled && TvProvisioner.mayDisable(dc.pkg, homeState, profile)) {
                             plannedDisable.add(dc.pkg);
@@ -442,10 +445,14 @@ final class TvSetupController implements TvSetupWizard.Host {
                             emitLog(sink, "BLOCKED unsafe command: " + cmd);
                             continue;
                         }
-                        if (cmd.startsWith("pm disable-user --user 0 ")) {
+                        if (cmd.startsWith("pm disable-user")) {
+                            if (!cmd.startsWith("pm disable-user --user 0 ")) {
+                                emitLog(sink, "BLOCKED malformed disable command: " + cmd);
+                                continue;
+                            }
                             String pkg = cmd.substring("pm disable-user --user 0 ".length()).trim();
                             if (!TvProvisioner.mayDisable(pkg, homeState, profile)) {
-                                emitLog(sink, "BLOCKED protected/HOME package: " + pkg);
+                                emitLog(sink, "BLOCKED protected/HOME/unverified package: " + pkg);
                                 continue;
                             }
                         }

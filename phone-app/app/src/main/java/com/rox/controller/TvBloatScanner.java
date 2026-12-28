@@ -22,7 +22,8 @@ import java.util.Set;
  * 1) Pre-prompt filter: protected packages are never sent to AI for classification.
  * 2) Post-AI clamp: any protected/unknown package returned by AI is clamped to LOCKED / dropped.
  * 3) UI invariant: locked items always stay selected=false and render a non-toggleable LOCKED badge.
- * 4) Pre-shell guard: buildDisableCommands re-checks !isProtectedPackage and isSafeShellCommand.
+ * 4) Pre-shell guard: buildDisableCommands re-checks verified complete HOME inventory via
+ *    {@link TvProvisioner#mayDisable}, !isProtectedPackage, and isSafeShellCommand.
  *
  * Every candidate defaults to selected=false (nothing is ever disabled without explicit user action).
  */
@@ -245,19 +246,29 @@ final class TvBloatScanner {
     }
 
     /**
-     * Layer 4: Pre-shell guard. Only emits {@code pm disable-user --user 0 <pkg>} for explicitly
-     * selected, non-locked, non-protected, valid package names passing {@link TvBackupStore#isSafeShellCommand}.
+     * Layer 4: Pre-shell guard. Fails closed without a verified complete HOME inventory.
+     * Prefer {@link #buildDisableCommands(List, TvProfile, TvProvisioner.HomeState)}.
      */
     static List<String> buildDisableCommands(List<ScanItem> items, TvProfile profile) {
+        return buildDisableCommands(items, profile, null);
+    }
+
+    /**
+     * Layer 4: Pre-shell guard. Only emits {@code pm disable-user --user 0 <pkg>} for explicitly
+     * selected, non-locked, non-protected, valid non-HOME package names passing
+     * {@link TvProvisioner#mayDisable} and {@link TvBackupStore#isSafeShellCommand}.
+     */
+    static List<String> buildDisableCommands(List<ScanItem> items, TvProfile profile,
+                                             TvProvisioner.HomeState homes) {
         List<String> cmds = new ArrayList<>();
-        if (items == null) return cmds;
+        if (items == null || homes == null || !homes.isValidForDisable()) return cmds;
         Set<String> seen = new LinkedHashSet<>();
         for (ScanItem item : items) {
             if (item == null || !item.selected || item.locked || item.category == Category.LOCKED) continue;
             if (item.category == Category.KEEP) continue;
             String pkg = item.pkg == null ? "" : item.pkg.trim();
             if (!TvPersonalizePlan.isValidPackageName(pkg) || seen.contains(pkg)) continue;
-            if (TvPersonalizePlan.isProtectedPackage(pkg, profile)) continue;
+            if (!TvProvisioner.mayDisable(pkg, homes, profile)) continue;
             String cmd = "pm disable-user --user 0 " + pkg;
             if (!TvBackupStore.isSafeShellCommand(cmd)) continue;
             seen.add(pkg);
@@ -310,8 +321,8 @@ final class TvBloatScanner {
         if (ep.host.isEmpty()) {
             return new ApplyResult(Collections.emptyList(), Collections.emptyList(), "No TV IP address configured.");
         }
-        List<String> cmds = buildDisableCommands(items, profile);
-        if (cmds.isEmpty()) {
+        List<String> selected = selectedPackages(items, profile);
+        if (selected.isEmpty()) {
             return new ApplyResult(Collections.emptyList(), Collections.emptyList(), "No packages selected.");
         }
         AdbTransport adb = openAdb(appCtx, prefs, ep.host, ep.port);
@@ -320,13 +331,22 @@ final class TvBloatScanner {
         try {
             adb.connect(5000, 15000);
             TvProvisioner.HomeState homes = new TvProvisioner(appCtx).readHomeState(adb);
+            if (homes == null || !homes.isValidForDisable()) {
+                return new ApplyResult(
+                        Collections.emptyList(),
+                        selected,
+                        "Could not verify TV HOME launcher inventory — no packages were disabled.");
+            }
+            List<String> cmds = buildDisableCommands(items, profile, homes);
+            Set<String> permitted = new LinkedHashSet<>();
             for (String cmd : cmds) {
-                if (!TvBackupStore.isSafeShellCommand(cmd)) continue;
+                if (!TvBackupStore.isSafeShellCommand(cmd) || !cmd.startsWith("pm disable-user --user 0 ")) continue;
                 String pkg = cmd.substring("pm disable-user --user 0 ".length()).trim();
                 if (!TvProvisioner.mayDisable(pkg, homes, profile)) {
                     failed.add(pkg);
                     continue;
                 }
+                permitted.add(pkg);
                 try {
                     AdbTransport.ShellResult r = adb.shell(cmd);
                     if (r != null && r.isOk()) {
@@ -335,6 +355,11 @@ final class TvBloatScanner {
                         failed.add(pkg);
                     }
                 } catch (Exception e) {
+                    failed.add(pkg);
+                }
+            }
+            for (String pkg : selected) {
+                if (!permitted.contains(pkg) && !failed.contains(pkg)) {
                     failed.add(pkg);
                 }
             }

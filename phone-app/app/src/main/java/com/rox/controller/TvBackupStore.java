@@ -413,8 +413,8 @@ final class TvBackupStore {
             addIfSafe(cmds, "settings put global private_dns_mode opportunistic");
         }
 
-        // Disable commands require a verified complete HOME inventory (fail closed when absent).
-        if (homes != null) {
+        // Disable commands require a verified complete HOME inventory (fail closed when absent or invalid).
+        if (homes != null && homes.isValidForDisable()) {
             for (TvPersonalizePlan.DisableCandidate cand : plan.disableCandidates) {
                 if (cand == null || !cand.enabled) continue;
                 String pkg = cand.pkg == null ? "" : cand.pkg.trim();
