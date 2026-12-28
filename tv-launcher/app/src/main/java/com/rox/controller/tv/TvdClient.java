@@ -556,13 +556,19 @@ final class TvdClient {
         String statusLine = nl < 0 ? head : head.substring(0, nl);
         String[] parts = statusLine.split(" ");
         if (parts.length < 2) throw new IOException("malformed status line");
-        int code;
-        try {
-            code = Integer.parseInt(parts[1]);
-        } catch (NumberFormatException e) {
-            throw new IOException("malformed status code", e);
+        String statusToken = parts[1];
+        if (statusToken.length() != 3
+                || !isAsciiDigit(statusToken.charAt(0))
+                || !isAsciiDigit(statusToken.charAt(1))
+                || !isAsciiDigit(statusToken.charAt(2))) {
+            throw new IOException("malformed status code");
         }
+        int code = Integer.parseInt(statusToken);
         if (code < 100 || code > 599) throw new IOException("invalid status code");
         return new HttpResp(code, respBody);
+    }
+
+    private static boolean isAsciiDigit(char c) {
+        return c >= '0' && c <= '9';
     }
 }

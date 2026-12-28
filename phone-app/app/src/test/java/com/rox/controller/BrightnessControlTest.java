@@ -242,4 +242,43 @@ public class BrightnessControlTest {
         }
         assertEquals(BrightnessControl.MAX_RETIRED_EPOCHS, ctrl.retiredEpochCount());
     }
+
+    @Test public void m5EpochLessPassiveGetRejectedAndFirstIdentifiedEpochAdopted() throws Exception {
+        long[] now = {1000L};
+        FakeScheduler sch = new FakeScheduler();
+        FakeTransport tr = new FakeTransport();
+        BrightnessControl ctrl = new BrightnessControl(() -> now[0], sch, tr);
+
+        // (a) Both active and incoming epochs absent -> lower-revision passive GET and seed rejected.
+        ctrl.seedFromSnapshotJson(new JSONObject(snap(50, 128, 96, "launcher", "unavailable", 5)));
+        assertEquals(50, ctrl.confirmedPercent());
+
+        ctrl.seedFromSnapshotJson(new JSONObject(snap(20, 51, 153, "launcher", "unavailable", 2)));
+        assertEquals("Epoch-less lower-revision seed must be rejected", 50, ctrl.confirmedPercent());
+
+        now[0] += BrightnessControl.STALE_GET_MS + 10L;
+        ctrl.refreshIfStale();
+        tr.completeLast(200, snap(20, 51, 153, "launcher", "unavailable", 2));
+        assertEquals("Epoch-less lower-revision passive GET must be rejected", 50, ctrl.confirmedPercent());
+
+        // (b) Legacy epoch-less state -> first identified non-empty epoch with lower revision accepted.
+        now[0] += BrightnessControl.STALE_GET_MS + 10L;
+        ctrl.refreshIfStale();
+        tr.completeLast(200,
+                "{\"ok\":true,\"percent\":80,\"value\":204,\"dimAlpha\":38,\"scope\":\"launcher\",\"hardware\":\"unavailable\",\"systemValue\":null,\"revision\":1,\"epoch\":\"epochA\"}");
+        assertEquals("First identified epoch must be adopted even with lower revision", 80, ctrl.confirmedPercent());
+
+        // Same adopted epoch with lower revision rejected.
+        ctrl.seedFromSnapshotJson(new JSONObject(
+                "{\"ok\":true,\"percent\":30,\"value\":77,\"dimAlpha\":134,\"scope\":\"launcher\",\"hardware\":\"unavailable\",\"systemValue\":null,\"revision\":0,\"epoch\":\"epochA\"}"));
+        assertEquals(80, ctrl.confirmedPercent());
+
+        // (c) Established A -> B -> delayed A still rejected.
+        ctrl.seedFromSnapshotJson(new JSONObject(
+                "{\"ok\":true,\"percent\":60,\"value\":153,\"dimAlpha\":76,\"scope\":\"launcher\",\"hardware\":\"unavailable\",\"systemValue\":null,\"revision\":1,\"epoch\":\"epochB\"}"));
+        assertEquals(60, ctrl.confirmedPercent());
+        ctrl.seedFromSnapshotJson(new JSONObject(
+                "{\"ok\":true,\"percent\":15,\"value\":38,\"dimAlpha\":162,\"scope\":\"launcher\",\"hardware\":\"unavailable\",\"systemValue\":null,\"revision\":9,\"epoch\":\"epochA\"}"));
+        assertEquals("Delayed snapshot from retired epochA must remain rejected", 60, ctrl.confirmedPercent());
+    }
 }

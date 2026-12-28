@@ -496,14 +496,11 @@ final class BrightnessControl {
         if (s.epoch != null && retiredEpochs.containsKey(s.epoch)) {
             return;
         }
+        boolean adoptingFirstEpoch = lastEpoch == null && s.epoch != null;
         boolean epochChanged = s.epoch != null && lastEpoch != null && !s.epoch.equals(lastEpoch);
-        if (!epochChanged && lastRevision >= 0 && s.revision < lastRevision) {
-            boolean legacyRestart = (authoritative && (s.epoch == null || lastEpoch == null))
-                    || (s.epoch == null && lastEpoch == null);
+        if (!epochChanged && !adoptingFirstEpoch && lastRevision >= 0 && s.revision < lastRevision) {
+            boolean legacyRestart = authoritative && (s.epoch == null || lastEpoch == null);
             if (!legacyRestart) return;
-        }
-        if (!authoritative && s.epoch == null && lastEpoch != null && s.revision < lastRevision) {
-            return;
         }
         known = true;
         unsupported = false;

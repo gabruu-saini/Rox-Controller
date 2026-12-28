@@ -257,11 +257,18 @@ public class TvdClientTest {
     }
 
     @Test
-    public void malformedHttpStatusParsingAndUncheckedProbeExceptionHandledCleanly() {
+    public void malformedHttpStatusParsingAndUncheckedProbeExceptionHandledCleanly() throws Exception {
         for (String raw : new String[]{
                 "HTTP/1.1 ABC OK\r\n\r\n{}",
                 "HTTP/1.1\r\n\r\n{}",
-                "HTTP/1.1 999 BAD\r\n\r\n{}"
+                "HTTP/1.1 999 BAD\r\n\r\n{}",
+                "HTTP/1.1 099 LOW\r\n\r\n{}",
+                "HTTP/1.1 +200 OK\r\n\r\n{}",
+                "HTTP/1.1 0200 OK\r\n\r\n{}",
+                "HTTP/1.1 -200 OK\r\n\r\n{}",
+                "HTTP/1.1 \u0662\u0660\u0660 OK\r\n\r\n{}",
+                "HTTP/1.1 20 OK\r\n\r\n{}",
+                "HTTP/1.1 +20 OK\r\n\r\n{}"
         }) {
             java.io.ByteArrayInputStream in = new java.io.ByteArrayInputStream(
                     raw.getBytes(java.nio.charset.StandardCharsets.UTF_8));
@@ -273,6 +280,12 @@ public class TvdClientTest {
             }
             assertTrue("Expected IOException for malformed status: " + raw, threwIo);
         }
+
+        java.io.ByteArrayInputStream okIn = new java.io.ByteArrayInputStream(
+                "HTTP/1.1 200 OK\r\n\r\n{\"ok\":true}".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        TvdClient.HttpResp ok = TvdClient.readBoundedHttpResp(okIn, 4096);
+        assertEquals(200, ok.code);
+        assertEquals("{\"ok\":true}", ok.body);
 
         TvdClient unchecked = new TvdClient(8080, "sec", (m, p, b, s, port) -> {
             throw new NumberFormatException("malformed status code");

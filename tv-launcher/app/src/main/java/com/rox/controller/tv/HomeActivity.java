@@ -226,7 +226,7 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
                 if (pendingFile != null) {
                     decodeDispatched = applyWallpapersChanged(pendingFile);
                 } else {
-                    Wallpapers.consumePendingPhotoId(this);
+                    consumePendingPhotoIdIfEquals(pendingPhotoId);
                 }
             }
         } else if (wallpapersPendingReload) {
@@ -1025,6 +1025,36 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
         static boolean isDuplicateRoxInFlight(boolean renderInFlight, Object lastKey, Object nextKey) {
             return renderInFlight && nextKey != null && nextKey.equals(lastKey);
         }
+
+        interface PendingPhotoStore {
+            String get();
+            void remove();
+        }
+
+        private static final Object PENDING_PHOTO_LOCK = new Object();
+
+        static boolean consumePendingPhotoIdIfEquals(PendingPhotoStore store, String expectedPhotoId) {
+            if (store == null || expectedPhotoId == null) return false;
+            synchronized (PENDING_PHOTO_LOCK) {
+                String current = store.get();
+                if (!expectedPhotoId.equals(current)) {
+                    return false;
+                }
+                store.remove();
+                return true;
+            }
+        }
+    }
+
+    private boolean consumePendingPhotoIdIfEquals(String expectedPhotoId) {
+        return WallpaperLifecycle.consumePendingPhotoIdIfEquals(new WallpaperLifecycle.PendingPhotoStore() {
+            @Override public String get() {
+                return prefs.getString("pending_photo_id", null);
+            }
+            @Override public void remove() {
+                prefs.edit().remove("pending_photo_id").apply();
+            }
+        }, expectedPhotoId);
     }
 
     /** The phone page added, replaced, deleted or asked to show a photo: update the rotation now. */
@@ -1043,7 +1073,7 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
         String pendingId = prefs.getString("pending_photo_id", null);
         java.io.File explicit = pendingId != null ? Wallpapers.photo(this, pendingId) : null;
         if (pendingId != null && explicit == null) {
-            Wallpapers.consumePendingPhotoId(this);
+            consumePendingPhotoIdIfEquals(pendingId);
         }
         if (explicit != null) added = explicit;
         // Ignore passive additions while explicitly on Rox or Stock.
@@ -1064,7 +1094,7 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
                 dispatched = true;
             }
             if (explicit != null && index >= 0) {
-                Wallpapers.consumePendingPhotoId(this);
+                consumePendingPhotoIdIfEquals(pendingId);
             }
         }
         scheduleWallpaper();

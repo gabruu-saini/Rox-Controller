@@ -56,4 +56,32 @@ public class HomeActivityTest {
         int bumpReq = src.indexOf("++wallpaperRequest", reqMethod);
         assertTrue(dupPublished > reqMethod && dupInFlight > dupPublished && bumpReq > dupInFlight);
     }
+
+    @Test
+    public void m8ConsumePendingPhotoIdIfEqualsPreservesConcurrentReplacement() throws Exception {
+        String[] stored = {"1001"};
+        HomeActivity.WallpaperLifecycle.PendingPhotoStore store =
+                new HomeActivity.WallpaperLifecycle.PendingPhotoStore() {
+                    @Override public String get() { return stored[0]; }
+                    @Override public void remove() { stored[0] = null; }
+                };
+
+        // Peek "1001", then a concurrent caller replaces pending_photo_id with "1002".
+        String peeked = store.get();
+        stored[0] = "1002";
+        assertFalse(HomeActivity.WallpaperLifecycle.consumePendingPhotoIdIfEquals(store, peeked));
+        assertEquals("1002", stored[0]);
+
+        // Matching ID clears cleanly; null expected ID is a no-op.
+        assertFalse(HomeActivity.WallpaperLifecycle.consumePendingPhotoIdIfEquals(store, null));
+        assertEquals("1002", stored[0]);
+        assertTrue(HomeActivity.WallpaperLifecycle.consumePendingPhotoIdIfEquals(store, "1002"));
+        assertNull(stored[0]);
+
+        String src = new String(Files.readAllBytes(
+                Paths.get("src/main/java/com/rox/controller/tv/HomeActivity.java")),
+                StandardCharsets.UTF_8);
+        assertFalse("HomeActivity must not call unconditional Wallpapers.consumePendingPhotoId",
+                src.contains("Wallpapers.consumePendingPhotoId("));
+    }
 }

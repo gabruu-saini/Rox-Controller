@@ -622,4 +622,225 @@ public class BrightnessEngineTest {
         while (!mainQueue.isEmpty()) mainQueue.poll().run();
         assertFalse("Unguarded posted bind runnable must not bind after clearServer", eng2.isServiceBound());
     }
+
+    @Test public void h3ResetPreservedAcrossSetBelow100InsideAndAfterExclusion() {
+        // (a) Capability unavailable: reset stays pending across SET < 100 both inside and after 5s exclusion.
+        Harness h = new Harness();
+        h.prefs.hwPending = true;
+        h.hw.capable = false;
+        h.sink.canOv = true;
+        h.eng.start();
+        h.worker.flushAll();
+        h.eng.bindServer(new Object(), true);
+        h.worker.flushAll();
+        h.eng.setHomeVisible(true);
+        assertEquals(BrightnessPolicy.Hardware.UNCERTAIN, h.eng.snapshot().hardware);
+
+        assertTrue(h.eng.reset(false).isOk());
+        assertTrue(h.eng.isPendingHwReset());
+        // Inside 5,000 ms local reset exclusion: remote rejected, local SET < 100 accepted yet keeps pendingHwReset.
+        assertEquals(409, h.eng.setPercent(30, true).httpCode);
+        assertTrue(h.eng.isPendingHwReset());
+        assertTrue(h.eng.setPercent(40, false).isOk());
+        assertEquals(40, h.eng.snapshot().percent);
+        assertTrue("Local SET < 100 inside exclusion must preserve pendingHwReset", h.eng.isPendingHwReset());
+        assertTrue(h.hw.calls.isEmpty());
+
+        // After 5,000 ms exclusion expires: remote SET < 100 accepted yet keeps pendingHwReset.
+        h.now += BrightnessEngine.LOCAL_RESET_PRIORITY_MS;
+        assertTrue(h.eng.setPercent(30, true).isOk());
+        assertEquals(30, h.eng.snapshot().percent);
+        assertTrue("SET < 100 after exclusion must preserve pendingHwReset", h.eng.isPendingHwReset());
+        assertTrue(h.hw.calls.isEmpty());
+
+        // Capability recovers -> hw.reset() runs FIRST before any normal write scheduling.
+        h.now += BrightnessEngine.HW_PROBE_CACHE_MS + 1L;
+        h.hw.capable = true;
+        h.eng.setTrayOpen(true);
+        h.worker.flushAll();
+        assertEquals(List.of("reset"), h.hw.calls);
+        assertFalse(h.eng.isPendingHwReset());
+        assertEquals(BrightnessPolicy.Hardware.IDLE, h.eng.snapshot().hardware);
+        assertFalse(h.prefs.hwPending);
+
+        // (b) Capability probe refreshing (in flight): SET < 100 still preserves pendingHwReset.
+        Harness h2 = new Harness();
+        h2.prefs.hwPending = true;
+        h2.hw.capable = true;
+        h2.sink.canOv = true;
+        h2.eng.start();
+        h2.worker.flushAll();
+        h2.eng.bindServer(new Object(), true); // probe still queued
+        h2.eng.setHomeVisible(true);
+        assertTrue(h2.eng.reset(false).isOk());
+        assertTrue(h2.eng.isPendingHwReset());
+        assertTrue(h2.eng.setPercent(50, false).isOk());
+        assertTrue("SET < 100 while probe refreshes must preserve pendingHwReset", h2.eng.isPendingHwReset());
+        h2.worker.flushAll();
+        assertEquals(List.of("reset"), h2.hw.calls);
+        assertFalse(h2.eng.isPendingHwReset());
+        assertEquals(BrightnessPolicy.Hardware.IDLE, h2.eng.snapshot().hardware);
+    }
+
+    @Test public void m2ResetEstablishesHwWriteSeqBeforeDispatchAndProtectsNewerWrites() {
+        List<Runnable> tasks = new ArrayList<>();
+        List<Runnable> scheduled = new ArrayList<>();
+        BrightnessEngine.Worker manualWorker = new BrightnessEngine.Worker() {
+            @Override public void execute(Runnable r) { tasks.add(r); }
+            @Override public Object schedule(Runnable r, long delayMs) { scheduled.add(r); return r; }
+            @Override public void cancel(Object handle) { scheduled.remove(handle); }
+        };
+        FakePrefs prefs = new FakePrefs();
+        prefs.hwPending = true;
+        FakeMain main = new FakeMain();
+        FakeHw hw = new FakeHw();
+        hw.capable = true;
+        FakeSink sink = new FakeSink();
+        sink.canOv = true;
+        BrightnessEngine.Coordinator eng = new BrightnessEngine.Coordinator(
+                () -> 1000L, prefs, main, manualWorker, hw, sink);
+        eng.start();
+        while (!tasks.isEmpty()) tasks.remove(0).run();
+        eng.bindServer(new Object(), true);
+        while (!tasks.isEmpty()) tasks.remove(0).run();
+        eng.setHomeVisible(true);
+
+        // (a) Interleaved persistence: run hw.reset() task BEFORE reset's persistAsync(100, true) task.
+        assertTrue(eng.reset(false).isOk());
+        assertEquals(2, tasks.size()); // [0]=persistAsync(100, true), [1]=hw.reset()
+        Runnable persistResetTask = tasks.remove(0);
+        Runnable hwResetTask = tasks.remove(0);
+        hwResetTask.run(); // succeeds and queues persistClearHwAsync(resetSeq)
+        assertEquals(1, tasks.size());
+        Runnable clearMarkerTask = tasks.remove(0);
+        persistResetTask.run();
+        clearMarkerTask.run();
+        assertFalse("Reset worker must clear durable hwPending even under interleaved persistence", prefs.hwPending);
+
+        // (b) Interleaved reverse order: clearMarkerTask runs BEFORE delayed persistResetTask.
+        eng.setPercent(50, false);
+        while (!tasks.isEmpty()) tasks.remove(0).run();
+        List<Runnable> copy = new ArrayList<>(scheduled);
+        scheduled.clear();
+        for (Runnable r : copy) r.run();
+        while (!tasks.isEmpty()) tasks.remove(0).run();
+        assertTrue(prefs.hwPending);
+
+        assertTrue(eng.reset(false).isOk());
+        Runnable persistResetTask2 = tasks.remove(0);
+        Runnable hwResetTask2 = tasks.remove(0);
+        hwResetTask2.run();
+        Runnable clearMarkerTask2 = tasks.remove(0);
+        clearMarkerTask2.run();
+        persistResetTask2.run();
+        assertFalse("Delayed reset persistence must not re-enable hwPending after clear", prefs.hwPending);
+
+        // (c) Newer write after reset completes (before clearMarkerTask runs) bumps hwWriteSeq so clear is refused.
+        eng.setPercent(50, false);
+        while (!tasks.isEmpty()) tasks.remove(0).run();
+        copy = new ArrayList<>(scheduled);
+        scheduled.clear();
+        for (Runnable r : copy) r.run();
+        while (!tasks.isEmpty()) tasks.remove(0).run();
+        assertTrue(prefs.hwPending);
+
+        assertTrue(eng.reset(false).isOk());
+        Runnable persistResetTask3 = tasks.remove(0);
+        Runnable hwResetTask3 = tasks.remove(0);
+        persistResetTask3.run();
+        hwResetTask3.run(); // queues stale clearMarkerTask3 while hwMayBeAdjusted just became false
+        Runnable staleClearTask = tasks.remove(0);
+
+        eng.setPercent(40, false);
+        while (!tasks.isEmpty()) tasks.remove(0).run();
+        copy = new ArrayList<>(scheduled);
+        scheduled.clear();
+        for (Runnable r : copy) r.run(); // queues newer write worker (needMark bumps hwWriteSeq)
+        while (!tasks.isEmpty()) tasks.remove(0).run();
+        assertTrue(prefs.hwPending);
+
+        staleClearTask.run();
+        assertTrue("Stale reset clear must refuse to clear marker after newer write incremented hwWriteSeq",
+                prefs.hwPending);
+    }
+
+    @Test public void h2ProductionExecutorWrapperPropagatesRejectionAndClearsProbeInFlight() {
+        boolean[] reject = {true};
+        List<String> logs = new ArrayList<>();
+        java.util.concurrent.ScheduledThreadPoolExecutor exec =
+                new java.util.concurrent.ScheduledThreadPoolExecutor(1) {
+                    @Override public void execute(Runnable command) {
+                        if (reject[0]) {
+                            throw new java.util.concurrent.RejectedExecutionException("queue full secret=abc");
+                        }
+                        command.run();
+                    }
+                    @Override public java.util.concurrent.ScheduledFuture<?> schedule(
+                            Runnable command, long delay, java.util.concurrent.TimeUnit unit) {
+                        if (reject[0]) {
+                            throw new java.util.concurrent.RejectedExecutionException("queue full secret=abc");
+                        }
+                        return super.schedule(command, delay, unit);
+                    }
+                };
+        try {
+            BrightnessEngine.Worker prodWorker = BrightnessEngine.createExecutorWorker(exec, logs::add);
+            FakePrefs prefs = new FakePrefs();
+            FakeMain main = new FakeMain();
+            FakeHw hw = new FakeHw();
+            hw.capable = true;
+            FakeSink sink = new FakeSink();
+            BrightnessEngine.Coordinator eng = new BrightnessEngine.Coordinator(
+                    () -> 1000L, prefs, main, prodWorker, hw, sink);
+            eng.bindServer(new Object(), true);
+            assertFalse("Rejected executor must clear hwProbeInFlight", eng.isHwProbeInFlight());
+            assertEquals(BrightnessPolicy.Hardware.UNAVAILABLE, eng.snapshot().hardware);
+            assertFalse(logs.isEmpty());
+            assertFalse("Log must not leak exception message details", logs.get(0).contains("secret=abc"));
+            assertTrue(logs.get(0).contains("RejectedExecutionException"));
+
+            // Subsequent probe succeeds once executor accepts work again.
+            reject[0] = false;
+            eng.setTrayOpen(true);
+            assertFalse(eng.isHwProbeInFlight());
+            assertEquals(BrightnessPolicy.Hardware.IDLE, eng.snapshot().hardware);
+            assertEquals(1, hw.workerProbes);
+        } finally {
+            exec.shutdownNow();
+        }
+    }
+
+    @Test public void m3StaleLifecycleGenLeavesTvdClientNullOrUnchanged() {
+        Queue<Runnable> mainQueue = new ArrayDeque<>();
+        BrightnessEngine.MainExecutor queuedMain = new BrightnessEngine.MainExecutor() {
+            @Override public boolean isMain() { return false; }
+            @Override public void post(Runnable r) { mainQueue.add(r); }
+            @Override public boolean runSync(Runnable r, long timeoutMs) { r.run(); return true; }
+        };
+        FakePrefs prefs = new FakePrefs();
+        FakeWorker worker = new FakeWorker();
+        FakeHw hw = new FakeHw();
+        FakeSink sink = new FakeSink();
+        BrightnessEngine.Coordinator eng = new BrightnessEngine.Coordinator(
+                () -> 1000L, prefs, queuedMain, worker, hw, sink);
+
+        // (a) Unguarded stale bind leaves client reference null.
+        Object[] assigned = {null};
+        Object staleClient = new Object();
+        eng.bindServer(staleClient, true, null, () -> assigned[0] = staleClient);
+        eng.clearServer(staleClient);
+        while (!mainQueue.isEmpty()) mainQueue.poll().run();
+        assertNull("Stale lifecycleGen must leave tvdClient null", assigned[0]);
+        assertFalse(eng.isServiceBound());
+
+        // (b) Permitting guard with stale lifecycleGen leaves existing client reference unchanged.
+        Object existing = new Object();
+        Object stale2 = new Object();
+        assigned[0] = existing;
+        eng.bindServer(stale2, true, apply -> { apply.run(); return true; }, () -> assigned[0] = stale2);
+        eng.clearServer(stale2);
+        while (!mainQueue.isEmpty()) mainQueue.poll().run();
+        assertSame("Stale lifecycleGen must leave existing tvdClient unchanged", existing, assigned[0]);
+        assertFalse(eng.isServiceBound());
+    }
 }
