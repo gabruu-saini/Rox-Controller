@@ -40,9 +40,15 @@ final class BrightnessControl {
         final String hardware;
         final Integer systemValue;
         final long revision;
+        final String epoch;
 
         Snapshot(int percent, int value, int dimAlpha, String scope,
                  String hardware, Integer systemValue, long revision) {
+            this(percent, value, dimAlpha, scope, hardware, systemValue, revision, null);
+        }
+
+        Snapshot(int percent, int value, int dimAlpha, String scope,
+                 String hardware, Integer systemValue, long revision, String epoch) {
             this.percent = percent;
             this.value = value;
             this.dimAlpha = dimAlpha;
@@ -50,6 +56,7 @@ final class BrightnessControl {
             this.hardware = hardware;
             this.systemValue = systemValue;
             this.revision = revision;
+            this.epoch = (epoch == null || epoch.isEmpty()) ? null : epoch;
         }
     }
 
@@ -95,6 +102,7 @@ final class BrightnessControl {
     private String confirmedScope = "off";
     private String confirmedHw = "unavailable";
     private long lastRevision = -1L;
+    private String lastEpoch;
     private long lastConfirmedAtMs = -1L;
     private long lastSendAtMs = -10_000L;
 
@@ -145,21 +153,40 @@ final class BrightnessControl {
                 || !(scRaw instanceof String) || !(hwRaw instanceof String)) {
             return null;
         }
+        int expectedV = (255 * p + 50) / 100;
+        if (v != expectedV) return null;
         String sc = (String) scRaw;
         String hw = (String) hwRaw;
         if (!VALID_SCOPES.contains(sc) || !VALID_HW.contains(hw)) return null;
-        // Sanity check bounds consistency.
-        if (p == 100 && a != 0) return null;
-        if (p < 100 && "off".equals(sc)) return null;
+        int expectedHwLevel = 128 + (v / 2);
+        int expectedHybAlpha = Math.max(0, Math.min(127, 255 - expectedHwLevel));
+        int expectedLawAlpha = Math.max(0, Math.min(MAX_DIM_ALPHA, (MAX_DIM_ALPHA * (100 - p) + 50) / 100));
+        // Sanity check bounds and scope/alpha profile consistency.
+        if (p == 100) {
+            if (a != 0 || !"off".equals(sc)) return null;
+        } else {
+            if ("off".equals(sc)) return null;
+            if ("overlay".equals(sc)) {
+                if (a > 127 || a > expectedHybAlpha) return null;
+            } else if (a <= 0 || (a != expectedHybAlpha && a != expectedLawAlpha)) {
+                return null;
+            }
+        }
         Object sysRaw = o.opt("systemValue");
         Integer sysVal = null;
         if ("written".equals(hw)) {
             sysVal = strictInt(sysRaw, 128, 255);
-            if (sysVal == null) return null;
+            if (sysVal == null || sysVal != expectedHwLevel) return null;
         } else if (sysRaw != null && !JSONObject.NULL.equals(sysRaw)) {
             return null;
         }
-        return new Snapshot(p, v, a, sc, hw, sysVal, rev);
+        String epoch = null;
+        Object epRaw = o.opt("epoch");
+        if (epRaw instanceof String epStr && !epStr.isEmpty() && epStr.length() <= 32
+                && epStr.matches("[A-Za-z0-9_-]+")) {
+            epoch = epStr;
+        }
+        return new Snapshot(p, v, a, sc, hw, sysVal, rev, epoch);
     }
 
     private static Integer strictInt(Object raw, int min, int max) {
@@ -194,6 +221,7 @@ final class BrightnessControl {
         confirmedScope = "off";
         confirmedHw = "unavailable";
         lastRevision = -1L;
+        lastEpoch = null;
         lastConfirmedAtMs = -1L;
         dragging = false;
         inFlight = false;
@@ -213,7 +241,7 @@ final class BrightnessControl {
         if (!transport.isPaired() || dragging || inFlight || pendingPercent != null || pendingReset) return;
         Snapshot s = parseSnapshot(snapObj);
         if (s == null) return;
-        applyConfirmedSnapshot(s, false);
+        applyConfirmedSnapshot(s, false, false);
     }
 
     void refreshIfStale() {
@@ -227,27 +255,15 @@ final class BrightnessControl {
         emitState();
         boolean submitted = transport.get((code, json, err) -> {
             if (!isCallbackCurrent(gen, expectedPeer)) return;
-            inFlight = false;
-            if (code == 401) {
-                emitUnauth();
-                return;
-            }
-            if (code == 404) {
-                unsupported = true;
-                emitState();
-                return;
-            }
-            Snapshot s = (code == 200) ? parseSnapshot(json) : null;
-            if (s != null) {
-                unsupported = false;
-                applyConfirmedSnapshot(s, false);
-            } else {
-                emitState();
-            }
+            finishGetOrMutate(true, false, code, json);
         });
         if (!submitted) {
             inFlight = false;
-            emitState();
+            if (pendingPercent != null || pendingReset) {
+                drainPendingAfterCompletion();
+            } else {
+                emitState();
+            }
         }
     }
 
@@ -314,14 +330,27 @@ final class BrightnessControl {
 
     void onPauseOrTabExit() {
         ensurePeerCurrent();
+        scheduler.remove(flushTask);
         if (dragging) {
             dragging = false;
             if (transport.isPaired() && displayPercent != confirmedPercent) {
                 pendingPercent = displayPercent;
-                pump();
+                if (!inFlight) pump();
+            } else if (!inFlight) {
+                clearPending();
+                displayPercent = confirmedPercent;
+                emitState();
+            }
+        } else if (pendingPercent != null || pendingReset) {
+            // Flush a scheduled keyboard/TalkBack trailing write, or clear if unpaired.
+            if (transport.isPaired()) {
+                if (!inFlight) pump();
+            } else {
+                clearPending();
+                displayPercent = confirmedPercent;
+                emitState();
             }
         }
-        scheduler.remove(flushTask);
     }
 
     private void queuePercent(int p, boolean immediate) {
@@ -362,68 +391,86 @@ final class BrightnessControl {
 
         Callback cb = (code, json, err) -> {
             if (!isCallbackCurrent(gen, expectedPeer)) return;
-            inFlight = false;
-            if (code == 401) {
-                pendingPercent = null;
-                pendingReset = false;
-                emitUnauth();
-                return;
-            }
-            if (code == 404) {
-                unsupported = true;
-                pendingPercent = null;
-                pendingReset = false;
-                displayPercent = confirmedPercent;
-                notifyFailureOnce("Update the TV launcher");
-                emitState();
-                return;
-            }
-            if (code == 409) {
-                pendingPercent = null;
-                pendingReset = false;
-                displayPercent = confirmedPercent;
-                notifyFailureOnce("Reset on TV");
-                emitState();
-                return;
-            }
-            Snapshot s = (code == 200) ? parseSnapshot(json) : null;
-            if (s != null) {
-                unsupported = false;
-                applyConfirmedSnapshot(s, doReset || (!dragging && pendingPercent == null && !pendingReset));
-            } else {
-                pendingPercent = null;
-                pendingReset = false;
-                displayPercent = confirmedPercent;
-                notifyFailureOnce("TV unreachable");
-                emitState();
-            }
-            // Recheck remaining throttle time before sending queued follow-up unless stopping/resetting.
-            if (pendingReset || pendingPercent != null) {
-                if (pendingReset || !dragging) {
-                    pump();
-                } else {
-                    long elapsed = clock.nowMs() - lastSendAtMs;
-                    if (elapsed >= THROTTLE_MS) pump();
-                    else scheduler.postDelayed(flushTask, THROTTLE_MS - elapsed);
-                }
-            }
+            finishGetOrMutate(false, doReset, code, json);
         };
 
         boolean submitted = doReset ? transport.reset(cb) : transport.setPercent(targetP, cb);
         if (!submitted) {
             inFlight = false;
-            pendingPercent = null;
-            pendingReset = false;
+            clearPending();
             displayPercent = confirmedPercent;
             notifyFailureOnce("TV unreachable");
             emitState();
         }
     }
 
-    private void applyConfirmedSnapshot(Snapshot s, boolean reportScope) {
-        if (lastRevision >= 0 && s.revision < lastRevision) return;
+    private void finishGetOrMutate(boolean isGet, boolean doReset, int code, JSONObject json) {
+        inFlight = false;
+        if (code == 401) {
+            clearPending();
+            emitUnauth();
+            return;
+        }
+        if (code == 404) {
+            unsupported = true;
+            boolean hadPending = pendingPercent != null || pendingReset;
+            clearPending();
+            displayPercent = confirmedPercent;
+            if (!isGet || hadPending) {
+                notifyFailureOnce("Update the TV launcher");
+            }
+            emitState();
+            return;
+        }
+        if (!isGet && code == 409) {
+            clearPending();
+            displayPercent = confirmedPercent;
+            notifyFailureOnce("Reset on TV");
+            emitState();
+            return;
+        }
+        Snapshot s = (code == 200) ? parseSnapshot(json) : null;
+        if (s != null) {
+            unsupported = false;
+            boolean reportScope = !isGet && (doReset || (!dragging && pendingPercent == null && !pendingReset));
+            applyConfirmedSnapshot(s, reportScope, true);
+        } else if (!isGet) {
+            clearPending();
+            displayPercent = confirmedPercent;
+            notifyFailureOnce("TV unreachable");
+            emitState();
+        } else {
+            emitState();
+        }
+        drainPendingAfterCompletion();
+    }
+
+    private void clearPending() {
+        pendingPercent = null;
+        pendingReset = false;
+        scheduler.remove(flushTask);
+    }
+
+    private void drainPendingAfterCompletion() {
+        if (!pendingReset && pendingPercent == null) return;
+        if (pendingReset || !dragging) {
+            pump();
+        } else {
+            long elapsed = clock.nowMs() - lastSendAtMs;
+            if (elapsed >= THROTTLE_MS) pump();
+            else scheduler.postDelayed(flushTask, THROTTLE_MS - elapsed);
+        }
+    }
+
+    private void applyConfirmedSnapshot(Snapshot s, boolean reportScope, boolean authoritative) {
+        boolean epochChanged = s.epoch != null && lastEpoch != null && !s.epoch.equals(lastEpoch);
+        if (!epochChanged && lastRevision >= 0 && s.revision < lastRevision) {
+            boolean legacyRestart = authoritative && (s.epoch == null || lastEpoch == null);
+            if (!legacyRestart) return;
+        }
         known = true;
         unsupported = false;
+        if (s.epoch != null) lastEpoch = s.epoch;
         lastRevision = s.revision;
         lastConfirmedAtMs = clock.nowMs();
         confirmedPercent = s.percent;

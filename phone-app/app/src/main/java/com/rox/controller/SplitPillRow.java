@@ -47,6 +47,7 @@ final class SplitPillRow extends LinearLayout {
     final TextView volValText, brightValText;
 
     private final GlassSurface volGlass, brightGlass;
+    private final int[] widthScratch = new int[2];
     private ValueAnimator animator;
     private boolean brightDragging;
     private boolean brightKnown;
@@ -82,7 +83,7 @@ final class SplitPillRow extends LinearLayout {
 
         volMuteBtn = new FrameLayout(ctx);
         volMuteBtn.setBackground(UiKit.ripple(ctx, colors.surfaceHigh, 24, colors.ripple));
-        volMuteIcon = new UiKit.IconView(ctx, UiKit.IconView.VOLUP, colors.onSurface);
+        volMuteIcon = new UiKit.IconView(ctx, UiKit.IconView.SPEAKER, colors.onSurface);
         volMuteIcon.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
         volMuteBtn.addView(volMuteIcon, new FrameLayout.LayoutParams(
                 UiKit.dp(ctx, 20), UiKit.dp(ctx, 20), Gravity.CENTER));
@@ -320,12 +321,12 @@ final class SplitPillRow extends LinearLayout {
 
     private void applyGeometry(int totalW, float f, boolean settled) {
         if (totalW > 0) {
-            int[] w = SplitPillState.widthsPx(totalW, collapsedPx, gapPx, f);
+            SplitPillState.widthsPx(totalW, collapsedPx, gapPx, f, widthScratch);
             ViewGroup.LayoutParams lLp = volShell.getLayoutParams();
             ViewGroup.LayoutParams rLp = brightShell.getLayoutParams();
-            if (lLp.width != w[0] || rLp.width != w[1]) {
-                lLp.width = w[0];
-                rLp.width = w[1];
+            if (lLp.width != widthScratch[0] || rLp.width != widthScratch[1]) {
+                lLp.width = widthScratch[0];
+                rLp.width = widthScratch[1];
                 volShell.setLayoutParams(lLp);
                 brightShell.setLayoutParams(rLp);
             }

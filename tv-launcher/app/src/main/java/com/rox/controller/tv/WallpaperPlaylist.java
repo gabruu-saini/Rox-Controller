@@ -41,5 +41,10 @@ final class WallpaperPlaylist {
         return ("stock".equals(currentMode) || "rox".equals(currentMode)) ? "mixed" : currentMode;
     }
 
+    /** Defer consuming explicit wallpaper changes while Home is paused so updated mode applies first. */
+    static boolean shouldDeferChange(boolean resumed) {
+        return !resumed;
+    }
+
     private WallpaperPlaylist() {}
 }

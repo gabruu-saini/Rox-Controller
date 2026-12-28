@@ -275,6 +275,7 @@ final class UiKit {
         static final String VOLDOWN = "voldown";
         static final String MUTE = "mute";
         static final String VOLUP = "volup";
+        static final String SPEAKER = "speaker";
         static final String SUN = "sun";
         static final String DEL = "del";
         static final String REMOTE = "remote";
@@ -423,6 +424,12 @@ final class UiKit {
                     drawSpeaker(cv, p, u);
                     cv.drawLine(16.2f * u, 12 * u, 20.6f * u, 12 * u, stroke);
                     cv.drawLine(18.4f * u, 9.8f * u, 18.4f * u, 14.2f * u, stroke);
+                    break;
+                case SPEAKER:
+                    cv.save();
+                    cv.translate(3.6f * u, 0f);
+                    drawSpeaker(cv, p, u);
+                    cv.restore();
                     break;
                 case MUTE:
                     drawSpeaker(cv, p, u);

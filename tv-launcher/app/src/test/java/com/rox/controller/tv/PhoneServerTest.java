@@ -232,4 +232,18 @@ public class PhoneServerTest {
         assertFalse("No shell screen_brightness write", src.contains("settings put system screen_brightness"));
         assertTrue(src.contains("\"roxStudio\", true"));
     }
+
+    @Test
+    public void lifecycleGateBlocksDelayedBootBindAfterStop() {
+        PhoneServer.LifecycleGate gate = new PhoneServer.LifecycleGate();
+        int gen = gate.startGen();
+        boolean[] bound = {false};
+        boolean[] cleared = {false};
+        assertFalse(gate.isStopped());
+        gate.stop(() -> cleared[0] = true);
+        assertTrue(cleared[0]);
+        assertTrue(gate.isStopped());
+        assertFalse(gate.runIfActive(gen, () -> bound[0] = true));
+        assertFalse("Delayed boot task must not re-bind after stop()", bound[0]);
+    }
 }

@@ -50,4 +50,21 @@ public class WallpaperSlotTest {
         assertEquals(WallpaperSlot.State.EMPTY, slot.state());
         assertEquals(2, recycled.size());
     }
+
+    @Test public void resumeReloadAndEpochGuardsCoverCustomWallpaperAndDuplicates() {
+        assertTrue(WallpaperSlot.isEpochCurrent(3, 3));
+        assertFalse(WallpaperSlot.isEpochCurrent(2, 3));
+
+        // Single custom photo cleared by trim must reload on resume.
+        assertTrue(WallpaperSlot.shouldReloadOnResume(true, true, false, false, false, false, false, false));
+        // Already drawn custom photo does not reload.
+        assertFalse(WallpaperSlot.shouldReloadOnResume(true, true, false, false, false, false, true, false));
+        // Rox reloads when inactive/not hidden/not queued, skips duplicate when queued or in flight.
+        assertTrue(WallpaperSlot.shouldReloadOnResume(true, true, true, false, false, false, false, false));
+        assertFalse(WallpaperSlot.shouldReloadOnResume(true, true, true, false, false, true, false, false));
+        assertFalse(WallpaperSlot.shouldReloadOnResume(true, true, true, true, false, false, false, false));
+        assertFalse(WallpaperSlot.shouldReloadOnResume(true, true, true, false, true, false, false, false));
+        // Already reloaded via pending photo id skips duplicate load.
+        assertFalse(WallpaperSlot.shouldReloadOnResume(true, true, false, false, false, false, false, true));
+    }
 }

@@ -78,4 +78,20 @@ final class WallpaperSlot {
         hasPublished = false;
         state = State.EMPTY;
     }
+
+    /** True if a background decode captured at {@code startedEpoch} may still populate UI/caches. */
+    static boolean isEpochCurrent(int startedEpoch, int currentEpoch) {
+        return startedEpoch == currentEpoch;
+    }
+
+    /** Determines whether {@code onResume} needs to reload the active Rox or non-Rox wallpaper. */
+    static boolean shouldReloadOnResume(boolean hasViews, boolean hasItems, boolean isRox,
+                                        boolean roxActive, boolean roxHidden, boolean roxQueuedOrInFlight,
+                                        boolean nonRoxHasDrawable, boolean alreadyReloaded) {
+        if (!hasViews || !hasItems || alreadyReloaded) return false;
+        if (isRox) {
+            return !roxActive && !roxHidden && !roxQueuedOrInFlight;
+        }
+        return !nonRoxHasDrawable;
+    }
 }

@@ -63,10 +63,18 @@ public class BrightnessControlTest {
         assertNull(BrightnessControl.parseSnapshot(new JSONObject(snap(0, 0, 192, "launcher", "unavailable", 1))));
         assertNull(BrightnessControl.parseSnapshot(new JSONObject(snap(100, 255, 10, "off", "unavailable", 1))));
         assertNull(BrightnessControl.parseSnapshot(new JSONObject(snap(50, 128, 96, "off", "unavailable", 1))));
-        // written requires valid systemValue 128..255
+        // written requires valid systemValue 128..255 matching 128 + value/2
         assertNull(BrightnessControl.parseSnapshot(new JSONObject(snap(50, 128, 63, "overlay", "written", 1))));
+        assertNull(BrightnessControl.parseSnapshot(new JSONObject(
+                "{\"ok\":true,\"percent\":50,\"value\":128,\"dimAlpha\":63,\"scope\":\"overlay\",\"hardware\":\"written\",\"systemValue\":191,\"revision\":2}")));
         assertNotNull(BrightnessControl.parseSnapshot(new JSONObject(
                 "{\"ok\":true,\"percent\":50,\"value\":128,\"dimAlpha\":63,\"scope\":\"overlay\",\"hardware\":\"written\",\"systemValue\":192,\"revision\":2}")));
+        // M5: reject inconsistent percent/value pairs and impossible overlay/launcher alpha combos.
+        assertNull(BrightnessControl.parseSnapshot(new JSONObject(snap(50, 100, 96, "launcher", "unavailable", 1))));
+        assertNull(BrightnessControl.parseSnapshot(new JSONObject(snap(100, 255, 0, "launcher", "unavailable", 1))));
+        assertNull(BrightnessControl.parseSnapshot(new JSONObject(snap(50, 128, 96, "overlay", "unavailable", 1))));
+        assertNull(BrightnessControl.parseSnapshot(new JSONObject(snap(50, 128, 50, "launcher", "unavailable", 1))));
+        assertNotNull(BrightnessControl.parseSnapshot(new JSONObject(snap(50, 128, 0, "overlay", "unavailable", 1))));
     }
 
     @Test public void throttles120msDropsDuplicateAndFlushesFinalValue() throws Exception {
@@ -129,5 +137,69 @@ public class BrightnessControlTest {
         ctrl.reset();
         tr.completeLast(401, "{\"ok\":false,\"error\":\"not paired\"}");
         assertTrue(unauth[0]);
+    }
+
+    @Test public void drainsQueuedDragAndResetImmediatelyAfterInFlightGet() throws Exception {
+        long[] now = {2000L};
+        FakeScheduler sch = new FakeScheduler();
+        FakeTransport tr = new FakeTransport();
+        BrightnessControl ctrl = new BrightnessControl(() -> now[0], sch, tr);
+
+        // Queue drag during in-flight GET -> executes immediately when GET completes.
+        ctrl.refreshIfStale();
+        assertEquals(List.of("get"), tr.calls);
+        ctrl.onUserStartDrag();
+        ctrl.onUserProgress(60);
+        assertEquals(1, tr.calls.size());
+        tr.completeLast(200, snap(100, 255, 0, "off", "unavailable", 1));
+        assertEquals(List.of("get", "set:60"), tr.calls);
+        tr.completeLast(200, snap(60, 153, 76, "launcher", "unavailable", 2));
+        ctrl.onUserStopDrag(60);
+
+        // Advance past stale GET window, start GET, queue reset -> executes immediately on GET completion.
+        now[0] += BrightnessControl.STALE_GET_MS + 10L;
+        ctrl.refreshIfStale();
+        assertEquals(List.of("get", "set:60", "get"), tr.calls);
+        ctrl.reset();
+        tr.completeLast(200, snap(60, 153, 76, "launcher", "unavailable", 3));
+        assertEquals(List.of("get", "set:60", "get", "reset"), tr.calls);
+        tr.completeLast(200, snap(100, 255, 0, "off", "unavailable", 4));
+        assertEquals(100, ctrl.confirmedPercent());
+    }
+
+    @Test public void acceptsTvProcessRestartEpochAndHandlesPauseWithPendingKeyFlush() throws Exception {
+        long[] now = {1000L};
+        FakeScheduler sch = new FakeScheduler();
+        FakeTransport tr = new FakeTransport();
+        BrightnessControl ctrl = new BrightnessControl(() -> now[0], sch, tr);
+
+        ctrl.seedFromSnapshotJson(new JSONObject(
+                "{\"ok\":true,\"percent\":50,\"value\":128,\"dimAlpha\":96,\"scope\":\"launcher\",\"hardware\":\"unavailable\",\"systemValue\":null,\"revision\":10,\"epoch\":\"bootA\"}"));
+        assertEquals(50, ctrl.confirmedPercent());
+        // Same epoch, lower revision -> ignored.
+        ctrl.seedFromSnapshotJson(new JSONObject(
+                "{\"ok\":true,\"percent\":20,\"value\":51,\"dimAlpha\":153,\"scope\":\"launcher\",\"hardware\":\"unavailable\",\"systemValue\":null,\"revision\":2,\"epoch\":\"bootA\"}"));
+        assertEquals(50, ctrl.confirmedPercent());
+        // New epoch, lower revision (TV restarted) -> accepted immediately.
+        ctrl.seedFromSnapshotJson(new JSONObject(
+                "{\"ok\":true,\"percent\":80,\"value\":204,\"dimAlpha\":38,\"scope\":\"launcher\",\"hardware\":\"unavailable\",\"systemValue\":null,\"revision\":1,\"epoch\":\"bootB\"}"));
+        assertEquals(80, ctrl.confirmedPercent());
+
+        // M6: keyboard/a11y trailing flush on pause flushes safely instead of lingering orphaned.
+        ctrl.onUserKeyOrA11yChange(70); // sends immediately
+        assertEquals(List.of("set:70"), tr.calls);
+        tr.completeLast(200, snap(70, 179, 57, "launcher", "unavailable", 2));
+        ctrl.onUserKeyOrA11yChange(60); // within 120ms throttle -> scheduled
+        assertEquals(1, sch.pending.size());
+        ctrl.onPauseOrTabExit();
+        assertTrue(sch.pending.isEmpty());
+        assertEquals(List.of("set:70", "set:60"), tr.calls);
+        tr.completeLast(200, snap(60, 153, 76, "launcher", "unavailable", 3));
+
+        // Unpaired pause clears pending cleanly.
+        ctrl.onUserKeyOrA11yChange(50);
+        tr.paired = false;
+        ctrl.onPauseOrTabExit();
+        assertTrue(sch.pending.isEmpty());
     }
 }

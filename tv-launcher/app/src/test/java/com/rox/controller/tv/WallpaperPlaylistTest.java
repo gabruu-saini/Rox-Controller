@@ -38,6 +38,9 @@ public class WallpaperPlaylistTest {
         assertEquals("mixed", WallpaperPlaylist.nextModeForExplicitShow("stock"));
         assertEquals("own", WallpaperPlaylist.nextModeForExplicitShow("own"));
         assertEquals("mixed", WallpaperPlaylist.nextModeForExplicitShow("mixed"));
+        // Pause defers explicit photo consumption until Home resumes with fresh mode.
+        assertEquals(true, WallpaperPlaylist.shouldDeferChange(false));
+        assertEquals(false, WallpaperPlaylist.shouldDeferChange(true));
     }
 
     @Test public void mixedAlternatesWithoutDroppingStockWhenTheAlbumIsShort() {

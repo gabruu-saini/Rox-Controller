@@ -220,5 +220,39 @@ public class TvdClientTest {
         ioErr.setHybridActive(true);
         TvdClient.Result ir = ioErr.setBrightness(128);
         assertTrue(ir.handled && ir.uncertain && !ir.ok);
+
+        // Non-blocking cached getter never triggers transport probe.
+        AtomicInteger probeCalls = new AtomicInteger();
+        TvdClient cached = new TvdClient(8080, "sec", (m, p, b, s, port) -> {
+            probeCalls.incrementAndGet();
+            return new TvdClient.HttpResp(200, "{\"ok\":true,\"daemon\":\"tvd\",\"version\":\"0.14.0\",\"brightnessV1\":true}");
+        }, 0);
+        cached.setHybridActive(true);
+        assertFalse(cached.hasBrightnessV1Cached());
+        assertEquals(0, probeCalls.get());
+        assertTrue(cached.probe(true).brightnessV1);
+        assertTrue(cached.hasBrightnessV1Cached());
+        assertEquals(1, probeCalls.get());
+
+        // HTTP 503 uncertain preserves code=503, uncertain=true, and keeps daemon marked reachable.
+        TvdClient u503 = new TvdClient(8080, "sec", (m, p, b, s, port) -> {
+            if ("/internal/ping".equals(p)) {
+                return new TvdClient.HttpResp(200, "{\"ok\":true,\"daemon\":\"tvd\",\"version\":\"0.14.0\",\"brightnessV1\":true}");
+            }
+            if ("{\"value\":128}".equals(b)) {
+                return new TvdClient.HttpResp(503, "{\"ok\":false,\"error\":\"uncertain\"}");
+            }
+            return new TvdClient.HttpResp(503, "{\"ok\":false,\"error\":\"busy\"}");
+        }, 60_000L);
+        u503.setHybridActive(true);
+        TvdClient.Result r503u = u503.setBrightness(128);
+        assertTrue(r503u.handled);
+        assertFalse(r503u.ok);
+        assertEquals(503, r503u.code);
+        assertTrue(r503u.uncertain);
+        assertEquals("0.14.0", u503.tvdVersion());
+        TvdClient.Result r503b = u503.setBrightness(100);
+        assertEquals(503, r503b.code);
+        assertFalse(r503b.uncertain);
     }
 }

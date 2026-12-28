@@ -70,4 +70,27 @@ public class SplitPillStateTest {
         assertEquals(1f, s.fraction(), 0.001f);
         assertTrue(s.isSettled());
     }
+
+    @Test public void zeroAllocWidthsAndOpaquePeerRestore() {
+        int[] out = new int[2];
+        for (int i = 0; i <= 100; i++) {
+            float f = i / 100f;
+            int[] expected = SplitPillState.widthsPx(328, 56, 8, f);
+            SplitPillState.widthsPx(328, 56, 8, f, out);
+            assertArrayEquals(expected, out);
+        }
+        SplitPillState.widthsPx(0, 56, 8, 0.5f, out);
+        assertArrayEquals(new int[]{0, 0}, out);
+
+        String id1 = SplitPillState.newOpaquePeerId();
+        String id2 = SplitPillState.newOpaquePeerId();
+        assertTrue(id1.matches("[0-9a-f]{32}"));
+        assertNotEquals(id1, id2);
+        assertEquals(SplitPillState.SIDE_BRIGHTNESS,
+                SplitPillState.restoreSide(id1, id1, SplitPillState.SIDE_BRIGHTNESS));
+        assertEquals(SplitPillState.SIDE_VOLUME,
+                SplitPillState.restoreSide(id1, id2, SplitPillState.SIDE_BRIGHTNESS));
+        assertEquals(SplitPillState.SIDE_VOLUME,
+                SplitPillState.restoreSide("", id1, SplitPillState.SIDE_BRIGHTNESS));
+    }
 }

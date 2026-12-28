@@ -135,7 +135,7 @@ final class Wallpapers {
             }
             if (RuntimeConfig.patch(c, changes) == null) return false;
             c.getSharedPreferences("home", Context.MODE_PRIVATE)
-                    .edit().putString("pending_photo_id", id).apply();
+                    .edit().putString("pending_photo_id", id).commit();
             notifyChanged(f);
             return true;
         } catch (Exception ignored) {

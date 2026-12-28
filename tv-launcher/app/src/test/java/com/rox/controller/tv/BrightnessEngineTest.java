@@ -61,6 +61,10 @@ public class BrightnessEngineTest {
 
     private static final class FakeHw implements BrightnessEngine.HardwarePort {
         boolean capable;
+        boolean cachedCapable;
+        boolean onMainThread;
+        int mainThreadProbes;
+        int workerProbes;
         final List<String> calls = new ArrayList<>();
         TvdClient.Result nextSet = new TvdClient.Result(true, true, 200,
                 "{\"ok\":true,\"value\":128,\"systemValue\":192,\"mode\":0}");
@@ -68,7 +72,13 @@ public class BrightnessEngineTest {
                 "{\"ok\":true,\"released\":true}");
         TvdClient.Result nextGrant = new TvdClient.Result(true, true, 200, "{\"ok\":true}");
 
-        @Override public boolean isCapable() { return capable; }
+        @Override public boolean isCapableCached() { return cachedCapable; }
+        @Override public boolean probeCapable() {
+            if (onMainThread) mainThreadProbes++;
+            else workerProbes++;
+            cachedCapable = capable;
+            return capable;
+        }
         @Override public TvdClient.Result setValue(int valueByte) {
             calls.add("set:" + valueByte);
             return nextSet;
@@ -156,6 +166,9 @@ public class BrightnessEngineTest {
         h.worker.flushAll();
         Object tok = new Object();
         h.eng.bindServer(tok, true);
+        h.worker.flushAll(); // async capability probe finishes on worker (never main thread)
+        assertEquals(0, h.hw.mainThreadProbes);
+        assertTrue(h.hw.workerProbes >= 1);
         h.eng.setHomeVisible(true);
 
         // 50% -> v=128, h=192, hybrid alpha=63
@@ -203,6 +216,7 @@ public class BrightnessEngineTest {
         h.eng.start();
         h.worker.flushAll();
         h.eng.bindServer(new Object(), true);
+        h.worker.flushAll();
         h.eng.setHomeVisible(true);
 
         // Eligible for one-shot grant at 100%
@@ -242,6 +256,7 @@ public class BrightnessEngineTest {
         h.sink.canOv = true;
         h.eng.start(); // queued in worker, NOT flushed yet
         h.eng.bindServer(new Object(), true);
+        h.worker.flushAll();
         h.eng.setHomeVisible(true);
         h.eng.setPercent(80, false);
         h.worker.flushAll(); // late init runs now
@@ -253,5 +268,160 @@ public class BrightnessEngineTest {
         assertTrue(h.sink.launcherAlpha > 0);
         h.eng.setTrayOpen(false);
         assertEquals(BrightnessPolicy.Scope.OVERLAY, h.eng.snapshot().scope);
+    }
+
+    @Test public void trayScrimStaysUnder191AndListenerReceivesDynamicUpdates() {
+        Harness h = new Harness();
+        h.hw.capable = true;
+        h.sink.canOv = true;
+        h.eng.start();
+        h.worker.flushAll();
+        h.eng.bindServer(new Object(), true);
+        h.worker.flushAll();
+        h.eng.setHomeVisible(true);
+        h.eng.setTrayOpen(true);
+
+        List<BrightnessPolicy.Snapshot> seen = new ArrayList<>();
+        h.eng.addListener(seen::add);
+        for (int p = 0; p <= 100; p += 5) {
+            h.eng.setPercent(p, true);
+            BrightnessPolicy.Snapshot s = seen.get(seen.size() - 1);
+            int scrimAlpha = SettingsTray.scrimAlphaFor(s);
+            int activeDim = (s.scope == BrightnessPolicy.Scope.OFF || s.scope == BrightnessPolicy.Scope.DEFERRED)
+                    ? 0 : s.dimAlpha;
+            assertTrue("additive cap violated at p=" + p, activeDim + scrimAlpha <= BrightnessPolicy.MAX_DIM_ALPHA);
+            assertTrue("SrcOver cap violated at p=" + p,
+                    BrightnessPolicy.combinedBlackAlpha(activeDim, scrimAlpha) <= BrightnessPolicy.MAX_DIM_ALPHA);
+        }
+        assertEquals(0x57, SettingsTray.scrimAlphaFor(
+                BrightnessPolicy.Snapshot.clear(BrightnessPolicy.Hardware.IDLE, 1)));
+    }
+
+    @Test public void uiReconciliationNeverRunsBlockingProbeOnMainThread() {
+        Harness h = new Harness();
+        h.hw.capable = true;
+        h.sink.canOv = true;
+        h.hw.onMainThread = true;
+        h.eng.start();
+        // Run bind/reconcile/tray/set/reset WITHOUT flushing worker yet (simulating main thread).
+        h.eng.bindServer(new Object(), true);
+        h.eng.setHomeVisible(true);
+        h.eng.setTrayOpen(true);
+        h.eng.canOfferOverlayGrant();
+        h.eng.setPercent(50, false);
+        h.eng.reset(false);
+        assertEquals("Main thread must never invoke probeCapable()", 0, h.hw.mainThreadProbes);
+        // Now allow worker to execute queued probe off the main thread.
+        h.hw.onMainThread = false;
+        h.worker.flushAll();
+        assertTrue(h.hw.workerProbes >= 1);
+    }
+
+    @Test public void okResetAt100WithVerifiedWrittenOwnershipRestoresHardwareAndArms5sExclusion() {
+        Harness h = new Harness();
+        h.hw.capable = true;
+        h.sink.canOv = true;
+        h.eng.start();
+        h.worker.flushAll();
+        h.eng.bindServer(new Object(), true);
+        h.worker.flushAll();
+        h.eng.setHomeVisible(true);
+
+        // Write 50% -> WRITTEN
+        h.eng.setPercent(50, false);
+        h.worker.fireScheduled();
+        assertEquals(BrightnessPolicy.Hardware.WRITTEN, h.eng.snapshot().hardware);
+
+        // Slide back to 100% -> writes 255, stays WRITTEN (auto mode still owned by daemon)
+        h.hw.nextSet = new TvdClient.Result(true, true, 200,
+                "{\"ok\":true,\"value\":255,\"systemValue\":255,\"mode\":0}");
+        h.eng.setPercent(100, false);
+        h.worker.fireScheduled();
+        assertEquals(100, h.eng.snapshot().percent);
+        assertEquals(BrightnessPolicy.Hardware.WRITTEN, h.eng.snapshot().hardware);
+        assertTrue(h.eng.hasHardwareOwnership());
+        assertTrue(SettingsTray.needsBrightnessClear(h.eng.snapshot(), h.eng.hasHardwareOwnership()));
+
+        // OK-reset from 100% must invoke hw.reset() and arm 5,000 ms local reset exclusion.
+        h.hw.calls.clear();
+        h.eng.reset(false);
+        h.worker.flushAll();
+        assertEquals(List.of("reset"), h.hw.calls);
+        assertEquals(BrightnessPolicy.Hardware.IDLE, h.eng.snapshot().hardware);
+        assertFalse(h.eng.hasHardwareOwnership());
+        assertEquals(409, h.eng.setPercent(40, true).httpCode);
+    }
+
+    @Test public void daemon503UncertainPreservesOwnershipAndDoesNotCollapseToUnavailable() {
+        Harness h = new Harness();
+        h.hw.capable = true;
+        h.sink.canOv = true;
+        h.hw.nextSet = new TvdClient.Result(true, false, 503,
+                "{\"ok\":false,\"error\":\"uncertain\"}", true);
+        h.eng.start();
+        h.worker.flushAll();
+        h.eng.bindServer(new Object(), true);
+        h.worker.flushAll();
+        h.eng.setHomeVisible(true);
+
+        h.eng.setPercent(50, false);
+        h.worker.fireScheduled();
+        assertEquals(BrightnessPolicy.Hardware.UNCERTAIN, h.eng.snapshot().hardware);
+        assertTrue(h.eng.hasHardwareOwnership());
+
+        // Subsequent non-uncertain 503 busy/unavailable while owned must keep UNCERTAIN.
+        h.hw.nextSet = new TvdClient.Result(true, false, 503,
+                "{\"ok\":false,\"error\":\"busy\"}", false);
+        h.eng.setPercent(40, false);
+        h.worker.fireScheduled();
+        assertEquals(BrightnessPolicy.Hardware.UNCERTAIN, h.eng.snapshot().hardware);
+        assertTrue(h.eng.hasHardwareOwnership());
+    }
+
+    @Test public void staleQueuedPrefSaveCannotOverwriteDurableHwPendingMarker() {
+        Harness h = new Harness();
+        h.hw.capable = true;
+        h.sink.canOv = true;
+        h.eng.start();
+        h.worker.flushAll();
+        h.eng.bindServer(new Object(), true);
+        h.worker.flushAll();
+        h.eng.setHomeVisible(true);
+
+        // Simulate exact M2 race: worker has already saved diskHwPending=true, and before
+        // hw.setValue returns to flip hwMayBeAdjusted=true on main, a new setPercent(40) queues
+        // persistAsync(40, hwPending=false, ...).
+        final BrightnessEngine.Coordinator[] eng2Ref = new BrightnessEngine.Coordinator[1];
+        BrightnessEngine.HardwarePort racyHw = new BrightnessEngine.HardwarePort() {
+            boolean cap;
+            @Override public boolean isCapableCached() { return cap; }
+            @Override public boolean probeCapable() { cap = true; return true; }
+            @Override public TvdClient.Result setValue(int valueByte) {
+                if (valueByte == 128 && eng2Ref[0] != null) {
+                    eng2Ref[0].setPercent(40, false); // sees hwMayBeAdjusted==false, queues persistAsync(..., false)
+                }
+                return new TvdClient.Result(true, true, 200,
+                        "{\"ok\":true,\"value\":" + valueByte + ",\"systemValue\":" + BrightnessPolicy.hardwareLevel(valueByte) + ",\"mode\":0}");
+            }
+            @Override public TvdClient.Result reset() {
+                return new TvdClient.Result(true, true, 200, "{\"ok\":true,\"released\":true}");
+            }
+            @Override public TvdClient.Result grantOverlay() {
+                return new TvdClient.Result(true, true, 200, "{\"ok\":true}");
+            }
+        };
+        BrightnessEngine.Coordinator eng2 = new BrightnessEngine.Coordinator(
+                () -> h.now, h.prefs, h.main, h.worker, racyHw, h.sink);
+        eng2Ref[0] = eng2;
+        h.prefs.hwPending = false;
+        eng2.start();
+        h.worker.flushAll();
+        eng2.bindServer(new Object(), true);
+        h.worker.flushAll();
+        eng2.setHomeVisible(true);
+        eng2.setPercent(50, false);
+        h.worker.fireScheduled();
+        h.worker.flushAll();
+        assertTrue("Durable pending marker must never be clobbered by stale false", h.prefs.hwPending);
     }
 }

@@ -79,13 +79,46 @@ final class SplitPillState {
         dragging = false;
     }
 
-    /** Computes exact [leftWidthPx, rightWidthPx] by subtraction so totals always match totalW - gap. */
-    static int[] widthsPx(int totalW, int collapsedPx, int gapPx, float f) {
-        if (totalW <= 0) return new int[]{0, 0};
+    /** Computes exact [leftWidthPx, rightWidthPx] into caller-provided array (zero frame allocation). */
+    static void widthsPx(int totalW, int collapsedPx, int gapPx, float f, int[] out) {
+        if (totalW <= 0) {
+            out[0] = 0;
+            out[1] = 0;
+            return;
+        }
         int expand = Math.max(0, totalW - gapPx - 2 * collapsedPx);
         int left = collapsedPx + Math.round(expand * (1f - clamp01(f)));
-        int right = Math.max(0, totalW - gapPx - left);
-        return new int[]{left, right};
+        out[0] = left;
+        out[1] = Math.max(0, totalW - gapPx - left);
+    }
+
+    /** Computes exact [leftWidthPx, rightWidthPx] by subtraction so totals always match totalW - gap. */
+    static int[] widthsPx(int totalW, int collapsedPx, int gapPx, float f) {
+        int[] out = new int[2];
+        widthsPx(totalW, collapsedPx, gapPx, f, out);
+        return out;
+    }
+
+    /** Generates an opaque non-secret 128-bit identifier for saved Activity state matching. */
+    static String newOpaquePeerId() {
+        byte[] raw = new byte[16];
+        new java.security.SecureRandom().nextBytes(raw);
+        char[] hex = "0123456789abcdef".toCharArray();
+        char[] out = new char[raw.length * 2];
+        for (int i = 0; i < raw.length; i++) {
+            int v = raw[i] & 0xFF;
+            out[i * 2] = hex[v >>> 4];
+            out[i * 2 + 1] = hex[v & 0x0F];
+        }
+        return new String(out);
+    }
+
+    /** Matches a non-secret saved peer ID against the current paired record; defaults to Volume. */
+    static int restoreSide(String savedPeerId, String currentPeerId, int savedSide) {
+        if (savedPeerId == null || savedPeerId.isEmpty() || !savedPeerId.equals(currentPeerId)) {
+            return SIDE_VOLUME;
+        }
+        return savedSide == SIDE_BRIGHTNESS ? SIDE_BRIGHTNESS : SIDE_VOLUME;
     }
 
     static float volumeDetailAlpha(float f) {

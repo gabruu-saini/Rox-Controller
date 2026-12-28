@@ -12,6 +12,7 @@ final class BrightnessPolicy {
     static final int API_VERSION = 1;
     static final int MAX_DIM_ALPHA = 191;        // ~74.9% max dim; never round up to 192
     static final int HYBRID_MAX_DIM_ALPHA = 127; // paired with hardware >= 128
+    static final int TRAY_SCRIM_ALPHA = 0x57;    // nominal SettingsTray backdrop dim
     static final int HARDWARE_MIN = 128;
     static final int HARDWARE_MAX = 255;
     static final int MAX_BODY_BYTES = 64;
@@ -48,8 +49,14 @@ final class BrightnessPolicy {
         final Hardware hardware;
         final Integer systemValue;
         final long revision;
+        final String epoch;
 
         Snapshot(int percent, Scope scope, Hardware hardware, Integer systemValue, long revision, int dimAlpha) {
+            this(percent, scope, hardware, systemValue, revision, dimAlpha, null);
+        }
+
+        Snapshot(int percent, Scope scope, Hardware hardware, Integer systemValue,
+                 long revision, int dimAlpha, String epoch) {
             int p = clampPercent(percent);
             this.percent = p;
             this.value = percentToByte(p);
@@ -63,6 +70,7 @@ final class BrightnessPolicy {
                 this.systemValue = null;
             }
             this.revision = Math.max(0L, revision);
+            this.epoch = (epoch == null || epoch.isEmpty()) ? null : epoch;
         }
 
         static Snapshot clear(Hardware hardware, long revision) {
@@ -80,6 +88,7 @@ final class BrightnessPolicy {
                 o.put("hardware", hardware.wire);
                 o.put("systemValue", systemValue == null ? JSONObject.NULL : systemValue);
                 o.put("revision", revision);
+                if (epoch != null) o.put("epoch", epoch);
             } catch (Exception ignored) {
             }
             return o;
@@ -182,14 +191,36 @@ final class BrightnessPolicy {
         return clampAlpha(hybridDimAlpha, HYBRID_MAX_DIM_ALPHA) / (float) MAX_DIM_ALPHA;
     }
 
-    /** Respects Android 12+ maximum obscuring opacity for untrusted touches if lower than 1.0. */
+    /**
+     * Attenuates the tray scrim so scrim + active dimmer never exceeds 191/255 (~74.9%) effective
+     * black opacity under either additive or SrcOver compositing.
+     */
+    static int trayScrimAlpha(int activeDimAlpha) {
+        int d = clampAlpha(activeDimAlpha);
+        return Math.max(0, Math.min(TRAY_SCRIM_ALPHA, MAX_DIM_ALPHA - d));
+    }
+
+    /** Exact SrcOver effective black alpha (0..255) for two stacked black layers. */
+    static int combinedBlackAlpha(int bottomAlpha, int topAlpha) {
+        int b = clampByte(bottomAlpha);
+        int t = clampByte(topAlpha);
+        return Math.min(255, t + (b * (255 - t) + 127) / 255);
+    }
+
+    /**
+     * Respects Android 12+ maximum obscuring opacity for untrusted touches.
+     * Android evaluates {@code lp.alpha = a / 191f} directly against {@code maxObscuringOpacity}.
+     */
     static int capForObscuringOpacity(int desiredHybridAlpha, float maxObscuringOpacity) {
         int a = clampAlpha(desiredHybridAlpha, HYBRID_MAX_DIM_ALPHA);
         if (Float.isNaN(maxObscuringOpacity) || Float.isInfinite(maxObscuringOpacity) || maxObscuringOpacity >= 1f) {
             return a;
         }
         if (maxObscuringOpacity <= 0f) return 0;
-        int limit = (int) Math.floor(maxObscuringOpacity * 255.0);
+        int limit = (int) Math.floor((double) maxObscuringOpacity * MAX_DIM_ALPHA);
+        while (limit > 0 && limit / (float) MAX_DIM_ALPHA > maxObscuringOpacity) {
+            limit--;
+        }
         return clampAlpha(a, Math.min(limit, HYBRID_MAX_DIM_ALPHA));
     }
 
@@ -248,11 +279,20 @@ final class BrightnessPolicy {
         return i == body.length ? parsed[0] : null;
     }
 
-    /** Returns true if raw JSON text contains a "brightness" key (including escaped variants). */
-    static boolean rawMentionsBrightness(byte[] body) {
+    /**
+     * Parses JSON payload to detect any top-level {@code "brightness"} key (including Unicode-escaped
+     * or whitespace-reformatted variants), returning false for non-JSON or value-only mentions.
+     */
+    static boolean mentionsBrightnessKey(byte[] body) {
         if (body == null || body.length == 0) return false;
-        String s = new String(body, StandardCharsets.UTF_8);
-        return s.contains("\"brightness\"") || s.contains("\\u0062rightness") || s.contains("brightness\"");
+        try {
+            String s = new String(body, StandardCharsets.UTF_8).trim();
+            if (s.isEmpty()) return false;
+            JSONObject obj = new JSONObject(s);
+            return obj.has("brightness");
+        } catch (Exception ignored) {
+            return false;
+        }
     }
 
     /** Parses legacy query decimal value strictly (0|[1-9][0-9]{0,2} in 0..255). */

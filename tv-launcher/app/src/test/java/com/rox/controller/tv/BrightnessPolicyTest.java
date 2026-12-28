@@ -51,9 +51,21 @@ public class BrightnessPolicyTest {
         assertEquals(191, BrightnessPolicy.clampAlpha(Integer.MAX_VALUE));
         assertEquals(0, BrightnessPolicy.clampAlpha(Integer.MIN_VALUE));
         assertEquals(127, BrightnessPolicy.capForObscuringOpacity(127, 0.8f));
-        assertEquals(127, BrightnessPolicy.capForObscuringOpacity(127, 0.5f));
-        assertEquals(102, BrightnessPolicy.capForObscuringOpacity(127, 0.4f));
+        assertEquals(95, BrightnessPolicy.capForObscuringOpacity(127, 0.5f));
+        assertEquals(76, BrightnessPolicy.capForObscuringOpacity(127, 0.4f));
         assertEquals(0, BrightnessPolicy.capForObscuringOpacity(127, 0f));
+        for (float maxOp : new float[]{0f, 0.1f, 0.25f, 0.4f, 0.5f, 0.66f, 0.8f, 1f}) {
+            int capped = BrightnessPolicy.capForObscuringOpacity(127, maxOp);
+            assertTrue("lp.alpha must be <= maxOpacity=" + maxOp,
+                    BrightnessPolicy.windowAlphaFor(capped) <= maxOp);
+        }
+        // Combined tray scrim + active dimmer never exceeds 191/255.
+        for (int dim = 0; dim <= BrightnessPolicy.MAX_DIM_ALPHA; dim++) {
+            int scrim = BrightnessPolicy.trayScrimAlpha(dim);
+            assertTrue(scrim >= 0 && scrim <= BrightnessPolicy.TRAY_SCRIM_ALPHA);
+            assertTrue(dim + scrim <= BrightnessPolicy.MAX_DIM_ALPHA);
+            assertTrue(BrightnessPolicy.combinedBlackAlpha(dim, scrim) <= BrightnessPolicy.MAX_DIM_ALPHA);
+        }
     }
 
     @Test public void snapshotEnforcesSafetyCapAndSystemValueRule() throws Exception {
@@ -114,5 +126,14 @@ public class BrightnessPolicyTest {
         assertNull(BrightnessPolicy.parseLegacyQueryByte("256"));
         assertNull(BrightnessPolicy.parseLegacyQueryByte("-1"));
         assertNull(BrightnessPolicy.parseLegacyQueryByte("12a"));
+
+        // M10: JSON-parsed brightness key detection handles escaped/reformatted keys and ignores values.
+        assertTrue(BrightnessPolicy.mentionsBrightnessKey("{\"brightness\":128}".getBytes(StandardCharsets.UTF_8)));
+        assertTrue(BrightnessPolicy.mentionsBrightnessKey("{\"\\u0062rightness\":128}".getBytes(StandardCharsets.UTF_8)));
+        assertTrue(BrightnessPolicy.mentionsBrightnessKey("{\n  \"br\\u0069ghtness\" : 128,\n  \"fontScale\": 1.0\n}".getBytes(StandardCharsets.UTF_8)));
+        assertTrue(BrightnessPolicy.mentionsBrightnessKey("{\"\\u0062\\u0072\\u0069\\u0067htness\":10}".getBytes(StandardCharsets.UTF_8)));
+        assertFalse(BrightnessPolicy.mentionsBrightnessKey("{\"fontScale\":1.0}".getBytes(StandardCharsets.UTF_8)));
+        assertFalse(BrightnessPolicy.mentionsBrightnessKey("{\"note\":\"brightness\"}".getBytes(StandardCharsets.UTF_8)));
+        assertFalse(BrightnessPolicy.mentionsBrightnessKey("not json".getBytes(StandardCharsets.UTF_8)));
     }
 }

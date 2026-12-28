@@ -151,15 +151,19 @@ final class SettingsTray {
         panel.addView(viewport, new FrameLayout.LayoutParams(-1, -1));
         content = new LinearLayout(c);
         content.setOrientation(LinearLayout.VERTICAL);
-        content.setPadding(pad, pad, pad, pad);
+        content.setPadding(pad, pad, pad, dp(20));
         content.setClipToPadding(false);
         content.setClipChildren(false);
         viewport.addView(content, new ScrollView.LayoutParams(-1, -2));
         brightnessListener = snap -> {
             final int gen = openGeneration;
             panel.post(() -> {
-                if (!open || appearance || gen != openGeneration || brightnessBar == null || snap == null) return;
-                applyBrightnessSnapshot(snap);
+                if (!open || gen != openGeneration || snap == null) return;
+                // Keep scrim synchronized across both Quick settings and Appearance pages.
+                updateScrimForDim(snap);
+                if (!appearance && brightnessBar != null) {
+                    applyBrightnessSnapshot(snap);
+                }
             });
         };
     }
@@ -170,9 +174,6 @@ final class SettingsTray {
 
     private void showPage(boolean appearance, int targetRow, int targetCol, String targetKey) {
         this.appearance = appearance;
-        if (appearance) {
-            BrightnessEngine.get(c).removeListener(brightnessListener);
-        }
         focused = null;
         content.removeAllViews();
         rows.clear();
@@ -204,8 +205,8 @@ final class SettingsTray {
         }
         FocusLinks.bind(rows, Math.max(0, Math.min(flat, total - 1)), open);
         focus();
+        updateScrimForDim(BrightnessEngine.get(c).snapshot());
         if (!appearance && open) {
-            BrightnessEngine.get(c).addListener(brightnessListener);
             refreshWatchdogAsync(false);
         }
     }
@@ -261,15 +262,15 @@ final class SettingsTray {
         View off = tile(R.drawable.ic_power, "Turn off", sub, circle);
         sub[0].setText("Screen off");
         off.setOnClickListener(v -> sleep());
-        addRow(content, dp(14), dp(54), half, gap, new String[]{"wifi", "bluetooth"}, wifi, bt);
-        addRow(content, dp(8), dp(54), half, gap, new String[]{"inputs", "power"}, inputs, off);
+        addRow(content, dp(12), dp(54), half, gap, new String[]{"wifi", "bluetooth"}, wifi, bt);
+        addRow(content, dp(7), dp(54), half, gap, new String[]{"inputs", "power"}, inputs, off);
 
         volumeBar = makeBar(R.drawable.ic_volume);
         volumeBar.row.setOnClickListener(v -> {
             audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_TOGGLE_MUTE, 0);
             refreshVolume();
         });
-        addRow(content, dp(10), dp(44), inner, 0, new String[]{"volume"}, volumeBar.row);
+        addRow(content, dp(9), dp(44), inner, 0, new String[]{"volume"}, volumeBar.row);
 
         brightnessBar = makeBar(R.drawable.ic_brightness);
         brightnessBar.row.setOnClickListener(v -> onBrightnessCenter());
@@ -285,7 +286,7 @@ final class SettingsTray {
         sub[0].setText("Style, slideshow and screensaver");
         appearanceRow = rows.size();
         display.setOnClickListener(v -> showPage(true, 0, 0));
-        addRow(content, dp(12), dp(54), inner, 0, new String[]{"appearance"}, display);
+        addRow(content, dp(10), dp(54), inner, 0, new String[]{"appearance"}, display);
 
         View receive = cell(R.drawable.ic_receive, "Receive Files (LocalSend)", null, true);
         receive.setOnClickListener(v -> {
@@ -293,7 +294,7 @@ final class SettingsTray {
             close();
             host.openReceiveFiles();
         });
-        addRow(content, dp(8), dp(48), inner, 0, new String[]{"receive"}, receive);
+        addRow(content, dp(7), dp(48), inner, 0, new String[]{"receive"}, receive);
 
         View watchdog = cell(R.drawable.ic_settings, "Keep Rox as Home", sub, false);
         watchdogRow = watchdog;
@@ -301,7 +302,7 @@ final class SettingsTray {
         watchdogSub.setText("Checking…");
         watchdog.setContentDescription("Keep Rox as Home, checking status");
         watchdog.setOnClickListener(v -> toggleWatchdog());
-        addRow(content, dp(8), dp(56), inner, 0, new String[]{"watchdog"}, watchdog);
+        addRow(content, dp(7), dp(56), inner, 0, new String[]{"watchdog"}, watchdog);
 
         View next = cell(R.drawable.ic_image, "Next photo", null, false);
         next.setOnClickListener(v -> host.nextWallpaper());
@@ -314,7 +315,7 @@ final class SettingsTray {
             timerSub.setText(timerLabel(seconds));
             host.wallpaperTimerChanged();
         });
-        addRow(content, dp(8), dp(50), half, gap, new String[]{"next_photo", "timer"}, next, timer);
+        addRow(content, dp(28), dp(50), half, gap, new String[]{"next_photo", "timer"}, next, timer);
 
         View history = cell(R.drawable.ic_delete, "Clear watch history", sub, false);
         historySub = sub[0];
@@ -615,13 +616,15 @@ final class SettingsTray {
         open = true;
         openGeneration++;
         cancelWatchdogRefresh();
-        BrightnessEngine.get(c).setTrayOpen(true);
+        BrightnessEngine engine = BrightnessEngine.get(c);
+        engine.setTrayOpen(true);
         scrim.animate().cancel();
         panel.animate().cancel();
-        updateScrimForDim(BrightnessEngine.get(c).snapshot());
+        updateScrimForDim(engine.snapshot());
         scrim.setVisibility(View.VISIBLE);
         panel.setVisibility(View.VISIBLE);
         showPage(position >= APPEARANCE_PAGE, (position % APPEARANCE_PAGE) / 2, position % 2, targetKey);
+        engine.addListener(brightnessListener);
         scrim.setAlpha(animate ? 0f : 1f);
         panel.setTranslationX(animate ? panelW + margin : 0);
         panel.setAlpha(animate ? 0.6f : 1f);
@@ -759,10 +762,25 @@ final class SettingsTray {
         applyBrightnessSnapshot(BrightnessEngine.get(c).snapshot());
     }
 
+    static int scrimAlphaFor(BrightnessPolicy.Snapshot snap) {
+        int activeDim = (snap == null || snap.scope == BrightnessPolicy.Scope.OFF
+                || snap.scope == BrightnessPolicy.Scope.DEFERRED) ? 0 : snap.dimAlpha;
+        return BrightnessPolicy.trayScrimAlpha(activeDim);
+    }
+
+    static boolean needsBrightnessClear(BrightnessPolicy.Snapshot snap, boolean hwOwned) {
+        if (snap == null) return hwOwned;
+        return snap.percent < 100
+                || hwOwned
+                || snap.hardware == BrightnessPolicy.Hardware.WRITTEN
+                || snap.hardware == BrightnessPolicy.Hardware.PENDING
+                || snap.hardware == BrightnessPolicy.Hardware.UNCERTAIN;
+    }
+
     private void updateScrimForDim(BrightnessPolicy.Snapshot snap) {
         if (scrim == null) return;
-        boolean dimmed = snap != null && snap.dimAlpha > 0;
-        scrim.setBackgroundColor(dimmed ? 0x00000000 : 0x57000000);
+        int alpha = scrimAlphaFor(snap);
+        scrim.setBackgroundColor((alpha & 0xFF) << 24);
     }
 
     private void stepBrightness(int delta) {
@@ -775,10 +793,7 @@ final class SettingsTray {
     private void onBrightnessCenter() {
         BrightnessEngine engine = BrightnessEngine.get(c);
         BrightnessPolicy.Snapshot snap = engine.snapshot();
-        boolean needsClear = snap.percent < 100
-                || snap.hardware == BrightnessPolicy.Hardware.PENDING
-                || snap.hardware == BrightnessPolicy.Hardware.UNCERTAIN;
-        if (needsClear) {
+        if (needsBrightnessClear(snap, engine.hasHardwareOwnership())) {
             BrightnessPolicy.Result res = engine.reset(false);
             if (res.snapshot != null) applyBrightnessSnapshot(res.snapshot);
             return;
@@ -816,6 +831,8 @@ final class SettingsTray {
                 hint = snap.scope == BrightnessPolicy.Scope.OVERLAY
                         ? "Left/Right to change · OK to reset"
                         : "Applies on Rox Home · OK to reset";
+            } else if (needsBrightnessClear(snap, engine.hasHardwareOwnership())) {
+                hint = "OK to reset";
             } else if (engine.canOfferOverlayGrant()) {
                 hint = "OK to enable dimming over apps";
             } else if (!engine.hasOverlayPermission() && engine.wasOverlayGrantAttempted()) {

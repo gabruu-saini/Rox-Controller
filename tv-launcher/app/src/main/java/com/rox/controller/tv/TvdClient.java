@@ -279,6 +279,19 @@ final class TvdClient {
         return p.reachable && p.validDaemon && p.brightnessV1;
     }
 
+    /** Non-blocking capability read for main-thread reconciliation; never touches sockets. */
+    boolean hasBrightnessV1Cached() {
+        if (!hybridActive || secret.isEmpty()) return false;
+        PingInfo p = lastPing;
+        return p.reachable && p.validDaemon && p.brightnessV1;
+    }
+
+    /** Non-blocking cache-freshness check for scheduling asynchronous background refreshes. */
+    boolean isProbeCacheFresh() {
+        long last = lastProbeAtMs;
+        return last > 0 && (System.currentTimeMillis() - last) < probeCacheMs;
+    }
+
     Result setBrightness(int valueByte) {
         if (!hasBrightnessV1()) return Result.unhandled();
         int v = BrightnessPolicy.clampByte(valueByte);
@@ -344,10 +357,20 @@ final class TvdClient {
                 return Result.uncertain();
             }
             if (resp.code == 404) return Result.unhandled();
-            return new Result(true, resp.code == 200, resp.code, resp.body);
+            boolean bodyUncertain = resp.code == 503 && isUncertainErrorBody(resp.body);
+            return new Result(true, resp.code == 200, resp.code, resp.body, bodyUncertain);
         } catch (IOException e) {
             markDown();
             return Result.uncertain();
+        }
+    }
+
+    static boolean isUncertainErrorBody(String body) {
+        if (body == null || body.isEmpty()) return false;
+        try {
+            return "uncertain".equals(new JSONObject(body).optString("error", ""));
+        } catch (Exception ignored) {
+            return false;
         }
     }
 

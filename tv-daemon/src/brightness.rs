@@ -425,14 +425,22 @@ fn apply_set<R: CmdRunner>(
     ) {
         // Attempt bounded rollback of owned mode when clean failure and safe original level.
         if matches!(e, WriteErr::Denied | WriteErr::Failed) && !state.owned && orig_mode == 1 && orig_level >= 128 {
-            let _ = run_write(
+            match run_write(
                 runner,
                 SETTINGS_BIN,
                 &["put", "system", "screen_brightness_mode", "1"],
                 deadline,
-            );
-            state.orig_mode = None;
-            state.orig_level = None;
+            ) {
+                Ok(()) => {
+                    state.orig_mode = None;
+                    state.orig_level = None;
+                }
+                Err(_) => {
+                    // Retain original-mode ownership metadata when rollback cannot be verified.
+                    state.uncertain = true;
+                    return err(503, "uncertain");
+                }
+            }
         } else {
             state.uncertain = true;
         }
@@ -753,6 +761,36 @@ mod tests {
         assert!(body.contains("write_failed"));
         assert_eq!(runner.calls().len(), 5);
         assert_eq!(runner.calls()[4].1, vec!["put", "system", "screen_brightness_mode", "1"]);
+    }
+
+    #[test]
+    fn set_preserves_ownership_and_returns_503_when_rollback_fails() {
+        for rollback_reply in [
+            ScriptedRunner::fail(1, "rollback boom"),
+            ScriptedRunner::fail(255, "Permission denial"),
+            Err(CmdError::Timeout),
+        ] {
+            let ctrl = Controller::new();
+            let runner = ScriptedRunner::new(vec![
+                ScriptedRunner::ok("1\n"),
+                ScriptedRunner::ok("180\n"),
+                ScriptedRunner::ok(""),
+                ScriptedRunner::fail(1, "level write boom"),
+                rollback_reply,
+            ]);
+            let (code, body) = ctrl.apply(BrightnessCmd::Set(128), &runner);
+            assert_eq!(code, 503);
+            assert!(body.contains("uncertain"));
+            assert_eq!(runner.calls().len(), 5);
+            let st = ctrl.inner.lock().unwrap();
+            assert_eq!(st.orig_mode, Some(1));
+            assert_eq!(st.orig_level, Some(180));
+            assert!(st.uncertain);
+            drop(st);
+            let (rcode, rbody) = ctrl.apply(BrightnessCmd::Reset, &runner);
+            assert_eq!(rcode, 503);
+            assert!(rbody.contains("uncertain"));
+        }
     }
 
     #[test]

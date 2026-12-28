@@ -262,6 +262,8 @@ public final class MainActivity extends Activity {
     private SplitPillRow splitPillRow;
     private int splitPillSide = SplitPillState.SIDE_VOLUME;
     private String splitPillPeer = "";
+    private String pairRecordId = "";
+    private String pairRecordBinding = "";
     private BrightnessControl brightnessControl;
     private final BrightnessControl.Observer brightnessObserver = new BrightnessControl.Observer() {
         @Override public void onState(int percent, boolean known, String scope, String hardware, boolean sending) {
@@ -464,12 +466,12 @@ public final class MainActivity extends Activity {
                     }
                 });
         if (savedInstanceState != null) {
-            String savedPeer = savedInstanceState.getString("split_pill_peer", "");
-            String curPeer = api.getHost() + "|" + api.getToken();
-            if (!savedPeer.isEmpty() && savedPeer.equals(curPeer)) {
-                splitPillSide = savedInstanceState.getInt("split_pill_side", SplitPillState.SIDE_VOLUME);
-                splitPillPeer = savedPeer;
-            }
+            String savedPeerId = savedInstanceState.getString("split_pill_peer_id", "");
+            String curPeerId = currentPairRecordId();
+            splitPillSide = SplitPillState.restoreSide(savedPeerId, curPeerId,
+                    savedInstanceState.getInt("split_pill_side", SplitPillState.SIDE_VOLUME));
+            splitPillPeer = (splitPillSide == SplitPillState.SIDE_VOLUME && !savedPeerId.equals(curPeerId))
+                    ? "" : savedPeerId;
         }
         tvDisplay = new TvDisplayControls(this, api);
         diagnostics = new PhoneDiagnostics(this, prefs, api, netPool,
@@ -565,10 +567,40 @@ public final class MainActivity extends Activity {
         super.onSaveInstanceState(outState);
         if (splitPillRow != null) {
             splitPillSide = splitPillRow.selectedSide();
-            splitPillPeer = api.getHost() + "|" + api.getToken();
+            splitPillPeer = currentPairRecordId();
         }
         outState.putInt("split_pill_side", splitPillSide);
-        outState.putString("split_pill_peer", splitPillPeer);
+        outState.putString("split_pill_peer_id", splitPillPeer);
+    }
+
+    private String currentPairRecordId() {
+        String tok = api.getToken();
+        if (tok == null || tok.isEmpty()) return "";
+        String binding = api.getHost() + "|" + tok;
+        if (binding.equals(pairRecordBinding) && !pairRecordId.isEmpty()) {
+            return pairRecordId;
+        }
+        String saved = prefs.getString("pair_record_id", "");
+        if (saved.isEmpty()) {
+            saved = SplitPillState.newOpaquePeerId();
+            prefs.edit().putString("pair_record_id", saved).apply();
+        }
+        pairRecordBinding = binding;
+        pairRecordId = saved;
+        return saved;
+    }
+
+    private void rotatePairRecordId() {
+        String tok = api.getToken();
+        String fresh = (tok == null || tok.isEmpty()) ? "" : SplitPillState.newOpaquePeerId();
+        pairRecordId = fresh;
+        pairRecordBinding = (tok == null || tok.isEmpty()) ? "" : (api.getHost() + "|" + tok);
+        splitPillSide = SplitPillState.SIDE_VOLUME;
+        splitPillPeer = fresh;
+        SharedPreferences.Editor ed = prefs.edit();
+        if (fresh.isEmpty()) ed.remove("pair_record_id");
+        else ed.putString("pair_record_id", fresh);
+        ed.apply();
     }
 
     @Override
@@ -1282,10 +1314,9 @@ public final class MainActivity extends Activity {
         root.addView(navRow, navRowLp);
 
         // Morphing M3/Glass Split Pill: TV Volume (left) <-> TV Brightness (right), fixed 56 dp height
-        String curPeer = api.getHost() + "|" + api.getToken();
-        int initialSide = (!splitPillPeer.isEmpty() && splitPillPeer.equals(curPeer))
-                ? splitPillSide : SplitPillState.SIDE_VOLUME;
-        splitPillPeer = curPeer;
+        String curPeerId = currentPairRecordId();
+        int initialSide = SplitPillState.restoreSide(splitPillPeer, curPeerId, splitPillSide);
+        splitPillPeer = curPeerId;
         if (splitPillRow != null && brightnessControl != null) {
             brightnessControl.removeObserver(brightnessObserver);
         }
@@ -2813,6 +2844,7 @@ public final class MainActivity extends Activity {
                         pairBtn.setAlpha(1f);
                         pairWaitText.setVisibility(View.GONE);
                         api.setToken(tok);
+                        rotatePairRecordId();
                         SecureKeyStore.putSecret(prefs, "token", tok);
                         safeFastExec(api::warmFast);
                         UiKit.haptic(this, hapticsEnabled, true);
@@ -2846,6 +2878,9 @@ public final class MainActivity extends Activity {
         if (brightnessControl != null) brightnessControl.clearPeer();
         splitPillSide = SplitPillState.SIDE_VOLUME;
         splitPillPeer = "";
+        pairRecordId = "";
+        pairRecordBinding = "";
+        prefs.edit().remove("pair_record_id").apply();
         imeActive = false;
         imeDismissed = false;
         imeFalseStreak = 0;
@@ -4320,7 +4355,7 @@ public final class MainActivity extends Activity {
             volSeek.setProgress(cur);
             volValText.setText(muted ? "0" : String.valueOf(cur));
         }
-        volMuteIcon.setIconAndTint(muted ? UiKit.IconView.MUTE : UiKit.IconView.VOLUP,
+        volMuteIcon.setIconAndTint(muted ? UiKit.IconView.MUTE : UiKit.IconView.SPEAKER,
                 muted ? colors.error : colors.onSurface);
         volMuteBtn.setBackground(splitPillRow != null
                 ? splitPillRow.volumeMuteBackground(muted ? colors.errorContainer : colors.surfaceHigh)
@@ -5276,6 +5311,7 @@ public final class MainActivity extends Activity {
                     String tok = res.json.optString("token");
                     main.post(() -> {
                         api.setToken(tok);
+                        rotatePairRecordId();
                         SecureKeyStore.putSecret(prefs, "token", tok);
                         prefs.edit()
                                 .putString("tv_ip", pair.host)

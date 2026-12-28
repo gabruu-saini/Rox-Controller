@@ -32,6 +32,13 @@ public class RemotePillSourceTest {
         assertTrue(main.contains("brightnessControl"));
         assertTrue(main.contains("SplitPillState.HEIGHT_DP"));
         assertFalse("Phone must never call internal tvd routes", main.contains("/internal/"));
+        assertFalse("Saved state must never store split_pill_peer host/token",
+                main.contains("\"split_pill_peer\""));
+        assertTrue(main.contains("\"split_pill_peer_id\""));
+        assertFalse("Split pill display icon must use plain SPEAKER",
+                main.contains("muted ? UiKit.IconView.MUTE : UiKit.IconView.VOLUP"));
+        assertTrue(pill.contains("UiKit.IconView.SPEAKER"));
+        assertTrue(pill.contains("widthScratch"));
 
         String api = read("TvApi.java");
         assertTrue(api.contains("/api/brightness"));
@@ -48,5 +55,6 @@ public class RemotePillSourceTest {
 
         String uikit = read("UiKit.java");
         assertTrue(uikit.contains("static final String SUN = \"sun\";"));
+        assertTrue(uikit.contains("static final String SPEAKER = \"speaker\";"));
     }
 }

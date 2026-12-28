@@ -138,6 +138,33 @@ final class PhoneServer {
         settingsCtrl = new TvSettingsController(new AndroidTvSettingsStore(this.c, audio, keys, tvd), brightness);
     }
 
+    static final class LifecycleGate {
+        private boolean stopped;
+        private int generation;
+
+        synchronized int startGen() {
+            return generation;
+        }
+
+        synchronized boolean isStopped() {
+            return stopped;
+        }
+
+        synchronized boolean runIfActive(int expectedGen, Runnable bindAction) {
+            if (stopped || generation != expectedGen) return false;
+            bindAction.run();
+            return true;
+        }
+
+        synchronized void stop(Runnable clearAction) {
+            stopped = true;
+            generation++;
+            if (clearAction != null) clearAction.run();
+        }
+    }
+
+    private final LifecycleGate lifecycleGate = new LifecycleGate();
+
     void start() {
         Thread t = new Thread(this::bootAndServe, "phone-server");
         t.setDaemon(true);
@@ -145,9 +172,12 @@ final class PhoneServer {
     }
 
     void stop() {
-        stopped = true;
-        tvd.setHybridActive(false);
-        brightness.clearServer(tvd);
+        lifecycleGate.stop(() -> {
+            stopped = true;
+            tvdActive = false;
+            tvd.setHybridActive(false);
+            brightness.clearServer(tvd);
+        });
         HomeWatchdog.clearShared(watchdog);
         if (TvdClient.shared() == tvd) TvdClient.setShared(null);
         if (overlay != null) overlay.clear();
@@ -164,14 +194,23 @@ final class PhoneServer {
         pool.shutdownNow();
     }
 
+    private boolean bindServerIfActive(int startGen, boolean hybrid) {
+        return lifecycleGate.runIfActive(startGen, () -> {
+            tvdActive = hybrid;
+            tvd.setHybridActive(hybrid);
+            brightness.bindServer(tvd, hybrid);
+        });
+    }
+
     private void bootAndServe() {
+        final int startGen = lifecycleGate.startGen();
+        if (lifecycleGate.isStopped()) return;
         // Hybrid mode: if the lightweight Rust tvd daemon is present (or already running on :8080),
         // serve app-only routes on loopback 127.0.0.1:8081 behind tvd. Otherwise serve pure Java on :8080.
         int ping = pingTvdStatus();
+        if (lifecycleGate.isStopped()) return;
         if (ping == 200) {
-            tvdActive = true;
-            tvd.setHybridActive(true);
-            brightness.bindServer(tvd, true);
+            if (!bindServerIfActive(startGen, true)) return;
             acceptLoop(true, BACKEND_PORT);
             return;
         }
@@ -179,12 +218,18 @@ final class PhoneServer {
             if (ping == 403) {
                 keys.exec("pkill -x tvd 2>/dev/null || true");
                 Thread.sleep(200);
+                if (lifecycleGate.isStopped()) return;
             }
             String hasTvd = keys.exec("test -x /data/local/tmp/tvd && echo OK || echo NO");
+            if (lifecycleGate.isStopped()) return;
             if (hasTvd != null && hasTvd.contains("OK")) {
                 ServerSocket ss = new ServerSocket();
                 ss.setReuseAddress(true);
                 ss.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), BACKEND_PORT));
+                if (lifecycleGate.isStopped()) {
+                    try { ss.close(); } catch (Exception ignored) {}
+                    return;
+                }
                 server = ss;
                 tvdActive = true;
 
@@ -193,18 +238,21 @@ final class PhoneServer {
                         + "--listen 0.0.0.0:" + PORT + " --backend 127.0.0.1:" + BACKEND_PORT
                         + " </dev/null >/data/local/tmp/tvd.log 2>&1 &");
                 boolean up = false;
-                for (int i = 0; i < 10; i++) {
+                for (int i = 0; i < 10 && !lifecycleGate.isStopped(); i++) {
                     Thread.sleep(250);
+                    if (lifecycleGate.isStopped()) break;
                     if (pingTvdStatus() == 200) {
                         up = true;
                         break;
                     }
                 }
-                if (up) {
-                    tvd.setHybridActive(true);
-                    brightness.bindServer(tvd, true);
+                if (up && bindServerIfActive(startGen, true)) {
                     notifyTvdReload();
                     serveLoop(ss);
+                    return;
+                }
+                if (lifecycleGate.isStopped()) {
+                    try { ss.close(); } catch (Exception ignored) {}
                     return;
                 }
                 tvdActive = false;
@@ -212,12 +260,11 @@ final class PhoneServer {
                 try { ss.close(); } catch (Exception ignored) {}
             }
         } catch (Exception ignored) {
+            if (lifecycleGate.isStopped()) return;
             tvdActive = false;
             tvd.setHybridActive(false);
         }
-        tvdActive = false;
-        tvd.setHybridActive(false);
-        brightness.bindServer(tvd, false);
+        if (!bindServerIfActive(startGen, false)) return;
         acceptLoop(false, PORT);
     }
 
@@ -1936,7 +1983,7 @@ final class PhoneServer {
             return;
         }
         if ("/api/settings/display".equals(r.path)
-                && (BrightnessPolicy.rawMentionsBrightness(r.body) || r.query.containsKey("brightness"))) {
+                && (BrightnessPolicy.mentionsBrightnessKey(r.body) || r.query.containsKey("brightness"))) {
             if (tvdActive && !fromTvd) {
                 json(out, 403, err("forbidden"), false);
                 return;

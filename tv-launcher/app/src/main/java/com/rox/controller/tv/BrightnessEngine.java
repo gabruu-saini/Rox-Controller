@@ -5,6 +5,7 @@ import android.content.SharedPreferences;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.util.Log;
 import android.widget.FrameLayout;
 
 import org.json.JSONObject;
@@ -25,6 +26,7 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
     static final long COALESCE_MS = 180L;
     static final long MAIN_WAIT_MS = 500L;
     static final long LOCAL_RESET_PRIORITY_MS = 5_000L;
+    static final long HW_PROBE_CACHE_MS = 10_000L;
 
     enum Blocker { STATUS, PAIRING }
 
@@ -53,7 +55,10 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
     }
 
     interface HardwarePort {
-        boolean isCapable();
+        /** Non-blocking cached capability check safe on the main thread (no TCP/IO). */
+        boolean isCapableCached();
+        /** Blocking capability probe invoked strictly on the background worker executor. */
+        boolean probeCapable();
         TvdClient.Result setValue(int valueByte);
         TvdClient.Result reset();
         TvdClient.Result grantOverlay();
@@ -81,6 +86,13 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
         private final HardwarePort hw;
         private final SurfaceSink sink;
         private final CopyOnWriteArraySet<Listener> listeners = new CopyOnWriteArraySet<>();
+        private final String bootEpoch;
+        private final Object prefsLock = new Object();
+        private boolean diskHwPending;
+        private long hwWriteSeq;
+        private int latestPrefPercent = 100;
+        private boolean latestPrefAttempted;
+        private boolean latestPrefGranted;
 
         // Main-thread state
         private int percent = 100;
@@ -90,6 +102,9 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
         private boolean readinessKnown;
         private boolean hybridReady;
         private boolean serviceBound;
+        private boolean hwCapable;
+        private boolean hwProbeInFlight;
+        private long lastHwProbeMs = -HW_PROBE_CACHE_MS;
         private boolean trayOpen;
         private boolean statusBlocked;
         private boolean pairingBlocked;
@@ -117,13 +132,21 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
 
         Coordinator(Clock clock, Prefs prefs, MainExecutor main, Worker worker,
                     HardwarePort hw, SurfaceSink sink) {
+            this(clock, prefs, main, worker, hw, sink,
+                    java.util.UUID.randomUUID().toString().replace("-", "").substring(0, 12));
+        }
+
+        Coordinator(Clock clock, Prefs prefs, MainExecutor main, Worker worker,
+                    HardwarePort hw, SurfaceSink sink, String bootEpoch) {
             this.clock = clock;
             this.prefs = prefs;
             this.main = main;
             this.worker = worker;
             this.hw = hw;
             this.sink = sink;
-            this.cachedSnapshot = BrightnessPolicy.Snapshot.clear(hwStatus, revision);
+            this.bootEpoch = (bootEpoch == null || bootEpoch.isEmpty()) ? "0" : bootEpoch;
+            this.cachedSnapshot = new BrightnessPolicy.Snapshot(
+                    100, BrightnessPolicy.Scope.OFF, hwStatus, null, revision, 0, this.bootEpoch);
         }
 
         void start() {
@@ -132,6 +155,9 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
                 boolean savedHw = prefs.loadHwPending();
                 boolean savedAttempt = prefs.loadGrantAttempted();
                 boolean savedGranted = prefs.loadEverGranted();
+                synchronized (prefsLock) {
+                    diskHwPending = savedHw;
+                }
                 main.post(() -> {
                     if (initLoaded) return;
                     initLoaded = true;
@@ -143,6 +169,7 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
                         if (savedHw) {
                             hwStatus = BrightnessPolicy.Hardware.UNCERTAIN;
                         }
+                        updateLatestPrefsLocked(percent, grantAttempted, everGranted);
                         if (readinessKnown) {
                             reconcileOnMain(false);
                         } else {
@@ -172,7 +199,11 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
                 readinessKnown = true;
                 hybridReady = hybrid;
                 serviceEpoch++;
+                hwCapable = false;
+                hwProbeInFlight = false;
+                lastHwProbeMs = -HW_PROBE_CACHE_MS;
                 if (sink.canOverlay()) everGranted = true;
+                if (hybrid) requestHwProbeIfStale(true);
                 refreshHwIdleStatus();
                 reconcileOnMain(false);
             });
@@ -184,6 +215,9 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
                 serverToken = null;
                 serviceBound = false;
                 hybridReady = false;
+                hwCapable = false;
+                hwProbeInFlight = false;
+                lastHwProbeMs = -HW_PROBE_CACHE_MS;
                 serviceEpoch++;
                 cancelScheduledHw();
                 queuedHwValue = null;
@@ -202,6 +236,9 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
                 serverToken = null;
                 serviceBound = false;
                 hybridReady = false;
+                hwCapable = false;
+                hwProbeInFlight = false;
+                lastHwProbeMs = -HW_PROBE_CACHE_MS;
                 serviceEpoch++;
                 commandGen++;
                 cancelScheduledHw();
@@ -227,6 +264,7 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
             runOnMainNow(() -> {
                 if (trayOpen == open) return;
                 trayOpen = open;
+                if (open) requestHwProbeIfStale(false);
                 reconcileOnMain(false);
             });
         }
@@ -260,8 +298,15 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
 
         boolean canOfferOverlayGrant() {
             BrightnessPolicy.Snapshot s = cachedSnapshot;
-            return s.percent == 100 && serviceBound && hybridReady && hw.isCapable()
+            return s.percent == 100 && !hasHardwareOwnership() && isHwEligibleCached()
                     && !sink.canOverlay() && !everGranted && !grantAttempted && !grantInFlight;
+        }
+
+        boolean hasHardwareOwnership() {
+            return hwMayBeAdjusted
+                    || hwStatus == BrightnessPolicy.Hardware.WRITTEN
+                    || hwStatus == BrightnessPolicy.Hardware.PENDING
+                    || hwStatus == BrightnessPolicy.Hardware.UNCERTAIN;
         }
 
         boolean hasOverlayPermission() {
@@ -278,7 +323,10 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
 
         void requestOverlayGrant() {
             runOnMainNow(() -> {
-                if (!serviceBound || !hybridReady || !hw.isCapable()) return;
+                if (!isHwEligibleCached()) {
+                    requestHwProbeIfStale(false);
+                    return;
+                }
                 if (sink.canOverlay()) {
                     everGranted = true;
                     persistAsync(percent, hwMayBeAdjusted, grantAttempted, true);
@@ -289,7 +337,6 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
                 grantAttempted = true;
                 grantInFlight = true;
                 long epoch = serviceEpoch;
-                boolean saved = false;
                 persistAsync(percent, hwMayBeAdjusted, true, everGranted);
                 publishOnMain();
                 worker.execute(() -> {
@@ -306,7 +353,6 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
                         }
                     });
                 });
-                if (saved) publishOnMain();
             });
         }
 
@@ -346,11 +392,13 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
             commandGen++;
             long gen = commandGen;
             long epoch = serviceEpoch;
-            boolean eligible = hybridReady && serviceBound && hw.isCapable();
+            updateLatestPrefsLocked(percent, grantAttempted, everGranted);
+            requestHwProbeIfStale(false);
+            boolean eligible = isHwEligibleCached();
             boolean useHybrid = useHybridProfile(eligible);
             if (p == 100) {
                 systemValue = null;
-                if (eligible || hwMayBeAdjusted) {
+                if (eligible || hasHardwareOwnership()) {
                     hwStatus = BrightnessPolicy.Hardware.PENDING;
                     scheduleHwWrite(255, epoch, gen);
                 } else {
@@ -383,15 +431,14 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
             commandGen++;
             long gen = commandGen;
             long epoch = serviceEpoch;
+            updateLatestPrefsLocked(100, grantAttempted, everGranted);
             cancelScheduledHw();
             queuedHwValue = null;
             systemValue = null;
             sink.clearAll();
-            boolean needRelease = hwMayBeAdjusted
-                    || hwStatus == BrightnessPolicy.Hardware.WRITTEN
-                    || hwStatus == BrightnessPolicy.Hardware.PENDING
-                    || hwStatus == BrightnessPolicy.Hardware.UNCERTAIN;
-            if (needRelease && serviceBound && hybridReady && hw.isCapable()) {
+            boolean needRelease = hasHardwareOwnership();
+            requestHwProbeIfStale(false);
+            if (needRelease && isHwEligibleCached()) {
                 hwStatus = BrightnessPolicy.Hardware.PENDING;
                 scheduleHwReset(epoch, gen);
             } else if (!needRelease) {
@@ -402,6 +449,38 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
             reconcileOnMain(true);
             persistAsync(100, hwMayBeAdjusted, grantAttempted, everGranted);
             return BrightnessPolicy.Result.ok(cachedSnapshot);
+        }
+
+        private boolean isHwEligibleCached() {
+            return serviceBound && hybridReady && hwCapable && hw.isCapableCached();
+        }
+
+        private void requestHwProbeIfStale(boolean force) {
+            if (!serviceBound || !hybridReady || hwProbeInFlight) return;
+            long now = clock.nowMs();
+            if (!force && lastHwProbeMs >= 0 && (now - lastHwProbeMs) < HW_PROBE_CACHE_MS) {
+                return;
+            }
+            hwProbeInFlight = true;
+            final long epoch = serviceEpoch;
+            worker.execute(() -> {
+                boolean cap = hw.probeCapable();
+                main.post(() -> {
+                    if (epoch != serviceEpoch) return;
+                    hwProbeInFlight = false;
+                    hwCapable = cap;
+                    lastHwProbeMs = clock.nowMs();
+                    refreshHwIdleStatus();
+                    if (cap && userActed && percent < 100 && !hwMayBeAdjusted
+                            && !hwOpInFlight && queuedHwValue == null && scheduledHw == null
+                            && hwStatus != BrightnessPolicy.Hardware.DENIED
+                            && hwStatus != BrightnessPolicy.Hardware.FAILED) {
+                        hwStatus = BrightnessPolicy.Hardware.PENDING;
+                        scheduleHwWrite(BrightnessPolicy.percentToByte(percent), epoch, commandGen);
+                    }
+                    reconcileOnMain(false);
+                });
+            });
         }
 
         private boolean useHybridProfile(boolean hwEligible) {
@@ -416,7 +495,7 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
                 if (hwStatus != BrightnessPolicy.Hardware.WRITTEN && hwStatus != BrightnessPolicy.Hardware.PENDING) {
                     hwStatus = BrightnessPolicy.Hardware.UNCERTAIN;
                 }
-            } else if (serviceBound && hybridReady && hw.isCapable()) {
+            } else if (isHwEligibleCached()) {
                 if (hwStatus != BrightnessPolicy.Hardware.DENIED && hwStatus != BrightnessPolicy.Hardware.FAILED) {
                     hwStatus = BrightnessPolicy.Hardware.IDLE;
                 }
@@ -426,7 +505,8 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
         }
 
         private void reconcileOnMain(boolean forceBump) {
-            boolean eligible = hybridReady && serviceBound && hw.isCapable();
+            requestHwProbeIfStale(false);
+            boolean eligible = isHwEligibleCached();
             boolean useHybrid = useHybridProfile(eligible);
             int v = BrightnessPolicy.percentToByte(percent);
             int targetAlpha = percent == 100 ? 0
@@ -482,16 +562,46 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
 
         private void publishOnMain() {
             BrightnessPolicy.Snapshot snap = new BrightnessPolicy.Snapshot(
-                    percent, scope, hwStatus, systemValue, revision, dimAlpha);
+                    percent, scope, hwStatus, systemValue, revision, dimAlpha, bootEpoch);
             cachedSnapshot = snap;
             for (Listener l : listeners) {
                 try { l.onSnapshot(snap); } catch (Throwable ignored) {}
             }
         }
 
+        private void updateLatestPrefsLocked(int p, boolean attempted, boolean granted) {
+            synchronized (prefsLock) {
+                latestPrefPercent = p;
+                latestPrefAttempted = attempted;
+                latestPrefGranted = granted;
+            }
+        }
+
         private void persistAsync(int p, boolean hwPending, boolean attempted, boolean granted) {
+            updateLatestPrefsLocked(p, attempted, granted);
             worker.execute(() -> {
-                boolean ok = prefs.save(p, hwPending, attempted, granted);
+                boolean ok;
+                synchronized (prefsLock) {
+                    // Never let a stale false overwrite a durable pending hardware marker.
+                    boolean effectiveHw = hwPending || diskHwPending;
+                    ok = prefs.save(latestPrefPercent, effectiveHw, latestPrefAttempted, latestPrefGranted);
+                    if (ok) diskHwPending = effectiveHw;
+                }
+                if (!ok) {
+                    main.post(() -> storageFailed = true);
+                }
+            });
+        }
+
+        private void persistClearHwAsync(long expectedWriteSeq) {
+            worker.execute(() -> {
+                boolean ok = true;
+                synchronized (prefsLock) {
+                    if (hwWriteSeq == expectedWriteSeq) {
+                        ok = prefs.save(latestPrefPercent, false, latestPrefAttempted, latestPrefGranted);
+                        if (ok) diskHwPending = false;
+                    }
+                }
                 if (!ok) {
                     main.post(() -> storageFailed = true);
                 }
@@ -528,7 +638,7 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
 
         private void pumpHwOnMain() {
             if (hwOpInFlight) return;
-            if (!serviceBound || !hybridReady || !hw.isCapable()) {
+            if (!isHwEligibleCached()) {
                 queuedHwValue = null;
                 queuedHwReset = false;
                 return;
@@ -539,6 +649,10 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
                 queuedHwReset = false;
                 hwOpInFlight = true;
                 worker.execute(() -> {
+                    final long resetSeq;
+                    synchronized (prefsLock) {
+                        resetSeq = hwWriteSeq;
+                    }
                     TvdClient.Result res = hw.reset();
                     main.post(() -> {
                         hwOpInFlight = false;
@@ -546,12 +660,13 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
                             if (res != null && res.ok) {
                                 hwMayBeAdjusted = false;
                                 systemValue = null;
-                                hwStatus = hw.isCapable() ? BrightnessPolicy.Hardware.IDLE
+                                hwStatus = isHwEligibleCached() ? BrightnessPolicy.Hardware.IDLE
                                         : BrightnessPolicy.Hardware.UNAVAILABLE;
-                                persistAsync(percent, false, grantAttempted, everGranted);
-                            } else if (res != null && res.code == 403) {
+                                persistClearHwAsync(resetSeq);
+                            } else if (res != null && res.code == 403 && !hwMayBeAdjusted) {
                                 hwStatus = BrightnessPolicy.Hardware.DENIED;
                             } else {
+                                hwMayBeAdjusted = true;
                                 hwStatus = BrightnessPolicy.Hardware.UNCERTAIN;
                             }
                             reconcileOnMain(true);
@@ -572,11 +687,23 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
                         && systemValue != null && systemValue == targetH) {
                     return;
                 }
+                final boolean needMark = !hwMayBeAdjusted;
                 hwOpInFlight = true;
                 worker.execute(() -> {
                     // Persist pending hardware marker BEFORE first system write. Do not write if save fails.
-                    if (!hwMayBeAdjusted) {
-                        boolean marked = prefs.save(percent, true, grantAttempted, everGranted);
+                    if (needMark) {
+                        boolean marked;
+                        synchronized (prefsLock) {
+                            if (diskHwPending) {
+                                marked = true;
+                            } else {
+                                marked = prefs.save(latestPrefPercent, true, latestPrefAttempted, latestPrefGranted);
+                                if (marked) {
+                                    diskHwPending = true;
+                                    hwWriteSeq++;
+                                }
+                            }
+                        }
                         if (!marked) {
                             main.post(() -> {
                                 hwOpInFlight = false;
@@ -597,6 +724,8 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
                             if (queuedHwReset || queuedHwValue != null) pumpHwOnMain();
                             return;
                         }
+                        boolean uncertainRes = res != null && (res.uncertain
+                                || (res.code == 503 && TvdClient.isUncertainErrorBody(res.body)));
                         if (res != null && res.ok) {
                             hwMayBeAdjusted = true;
                             if (gen == commandGen) {
@@ -609,10 +738,15 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
                                     systemValue = null;
                                 }
                             }
+                        } else if (uncertainRes) {
+                            hwMayBeAdjusted = true;
+                            if (gen == commandGen) {
+                                systemValue = null;
+                                hwStatus = BrightnessPolicy.Hardware.UNCERTAIN;
+                            }
                         } else if (gen == commandGen) {
                             systemValue = null;
-                            if (res != null && res.uncertain) {
-                                hwMayBeAdjusted = true;
+                            if (hwMayBeAdjusted) {
                                 hwStatus = BrightnessPolicy.Hardware.UNCERTAIN;
                             } else if (res != null && res.code == 403) {
                                 hwStatus = BrightnessPolicy.Hardware.DENIED;
@@ -705,13 +839,18 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
             }
             @Override public boolean save(int percent, boolean hwPending, boolean attempted, boolean granted) {
                 try {
-                    return sp.edit()
+                    boolean committed = sp.edit()
                             .putInt("percent", BrightnessPolicy.clampPercent(percent))
                             .putBoolean("hardwareMayBeAdjusted", hwPending)
                             .putBoolean("overlayGrantAttempted", attempted)
                             .putBoolean("overlayEverGranted", granted)
                             .commit();
-                } catch (Throwable ignored) {
+                    if (!committed) {
+                        Log.w("BrightnessEngine", "Failed to persist brightness preferences");
+                    }
+                    return committed;
+                } catch (Throwable t) {
+                    Log.w("BrightnessEngine", "Brightness preferences write error: " + t.getClass().getSimpleName());
                     return false;
                 }
             }
@@ -761,7 +900,11 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
             }
         };
         HardwarePort hw = new HardwarePort() {
-            @Override public boolean isCapable() {
+            @Override public boolean isCapableCached() {
+                TvdClient c = tvdClient;
+                return c != null && c.hasBrightnessV1Cached();
+            }
+            @Override public boolean probeCapable() {
                 TvdClient c = tvdClient;
                 return c != null && c.hasBrightnessV1();
             }
@@ -833,6 +976,10 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
 
     void removeListener(Listener l) {
         coordinator.removeListener(l);
+    }
+
+    boolean hasHardwareOwnership() {
+        return coordinator.hasHardwareOwnership();
     }
 
     boolean canOfferOverlayGrant() {

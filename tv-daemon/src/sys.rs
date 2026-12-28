@@ -280,6 +280,11 @@ fn drain_capped<R: Read>(mut reader: R, cap: usize, truncated: Arc<AtomicBool>) 
 
 /// Runs a fixed internal command with literal argv, null stdin, concurrent stdout/stderr draining
 /// past `cap`, truncation rejection, timeout, and cooperative cancellation with guaranteed reap.
+///
+/// The monotonic deadline is captured before spawning the child and checked prior to exec; wait
+/// polling sleeps at most the remaining budget. OS process startup (`fork`/`exec`), signal
+/// delivery, reaping, and pipe drain thread teardown can still introduce slight wall-clock
+/// overshoot past the nominal 800 ms / 3,500 ms budgets.
 pub(crate) fn run_checked(
     program: &str,
     args: &[&str],
@@ -287,8 +292,25 @@ pub(crate) fn run_checked(
     cap: usize,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<CommandOutput, CmdError> {
+    let deadline = Instant::now() + timeout;
+    run_checked_until(program, args, deadline, cap, cancelled)
+}
+
+/// Deadline-aware variant of [`run_checked`] using a caller-supplied monotonic `Instant`.
+/// Checks cancellation and remaining budget before spawning the child. OS process startup and
+/// pipe teardown can still introduce slight wall-clock overshoot past the nominal budget.
+pub(crate) fn run_checked_until(
+    program: &str,
+    args: &[&str],
+    deadline: Instant,
+    cap: usize,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<CommandOutput, CmdError> {
     if cancelled() {
         return Err(CmdError::Cancelled);
+    }
+    if Instant::now() >= deadline {
+        return Err(CmdError::Timeout);
     }
     let mut child = Command::new(program)
         .args(args)
@@ -308,7 +330,6 @@ pub(crate) fn run_checked(
         std::thread::spawn(move || drain_capped(r, cap, t))
     });
 
-    let deadline = Instant::now() + timeout;
     let status = loop {
         if cancelled() {
             let _ = child.kill();
@@ -324,7 +345,18 @@ pub(crate) fn run_checked(
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {
-                if Instant::now() >= deadline {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = out_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = err_handle {
+                        let _ = h.join();
+                    }
+                    return Err(CmdError::Timeout);
+                };
+                if remaining.is_zero() {
                     let _ = child.kill();
                     let _ = child.wait();
                     if let Some(h) = out_handle {
@@ -335,7 +367,7 @@ pub(crate) fn run_checked(
                     }
                     return Err(CmdError::Timeout);
                 }
-                std::thread::sleep(Duration::from_millis(15));
+                std::thread::sleep(remaining.min(Duration::from_millis(15)));
             }
             Err(_) => {
                 let _ = child.kill();
@@ -1180,6 +1212,26 @@ mod tests {
         assert_eq!(cc, Err(CmdError::Cancelled));
         assert!(start2.elapsed() < Duration::from_secs(2));
         assert!(!flag.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn test_run_checked_expired_deadline_skips_spawn() {
+        let never = || false;
+        // Even with a nonexistent program, an expired deadline must return Timeout without spawning.
+        assert_eq!(
+            run_checked("/nonexistent/binary", &[], Duration::ZERO, 1024, &never),
+            Err(CmdError::Timeout)
+        );
+        assert_eq!(
+            run_checked_until(
+                "/nonexistent/binary",
+                &[],
+                Instant::now() - Duration::from_millis(10),
+                1024,
+                &never
+            ),
+            Err(CmdError::Timeout)
+        );
     }
 
     #[test]
