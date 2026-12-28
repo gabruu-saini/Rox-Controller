@@ -190,7 +190,7 @@ final class TvdClient {
             lastPing = info;
             lastProbeAtMs = now;
             return info;
-        } catch (IOException e) {
+        } catch (IOException | RuntimeException e) {
             PingInfo info = new PingInfo(0, false, "", false);
             lastPing = info;
             lastProbeAtMs = now;
@@ -537,7 +537,7 @@ final class TvdClient {
         }
     }
 
-    private static HttpResp readBoundedHttpResp(InputStream in, int maxBytes) throws IOException {
+    static HttpResp readBoundedHttpResp(InputStream in, int maxBytes) throws IOException {
         ByteArrayOutputStream bo = new ByteArrayOutputStream();
         byte[] buf = new byte[4096];
         int n;
@@ -555,7 +555,14 @@ final class TvdClient {
         int nl = head.indexOf("\r\n");
         String statusLine = nl < 0 ? head : head.substring(0, nl);
         String[] parts = statusLine.split(" ");
-        int code = parts.length >= 2 ? Integer.parseInt(parts[1]) : 0;
+        if (parts.length < 2) throw new IOException("malformed status line");
+        int code;
+        try {
+            code = Integer.parseInt(parts[1]);
+        } catch (NumberFormatException e) {
+            throw new IOException("malformed status code", e);
+        }
+        if (code < 100 || code > 599) throw new IOException("invalid status code");
         return new HttpResp(code, respBody);
     }
 }

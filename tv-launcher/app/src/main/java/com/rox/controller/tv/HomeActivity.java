@@ -68,6 +68,7 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
     TvTheme theme;
     private final InactivityTimer inactivity = new InactivityTimer();
     private boolean resumed;
+    private boolean recreateRequested;
     private boolean configPendingReload;
     private boolean wallpapersPendingReload;
     private boolean pendingLayoutRox;
@@ -204,27 +205,40 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
         if (configPendingReload) {
             configPendingReload = false;
             onConfigChanged(RuntimeConfig.load(this));
+            if (recreateRequested || isFinishing() || isDestroyed()) {
+                return;
+            }
         }
-        boolean wallpaperReloaded = false;
-        String pendingPhotoId = Wallpapers.consumePendingPhotoId(this);
+        boolean hasViews = wpViews[0] != null && wpViews[1] != null;
+        boolean decodeDispatched = false;
+        String pendingPhotoId = prefs.getString("pending_photo_id", null);
         if (pendingPhotoId != null) {
-            wallpapersPendingReload = false;
-            java.io.File pendingFile = Wallpapers.photo(this, pendingPhotoId);
-            if (pendingFile != null) {
-                onWallpapersChanged(pendingFile);
-                wallpaperReloaded = true;
+            if (WallpaperLifecycle.canConsumePendingPhoto(resumed, recreateRequested, isFinishing() || isDestroyed(), hasViews)) {
+                RuntimeConfig.Config latest = RuntimeConfig.load(this);
+                if (!latest.equals(activeCfg)) {
+                    onConfigChanged(latest);
+                    if (recreateRequested || isFinishing() || isDestroyed()) {
+                        return;
+                    }
+                }
+                wallpapersPendingReload = false;
+                java.io.File pendingFile = Wallpapers.photo(this, pendingPhotoId);
+                if (pendingFile != null) {
+                    decodeDispatched = applyWallpapersChanged(pendingFile);
+                } else {
+                    Wallpapers.consumePendingPhotoId(this);
+                }
             }
         } else if (wallpapersPendingReload) {
             wallpapersPendingReload = false;
-            onWallpapersChanged(null);
-            wallpaperReloaded = true;
+            decodeDispatched = applyWallpapersChanged(null);
         }
-        boolean hasViews = wpViews[0] != null && wpViews[1] != null;
+        hasViews = wpViews[0] != null && wpViews[1] != null;
         boolean isRox = isRoxSelected();
         boolean nonRoxHasDrawable = hasViews && (wpViews[0].getDrawable() != null || wpViews[1].getDrawable() != null);
         if (WallpaperSlot.shouldReloadOnResume(hasViews, !wallpapers.isEmpty(), isRox,
                 roxActiveBitmap, roxHiddenForView, roxLayoutPosted || roxRenderInFlight,
-                nonRoxHasDrawable, wallpaperReloaded)) {
+                nonRoxHasDrawable, decodeDispatched)) {
             if (isRox) {
                 scheduleRoxAfterLayout();
             } else {
@@ -279,6 +293,7 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
         boolean metricsChanged = dm.widthPixels != W || dm.heightPixels != H
                 || Math.abs(dm.density - lastDensity) > 0.01f;
         if (theme.dark != TvTheme.from(this, activeCfg).dark || metricsChanged) {
+            recreateRequested = true;
             recreate();
         }
     }
@@ -460,7 +475,10 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
         }
         activeCfg = cfg;
         if (needsRecreate) {
-            if (!isFinishing() && !isDestroyed()) recreate();
+            if (!isFinishing() && !isDestroyed()) {
+                recreateRequested = true;
+                recreate();
+            }
             return;
         }
         tray.onConfigChanged(cfg);
@@ -981,31 +999,76 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
         return android.graphics.BitmapFactory.decodeFile(((java.io.File) src).getPath(), o);
     }
 
+    /** Pure-Java wallpaper resume, pending-photo, and Rox dedup helpers testable on the host JVM. */
+    static final class WallpaperLifecycle {
+        private WallpaperLifecycle() {}
+
+        static boolean canConsumePendingPhoto(boolean resumed, boolean recreateRequested,
+                                                boolean finishingOrDestroyed, boolean hasWallpaperViews) {
+            return resumed && !recreateRequested && !finishingOrDestroyed && hasWallpaperViews;
+        }
+
+        static boolean shouldDispatchWallpaperChange(boolean hasExplicit, String wallpaperMode,
+                                                     int resolvedIndex, boolean hasAdded) {
+            if (!hasExplicit && ("stock".equals(wallpaperMode) || "rox".equals(wallpaperMode))) {
+                return false;
+            }
+            return resolvedIndex < 0 || hasAdded;
+        }
+
+        static boolean isDuplicateRoxPublished(boolean roxActive, WallpaperSlot.State slotState,
+                                                 boolean hasDrawable, Object lastKey, Object nextKey) {
+            return roxActive && slotState == WallpaperSlot.State.PUBLISHED
+                    && hasDrawable && nextKey != null && nextKey.equals(lastKey);
+        }
+
+        static boolean isDuplicateRoxInFlight(boolean renderInFlight, Object lastKey, Object nextKey) {
+            return renderInFlight && nextKey != null && nextKey.equals(lastKey);
+        }
+    }
+
     /** The phone page added, replaced, deleted or asked to show a photo: update the rotation now. */
     @Override
     public void onWallpapersChanged(java.io.File added) {
-        if (wpViews[0] == null) return;
-        // Do not consume a pending explicit selection or decode while Home is paused.
-        if (WallpaperPlaylist.shouldDeferChange(resumed)) {
+        applyWallpapersChanged(added);
+    }
+
+    private boolean applyWallpapersChanged(java.io.File added) {
+        boolean hasViews = wpViews[0] != null && wpViews[1] != null;
+        // Do not consume a pending explicit selection or decode while paused, recreating, or without views.
+        if (!WallpaperLifecycle.canConsumePendingPhoto(resumed, recreateRequested, isFinishing() || isDestroyed(), hasViews)) {
             wallpapersPendingReload = true;
-            return;
+            return false;
         }
-        String pendingId = Wallpapers.consumePendingPhotoId(this);
+        String pendingId = prefs.getString("pending_photo_id", null);
         java.io.File explicit = pendingId != null ? Wallpapers.photo(this, pendingId) : null;
+        if (pendingId != null && explicit == null) {
+            Wallpapers.consumePendingPhotoId(this);
+        }
         if (explicit != null) added = explicit;
         // Ignore passive additions while explicitly on Rox or Stock.
         if (explicit == null && ("stock".equals(activeCfg.wallpaperMode) || "rox".equals(activeCfg.wallpaperMode))) {
-            return;
+            return false;
         }
         Object current = wallpapers.isEmpty() || wpIdx < 0 ? null : wallpapers.get(Math.floorMod(wpIdx, wallpapers.size()));
         findWallpapers();
         int index = wallpapers.indexOf(added != null ? added : current);
         wpIdx = index >= 0 ? index : Math.floorMod(wpIdx, wallpapers.size());
-        if (index < 0 || added != null) {
-            if (isRoxSelected()) scheduleRoxAfterLayout();
-            else requestWallpaper(true);
+        boolean dispatched = false;
+        if (WallpaperLifecycle.shouldDispatchWallpaperChange(explicit != null, activeCfg.wallpaperMode, index, added != null)) {
+            if (isRoxSelected()) {
+                scheduleRoxAfterLayout();
+                dispatched = true;
+            } else {
+                requestWallpaper(true);
+                dispatched = true;
+            }
+            if (explicit != null && index >= 0) {
+                Wallpapers.consumePendingPhotoId(this);
+            }
         }
         scheduleWallpaper();
+        return dispatched;
     }
 
     // ---------------------------------------------------------------- follower counters
@@ -1066,8 +1129,6 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
 
     private void requestWallpaper(boolean fade) {
         if (wpViews[0] == null || wallpapers.isEmpty()) return;
-        int request = ++wallpaperRequest;
-        prefs.edit().putInt("wallpaper", wpIdx).apply();
         Object src = wallpapers.get(Math.floorMod(wpIdx, wallpapers.size()));
         boolean isRox = src == WallpaperPlaylist.Scene.ROX;
 
@@ -1081,15 +1142,17 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
             RoxStudioLayout.RenderKey key = new RoxStudioLayout.RenderKey(
                     theme.glass, theme.liquid, theme.dark, W, H,
                     hb, bandTop, side, activeCfg.showRecentlyWatched);
-            if (roxActiveBitmap && roxSlot.state() == WallpaperSlot.State.PUBLISHED
-                    && key.equals(lastRoxKey) && wpViews[0].getDrawable() != null) {
+            if (WallpaperLifecycle.isDuplicateRoxPublished(roxActiveBitmap, roxSlot.state(),
+                    wpViews[0].getDrawable() != null, lastRoxKey, key)) {
                 setRoxVisibility(zone != Zone.GRID && ambient.getVisibility() != View.VISIBLE);
                 scheduleWallpaper();
                 return;
             }
-            if (roxRenderInFlight && key.equals(lastRoxKey)) {
+            if (WallpaperLifecycle.isDuplicateRoxInFlight(roxRenderInFlight, lastRoxKey, key)) {
                 return;
             }
+            final int request = ++wallpaperRequest;
+            prefs.edit().putInt("wallpaper", wpIdx).apply();
             // Exclusive non-crossfading swap before allocating replacement.
             clearRoxSlot();
             lastRoxKey = key;
@@ -1164,6 +1227,8 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
         }
 
         // Switching away from Rox must also clear exclusively with no crossfade.
+        final int request = ++wallpaperRequest;
+        prefs.edit().putInt("wallpaper", wpIdx).apply();
         boolean wasRox = roxActiveBitmap;
         if (wasRox) {
             clearRoxSlot();

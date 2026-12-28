@@ -202,4 +202,44 @@ public class BrightnessControlTest {
         ctrl.onPauseOrTabExit();
         assertTrue(sch.pending.isEmpty());
     }
+
+    @Test public void m5RejectsDelayedSnapshotFromRetiredPriorEpochAndBoundsHistory() throws Exception {
+        long[] now = {1000L};
+        FakeScheduler sch = new FakeScheduler();
+        FakeTransport tr = new FakeTransport();
+        BrightnessControl ctrl = new BrightnessControl(() -> now[0], sch, tr);
+
+        // Epoch A (rev 10, 50%) -> Epoch B (rev 1, 80%) -> delayed Epoch A (rev 11, 20%) must stay at B!
+        ctrl.seedFromSnapshotJson(new JSONObject(
+                "{\"ok\":true,\"percent\":50,\"value\":128,\"dimAlpha\":96,\"scope\":\"launcher\",\"hardware\":\"unavailable\",\"systemValue\":null,\"revision\":10,\"epoch\":\"epochA\"}"));
+        assertEquals(50, ctrl.confirmedPercent());
+
+        ctrl.seedFromSnapshotJson(new JSONObject(
+                "{\"ok\":true,\"percent\":80,\"value\":204,\"dimAlpha\":38,\"scope\":\"launcher\",\"hardware\":\"unavailable\",\"systemValue\":null,\"revision\":1,\"epoch\":\"epochB\"}"));
+        assertEquals(80, ctrl.confirmedPercent());
+
+        ctrl.seedFromSnapshotJson(new JSONObject(
+                "{\"ok\":true,\"percent\":20,\"value\":51,\"dimAlpha\":153,\"scope\":\"launcher\",\"hardware\":\"unavailable\",\"systemValue\":null,\"revision\":11,\"epoch\":\"epochA\"}"));
+        assertEquals("Delayed snapshot from retired epochA must be rejected", 80, ctrl.confirmedPercent());
+
+        // Passive GET returning epoch-less lower revision while epochB is active must not roll back.
+        now[0] += BrightnessControl.STALE_GET_MS + 10L;
+        ctrl.refreshIfStale();
+        tr.completeLast(200, snap(30, 77, 134, "launcher", "unavailable", 0));
+        assertEquals(80, ctrl.confirmedPercent());
+
+        // Passive GET returning delayed epochA must also be rejected.
+        now[0] += BrightnessControl.STALE_GET_MS + 10L;
+        ctrl.refreshIfStale();
+        tr.completeLast(200,
+                "{\"ok\":true,\"percent\":10,\"value\":26,\"dimAlpha\":172,\"scope\":\"launcher\",\"hardware\":\"unavailable\",\"systemValue\":null,\"revision\":99,\"epoch\":\"epochA\"}");
+        assertEquals(80, ctrl.confirmedPercent());
+
+        // Verify bounded retired epoch set (<= MAX_RETIRED_EPOCHS = 64).
+        for (int i = 0; i < BrightnessControl.MAX_RETIRED_EPOCHS + 20; i++) {
+            ctrl.seedFromSnapshotJson(new JSONObject(
+                    "{\"ok\":true,\"percent\":70,\"value\":179,\"dimAlpha\":57,\"scope\":\"launcher\",\"hardware\":\"unavailable\",\"systemValue\":null,\"revision\":1,\"epoch\":\"ep" + i + "\"}"));
+        }
+        assertEquals(BrightnessControl.MAX_RETIRED_EPOCHS, ctrl.retiredEpochCount());
+    }
 }

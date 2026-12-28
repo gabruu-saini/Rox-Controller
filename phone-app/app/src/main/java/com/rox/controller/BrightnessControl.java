@@ -3,6 +3,8 @@ package com.rox.controller;
 import org.json.JSONObject;
 
 import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArraySet;
 
@@ -15,6 +17,7 @@ final class BrightnessControl {
     static final long THROTTLE_MS = 120L;
     static final long STALE_GET_MS = 3_000L;
     static final int MAX_DIM_ALPHA = 191;
+    static final int MAX_RETIRED_EPOCHS = 64;
 
     private static final Set<String> VALID_SCOPES = new HashSet<>();
     private static final Set<String> VALID_HW = new HashSet<>();
@@ -103,6 +106,8 @@ final class BrightnessControl {
     private String confirmedHw = "unavailable";
     private long lastRevision = -1L;
     private String lastEpoch;
+    private final LinkedHashMap<String, Boolean> retiredEpochs = new LinkedHashMap<>();
+    private long confirmedSeq;
     private long lastConfirmedAtMs = -1L;
     private long lastSendAtMs = -10_000L;
 
@@ -222,6 +227,8 @@ final class BrightnessControl {
         confirmedHw = "unavailable";
         lastRevision = -1L;
         lastEpoch = null;
+        retiredEpochs.clear();
+        confirmedSeq = 0L;
         lastConfirmedAtMs = -1L;
         dragging = false;
         inFlight = false;
@@ -241,7 +248,7 @@ final class BrightnessControl {
         if (!transport.isPaired() || dragging || inFlight || pendingPercent != null || pendingReset) return;
         Snapshot s = parseSnapshot(snapObj);
         if (s == null) return;
-        applyConfirmedSnapshot(s, false, false);
+        applyConfirmedSnapshot(s, false, false, confirmedSeq);
     }
 
     void refreshIfStale() {
@@ -251,11 +258,12 @@ final class BrightnessControl {
         if (known && lastConfirmedAtMs >= 0 && (now - lastConfirmedAtMs) < STALE_GET_MS) return;
         final long gen = sessionGen;
         final String expectedPeer = peerKey;
+        final long startConfirmedSeq = confirmedSeq;
         inFlight = true;
         emitState();
         boolean submitted = transport.get((code, json, err) -> {
             if (!isCallbackCurrent(gen, expectedPeer)) return;
-            finishGetOrMutate(true, false, code, json);
+            finishGetOrMutate(true, false, code, json, startConfirmedSeq);
         });
         if (!submitted) {
             inFlight = false;
@@ -389,9 +397,10 @@ final class BrightnessControl {
         lastSendAtMs = clock.nowMs();
         emitState();
 
+        final long startConfirmedSeq = confirmedSeq;
         Callback cb = (code, json, err) -> {
             if (!isCallbackCurrent(gen, expectedPeer)) return;
-            finishGetOrMutate(false, doReset, code, json);
+            finishGetOrMutate(false, doReset, code, json, startConfirmedSeq);
         };
 
         boolean submitted = doReset ? transport.reset(cb) : transport.setPercent(targetP, cb);
@@ -404,7 +413,7 @@ final class BrightnessControl {
         }
     }
 
-    private void finishGetOrMutate(boolean isGet, boolean doReset, int code, JSONObject json) {
+    private void finishGetOrMutate(boolean isGet, boolean doReset, int code, JSONObject json, long startConfirmedSeq) {
         inFlight = false;
         if (code == 401) {
             clearPending();
@@ -433,7 +442,7 @@ final class BrightnessControl {
         if (s != null) {
             unsupported = false;
             boolean reportScope = !isGet && (doReset || (!dragging && pendingPercent == null && !pendingReset));
-            applyConfirmedSnapshot(s, reportScope, true);
+            applyConfirmedSnapshot(s, reportScope, !isGet, startConfirmedSeq);
         } else if (!isGet) {
             clearPending();
             displayPercent = confirmedPercent;
@@ -462,16 +471,48 @@ final class BrightnessControl {
         }
     }
 
-    private void applyConfirmedSnapshot(Snapshot s, boolean reportScope, boolean authoritative) {
+    private void retireEpoch(String epoch) {
+        if (epoch == null || epoch.isEmpty()) return;
+        retiredEpochs.remove(epoch);
+        retiredEpochs.put(epoch, Boolean.TRUE);
+        while (retiredEpochs.size() > MAX_RETIRED_EPOCHS) {
+            Iterator<String> it = retiredEpochs.keySet().iterator();
+            if (!it.hasNext()) break;
+            it.next();
+            it.remove();
+        }
+    }
+
+    int retiredEpochCount() {
+        return retiredEpochs.size();
+    }
+
+    private void applyConfirmedSnapshot(Snapshot s, boolean reportScope, boolean authoritative, long startConfirmedSeq) {
+        // Passive GET started before a newer confirmed mutation cannot roll state or epoch back.
+        if (!authoritative && confirmedSeq != startConfirmedSeq) {
+            return;
+        }
+        // Reject delayed snapshots from any retired previous-process epoch (e.g. A -> B -> delayed A).
+        if (s.epoch != null && retiredEpochs.containsKey(s.epoch)) {
+            return;
+        }
         boolean epochChanged = s.epoch != null && lastEpoch != null && !s.epoch.equals(lastEpoch);
         if (!epochChanged && lastRevision >= 0 && s.revision < lastRevision) {
-            boolean legacyRestart = authoritative && (s.epoch == null || lastEpoch == null);
+            boolean legacyRestart = (authoritative && (s.epoch == null || lastEpoch == null))
+                    || (s.epoch == null && lastEpoch == null);
             if (!legacyRestart) return;
+        }
+        if (!authoritative && s.epoch == null && lastEpoch != null && s.revision < lastRevision) {
+            return;
         }
         known = true;
         unsupported = false;
+        if (epochChanged) {
+            retireEpoch(lastEpoch);
+        }
         if (s.epoch != null) lastEpoch = s.epoch;
         lastRevision = s.revision;
+        confirmedSeq++;
         lastConfirmedAtMs = clock.nowMs();
         confirmedPercent = s.percent;
         confirmedScope = s.scope;

@@ -255,4 +255,32 @@ public class TvdClientTest {
         assertEquals(503, r503b.code);
         assertFalse(r503b.uncertain);
     }
+
+    @Test
+    public void malformedHttpStatusParsingAndUncheckedProbeExceptionHandledCleanly() {
+        for (String raw : new String[]{
+                "HTTP/1.1 ABC OK\r\n\r\n{}",
+                "HTTP/1.1\r\n\r\n{}",
+                "HTTP/1.1 999 BAD\r\n\r\n{}"
+        }) {
+            java.io.ByteArrayInputStream in = new java.io.ByteArrayInputStream(
+                    raw.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            boolean threwIo = false;
+            try {
+                TvdClient.readBoundedHttpResp(in, 4096);
+            } catch (IOException expected) {
+                threwIo = true;
+            }
+            assertTrue("Expected IOException for malformed status: " + raw, threwIo);
+        }
+
+        TvdClient unchecked = new TvdClient(8080, "sec", (m, p, b, s, port) -> {
+            throw new NumberFormatException("malformed status code");
+        }, 0);
+        unchecked.setHybridActive(true);
+        TvdClient.PingInfo info = unchecked.probe(true);
+        assertFalse(info.reachable);
+        assertEquals(0, info.status);
+        assertFalse(unchecked.hasBrightnessV1());
+    }
 }

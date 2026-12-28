@@ -1,5 +1,7 @@
 package com.rox.controller.tv;
 
+import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
 import android.bluetooth.BluetoothAdapter;
 import android.content.BroadcastReceiver;
 import android.content.Context;
@@ -9,6 +11,7 @@ import android.content.SharedPreferences;
 import android.graphics.Outline;
 import android.graphics.drawable.StateListDrawable;
 import android.media.AudioManager;
+import android.os.Looper;
 import android.provider.Settings;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -114,7 +117,73 @@ final class SettingsTray {
     private boolean open;
     private long lastBrightnessRepeatMs;
     private Runnable watchdogRefreshTask;
+    private final ScrimLifecycle scrimLifecycle = new ScrimLifecycle();
     private final BrightnessEngine.Listener brightnessListener;
+
+    /** Pure-Java scrim & listener lifecycle helper testable on the host JVM. */
+    static final class ScrimLifecycle {
+        private boolean open;
+        private boolean closingFade;
+        private boolean listenerAttached;
+        private int fadeGeneration;
+        private int scrimAlpha = BrightnessPolicy.TRAY_SCRIM_ALPHA;
+        private boolean appearancePage;
+
+        boolean isOpen() { return open; }
+        boolean isClosingFade() { return closingFade; }
+        boolean isListenerAttached() { return listenerAttached; }
+        int scrimAlpha() { return scrimAlpha; }
+        boolean isAppearancePage() { return appearancePage; }
+
+        void setAppearancePage(boolean appearance) {
+            this.appearancePage = appearance;
+        }
+
+        void beginOpen(Runnable attachListener) {
+            if (open) return;
+            open = true;
+            fadeGeneration++;
+            closingFade = false;
+            if (!listenerAttached) {
+                listenerAttached = true;
+                if (attachListener != null) attachListener.run();
+            }
+        }
+
+        boolean applyBrightness(BrightnessPolicy.Snapshot snap, boolean beforeDimIncrease,
+                                java.util.function.IntConsumer applyScrim,
+                                java.util.function.Consumer<BrightnessPolicy.Snapshot> applyBar) {
+            if (snap == null || (!open && !closingFade)) return false;
+            int alpha = scrimAlphaFor(snap);
+            scrimAlpha = alpha;
+            if (applyScrim != null) applyScrim.accept(alpha);
+            if (!beforeDimIncrease && open && !appearancePage && applyBar != null) {
+                applyBar.accept(snap);
+            }
+            return true;
+        }
+
+        int beginClose() {
+            if (!open) return -1;
+            open = false;
+            closingFade = true;
+            return ++fadeGeneration;
+        }
+
+        int activeFadeGeneration() {
+            return closingFade ? fadeGeneration : -1;
+        }
+
+        boolean finishCloseFade(int gen, Runnable detachListener) {
+            if (gen != fadeGeneration || !closingFade) return false;
+            closingFade = false;
+            if (listenerAttached) {
+                listenerAttached = false;
+                if (detachListener != null) detachListener.run();
+            }
+            return true;
+        }
+    }
 
     SettingsTray(Context c, int W, int H, Host host) {
         this.c = c;
@@ -130,6 +199,13 @@ final class SettingsTray {
         scrim = new View(c);
         scrim.setBackgroundColor(0x57000000);
         scrim.setVisibility(View.GONE);
+        scrim.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override public void onViewAttachedToWindow(View v) {}
+            @Override public void onViewDetachedFromWindow(View v) {
+                int fadeGen = scrimLifecycle.activeFadeGeneration();
+                if (fadeGen >= 0) finishCloseFade(fadeGen);
+            }
+        });
 
         panel = new FrameLayout(c);
         panel.setVisibility(View.GONE);
@@ -155,17 +231,39 @@ final class SettingsTray {
         content.setClipToPadding(false);
         content.setClipChildren(false);
         viewport.addView(content, new ScrollView.LayoutParams(-1, -2));
-        brightnessListener = snap -> {
-            final int gen = openGeneration;
-            panel.post(() -> {
-                if (!open || gen != openGeneration || snap == null) return;
-                // Keep scrim synchronized across both Quick settings and Appearance pages.
-                updateScrimForDim(snap);
-                if (!appearance && brightnessBar != null) {
-                    applyBrightnessSnapshot(snap);
+        brightnessListener = new BrightnessEngine.Listener() {
+            @Override public void onBeforeSnapshot(BrightnessPolicy.Snapshot upcoming) {
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    handleBrightnessUpdate(upcoming, true);
+                } else {
+                    final int gen = openGeneration;
+                    panel.post(() -> {
+                        if (gen == openGeneration) handleBrightnessUpdate(upcoming, true);
+                    });
                 }
-            });
+            }
+
+            @Override public void onSnapshot(BrightnessPolicy.Snapshot snap) {
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    handleBrightnessUpdate(snap, false);
+                } else {
+                    final int gen = openGeneration;
+                    panel.post(() -> {
+                        if (gen == openGeneration) handleBrightnessUpdate(snap, false);
+                    });
+                }
+            }
         };
+    }
+
+    private void handleBrightnessUpdate(BrightnessPolicy.Snapshot snap, boolean beforeDimIncrease) {
+        scrimLifecycle.applyBrightness(snap, beforeDimIncrease,
+                alpha -> {
+                    if (scrim != null) scrim.setBackgroundColor((alpha & 0xFF) << 24);
+                },
+                s -> {
+                    if (!appearance && brightnessBar != null) applyBrightnessSnapshot(s);
+                });
     }
 
     private void showPage(boolean appearance, int targetRow, int targetCol) {
@@ -174,6 +272,7 @@ final class SettingsTray {
 
     private void showPage(boolean appearance, int targetRow, int targetCol, String targetKey) {
         this.appearance = appearance;
+        scrimLifecycle.setAppearancePage(appearance);
         focused = null;
         content.removeAllViews();
         rows.clear();
@@ -617,14 +716,14 @@ final class SettingsTray {
         openGeneration++;
         cancelWatchdogRefresh();
         BrightnessEngine engine = BrightnessEngine.get(c);
+        scrimLifecycle.beginOpen(() -> engine.addListener(brightnessListener));
+        scrim.animate().setListener(null).cancel();
+        panel.animate().setListener(null).cancel();
         engine.setTrayOpen(true);
-        scrim.animate().cancel();
-        panel.animate().cancel();
         updateScrimForDim(engine.snapshot());
         scrim.setVisibility(View.VISIBLE);
         panel.setVisibility(View.VISIBLE);
         showPage(position >= APPEARANCE_PAGE, (position % APPEARANCE_PAGE) / 2, position % 2, targetKey);
-        engine.addListener(brightnessListener);
         scrim.setAlpha(animate ? 0f : 1f);
         panel.setTranslationX(animate ? panelW + margin : 0);
         panel.setAlpha(animate ? 0.6f : 1f);
@@ -646,27 +745,40 @@ final class SettingsTray {
     }
 
     void close() {
-        if (!open) return;
+        final int fadeGen = scrimLifecycle.beginClose();
+        if (fadeGen < 0) return;
         open = false;
         openGeneration++;
         watchdogBusy = false;
         cancelWatchdogRefresh();
-        BrightnessEngine.get(c).removeListener(brightnessListener);
+        // Keep brightness listener attached through the 200 ms close fade; detach on end/cancel.
         BrightnessEngine.get(c).setTrayOpen(false);
         try {
             c.unregisterReceiver(volumeReceiver);
         } catch (Exception ignored) {
         }
-        scrim.animate().cancel();
-        panel.animate().cancel();
-        scrim.animate().alpha(0f).setDuration(200).withEndAction(() -> {
-            if (!open) scrim.setVisibility(View.GONE);
+        scrim.animate().setListener(null).cancel();
+        panel.animate().setListener(null).cancel();
+        scrim.animate().alpha(0f).setDuration(200).setListener(new AnimatorListenerAdapter() {
+            @Override public void onAnimationEnd(Animator animation) {
+                finishCloseFade(fadeGen);
+            }
+            @Override public void onAnimationCancel(Animator animation) {
+                finishCloseFade(fadeGen);
+            }
         }).start();
         panel.animate().translationX(panelW + margin).alpha(0.6f).setDuration(240)
                 .setInterpolator(new DecelerateInterpolator(1.5f))
                 .withEndAction(() -> {
                     if (!open) panel.setVisibility(View.GONE);
                 }).start();
+    }
+
+    private void finishCloseFade(int fadeGen) {
+        scrimLifecycle.finishCloseFade(fadeGen, () -> {
+            BrightnessEngine.get(c).removeListener(brightnessListener);
+            if (!open && scrim != null) scrim.setVisibility(View.GONE);
+        });
     }
 
     /** Called by HomeActivity whenever the network changes. */

@@ -292,7 +292,10 @@ pub(crate) fn run_checked(
     cap: usize,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<CommandOutput, CmdError> {
-    let deadline = Instant::now() + timeout;
+    let deadline = match Instant::now().checked_add(timeout) {
+        Some(d) => d,
+        None => return Err(CmdError::Timeout),
+    };
     run_checked_until(program, args, deadline, cap, cancelled)
 }
 
@@ -1232,6 +1235,21 @@ mod tests {
             ),
             Err(CmdError::Timeout)
         );
+        // Also verify with a real executable that no child process is spawned at all.
+        let marker = std::env::temp_dir().join(format!("rox_sys_expired_{}", std::process::id()));
+        let _ = fs::remove_file(&marker);
+        let cmd = format!("touch {}", marker.display());
+        assert_eq!(
+            run_checked_until(
+                "/bin/sh",
+                &["-c", &cmd],
+                Instant::now() - Duration::from_millis(10),
+                1024,
+                &never
+            ),
+            Err(CmdError::Timeout)
+        );
+        assert!(!marker.exists(), "expired Instant deadline must never spawn child");
     }
 
     #[test]

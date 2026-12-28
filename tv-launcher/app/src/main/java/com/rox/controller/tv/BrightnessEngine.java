@@ -74,7 +74,13 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
     }
 
     interface Listener {
+        /** Called on the main thread right before dimmer opacity increases. */
+        default void onBeforeSnapshot(BrightnessPolicy.Snapshot upcoming) {}
         void onSnapshot(BrightnessPolicy.Snapshot snap);
+    }
+
+    interface BindGuard {
+        boolean runIfActive(Runnable apply);
     }
 
     /** Pure-Java coordinator testable on the host JVM with zero Android SDK dependencies. */
@@ -88,8 +94,13 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
         private final CopyOnWriteArraySet<Listener> listeners = new CopyOnWriteArraySet<>();
         private final String bootEpoch;
         private final Object prefsLock = new Object();
+        private final Object prefsCommitLock = new Object();
+        private final Object bindLock = new Object();
+        private long lifecycleGen;
         private boolean diskHwPending;
         private long hwWriteSeq;
+        private long prefSnapshotSeq;
+        private long prefCommitSeq;
         private int latestPrefPercent = 100;
         private boolean latestPrefAttempted;
         private boolean latestPrefGranted;
@@ -97,6 +108,7 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
         // Main-thread state
         private int percent = 100;
         private boolean hwMayBeAdjusted;
+        private boolean pendingHwReset;
         private boolean grantAttempted;
         private boolean everGranted;
         private boolean readinessKnown;
@@ -156,7 +168,9 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
                 boolean savedAttempt = prefs.loadGrantAttempted();
                 boolean savedGranted = prefs.loadEverGranted();
                 synchronized (prefsLock) {
-                    diskHwPending = savedHw;
+                    if (prefCommitSeq == 0 && hwWriteSeq == 0) {
+                        diskHwPending = savedHw;
+                    }
                 }
                 main.post(() -> {
                     if (initLoaded) return;
@@ -193,32 +207,70 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
         }
 
         void bindServer(Object token, boolean hybrid) {
+            bindServer(token, hybrid, null);
+        }
+
+        void bindServer(Object token, boolean hybrid, BindGuard guard) {
+            final long expectedGen;
+            synchronized (bindLock) {
+                expectedGen = lifecycleGen;
+            }
             runOnMainNow(() -> {
-                serverToken = token;
-                serviceBound = true;
-                readinessKnown = true;
-                hybridReady = hybrid;
-                serviceEpoch++;
-                hwCapable = false;
-                hwProbeInFlight = false;
-                lastHwProbeMs = -HW_PROBE_CACHE_MS;
-                if (sink.canOverlay()) everGranted = true;
+                boolean[] bound = {false};
+                Runnable apply = () -> {
+                    synchronized (bindLock) {
+                        if (expectedGen != lifecycleGen) return;
+                        serverToken = token;
+                        serviceBound = true;
+                        readinessKnown = true;
+                        hybridReady = hybrid;
+                        serviceEpoch++;
+                        hwCapable = false;
+                        hwProbeInFlight = false;
+                        lastHwProbeMs = -HW_PROBE_CACHE_MS;
+                        if (sink.canOverlay()) everGranted = true;
+                        bound[0] = true;
+                    }
+                };
+                if (guard != null) {
+                    guard.runIfActive(apply);
+                } else {
+                    apply.run();
+                }
+                if (!bound[0]) return;
                 if (hybrid) requestHwProbeIfStale(true);
                 refreshHwIdleStatus();
                 reconcileOnMain(false);
             });
         }
 
+        boolean isServiceBound() {
+            synchronized (bindLock) {
+                return serviceBound;
+            }
+        }
+
+        boolean isPendingHwReset() {
+            return pendingHwReset;
+        }
+
         void clearServer(Object token) {
+            synchronized (bindLock) {
+                if (serverToken == null || serverToken == token) {
+                    lifecycleGen++;
+                }
+            }
             runOnMainNow(() -> {
-                if (serverToken != token) return;
-                serverToken = null;
-                serviceBound = false;
-                hybridReady = false;
-                hwCapable = false;
-                hwProbeInFlight = false;
-                lastHwProbeMs = -HW_PROBE_CACHE_MS;
-                serviceEpoch++;
+                synchronized (bindLock) {
+                    if (serverToken != token) return;
+                    serverToken = null;
+                    serviceBound = false;
+                    hybridReady = false;
+                    hwCapable = false;
+                    hwProbeInFlight = false;
+                    lastHwProbeMs = -HW_PROBE_CACHE_MS;
+                    serviceEpoch++;
+                }
                 cancelScheduledHw();
                 queuedHwValue = null;
                 queuedHwReset = false;
@@ -232,15 +284,20 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
         }
 
         void onServiceDestroyed() {
+            synchronized (bindLock) {
+                lifecycleGen++;
+            }
             runOnMainNow(() -> {
-                serverToken = null;
-                serviceBound = false;
-                hybridReady = false;
-                hwCapable = false;
-                hwProbeInFlight = false;
-                lastHwProbeMs = -HW_PROBE_CACHE_MS;
-                serviceEpoch++;
-                commandGen++;
+                synchronized (bindLock) {
+                    serverToken = null;
+                    serviceBound = false;
+                    hybridReady = false;
+                    hwCapable = false;
+                    hwProbeInFlight = false;
+                    lastHwProbeMs = -HW_PROBE_CACHE_MS;
+                    serviceEpoch++;
+                    commandGen++;
+                }
                 cancelScheduledHw();
                 queuedHwValue = null;
                 queuedHwReset = false;
@@ -304,6 +361,7 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
 
         boolean hasHardwareOwnership() {
             return hwMayBeAdjusted
+                    || pendingHwReset
                     || hwStatus == BrightnessPolicy.Hardware.WRITTEN
                     || hwStatus == BrightnessPolicy.Hardware.PENDING
                     || hwStatus == BrightnessPolicy.Hardware.UNCERTAIN;
@@ -398,7 +456,14 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
             boolean useHybrid = useHybridProfile(eligible);
             if (p == 100) {
                 systemValue = null;
-                if (eligible || hasHardwareOwnership()) {
+                if (pendingHwReset) {
+                    if (eligible) {
+                        hwStatus = BrightnessPolicy.Hardware.PENDING;
+                        scheduleHwReset(epoch, gen);
+                    } else {
+                        hwStatus = BrightnessPolicy.Hardware.UNCERTAIN;
+                    }
+                } else if (eligible || hasHardwareOwnership()) {
                     hwStatus = BrightnessPolicy.Hardware.PENDING;
                     scheduleHwWrite(255, epoch, gen);
                 } else {
@@ -408,6 +473,7 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
                     hwStatus = BrightnessPolicy.Hardware.UNAVAILABLE;
                 }
             } else {
+                pendingHwReset = false;
                 if (eligible) {
                     hwStatus = BrightnessPolicy.Hardware.PENDING;
                     systemValue = null;
@@ -418,7 +484,7 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
                 }
             }
             reconcileOnMain(true);
-            persistAsync(percent, hwMayBeAdjusted, grantAttempted, everGranted);
+            persistAsync(percent, hwMayBeAdjusted || pendingHwReset, grantAttempted, everGranted);
             return BrightnessPolicy.Result.ok(cachedSnapshot);
         }
 
@@ -436,18 +502,21 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
             queuedHwValue = null;
             systemValue = null;
             sink.clearAll();
-            boolean needRelease = hasHardwareOwnership();
+            boolean needRelease = hasHardwareOwnership() || pendingHwReset;
             requestHwProbeIfStale(false);
             if (needRelease && isHwEligibleCached()) {
+                pendingHwReset = true;
                 hwStatus = BrightnessPolicy.Hardware.PENDING;
                 scheduleHwReset(epoch, gen);
             } else if (!needRelease) {
+                pendingHwReset = false;
                 refreshHwIdleStatus();
             } else {
+                pendingHwReset = true;
                 hwStatus = BrightnessPolicy.Hardware.UNCERTAIN;
             }
             reconcileOnMain(true);
-            persistAsync(100, hwMayBeAdjusted, grantAttempted, everGranted);
+            persistAsync(100, hwMayBeAdjusted || pendingHwReset, grantAttempted, everGranted);
             return BrightnessPolicy.Result.ok(cachedSnapshot);
         }
 
@@ -463,35 +532,49 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
             }
             hwProbeInFlight = true;
             final long epoch = serviceEpoch;
-            worker.execute(() -> {
-                boolean cap = hw.probeCapable();
-                main.post(() -> {
-                    if (epoch != serviceEpoch) return;
-                    hwProbeInFlight = false;
-                    hwCapable = cap;
-                    lastHwProbeMs = clock.nowMs();
-                    refreshHwIdleStatus();
-                    if (cap && userActed && percent < 100 && !hwMayBeAdjusted
-                            && !hwOpInFlight && queuedHwValue == null && scheduledHw == null
-                            && hwStatus != BrightnessPolicy.Hardware.DENIED
-                            && hwStatus != BrightnessPolicy.Hardware.FAILED) {
-                        hwStatus = BrightnessPolicy.Hardware.PENDING;
-                        scheduleHwWrite(BrightnessPolicy.percentToByte(percent), epoch, commandGen);
+            try {
+                worker.execute(() -> {
+                    boolean cap = false;
+                    try {
+                        cap = hw.probeCapable();
+                    } catch (Throwable ignored) {
+                        cap = false;
+                    } finally {
+                        final boolean finalCap = cap;
+                        main.post(() -> {
+                            if (epoch != serviceEpoch) return;
+                            hwProbeInFlight = false;
+                            hwCapable = finalCap;
+                            lastHwProbeMs = clock.nowMs();
+                            refreshHwIdleStatus();
+                            if (finalCap && pendingHwReset && !hwOpInFlight && !queuedHwReset) {
+                                hwStatus = BrightnessPolicy.Hardware.PENDING;
+                                scheduleHwReset(epoch, commandGen);
+                            } else if (finalCap && userActed && percent < 100 && !hwMayBeAdjusted
+                                    && !hwOpInFlight && queuedHwValue == null && scheduledHw == null
+                                    && hwStatus != BrightnessPolicy.Hardware.DENIED
+                                    && hwStatus != BrightnessPolicy.Hardware.FAILED) {
+                                hwStatus = BrightnessPolicy.Hardware.PENDING;
+                                scheduleHwWrite(BrightnessPolicy.percentToByte(percent), epoch, commandGen);
+                            }
+                            reconcileOnMain(false);
+                        });
                     }
-                    reconcileOnMain(false);
                 });
-            });
+            } catch (Throwable ignored) {
+                hwProbeInFlight = false;
+            }
         }
 
         private boolean useHybridProfile(boolean hwEligible) {
-            return hwEligible || hwMayBeAdjusted
+            return hwEligible || hwMayBeAdjusted || pendingHwReset
                     || hwStatus == BrightnessPolicy.Hardware.PENDING
                     || hwStatus == BrightnessPolicy.Hardware.WRITTEN
                     || hwStatus == BrightnessPolicy.Hardware.UNCERTAIN;
         }
 
         private void refreshHwIdleStatus() {
-            if (hwMayBeAdjusted) {
+            if (hwMayBeAdjusted || pendingHwReset) {
                 if (hwStatus != BrightnessPolicy.Hardware.WRITTEN && hwStatus != BrightnessPolicy.Hardware.PENDING) {
                     hwStatus = BrightnessPolicy.Hardware.UNCERTAIN;
                 }
@@ -504,6 +587,15 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
             }
         }
 
+        private void notifyBeforeDimIncrease(int oldActiveDim, int upcomingAlpha, BrightnessPolicy.Scope upcomingScope) {
+            if (upcomingAlpha <= oldActiveDim) return;
+            BrightnessPolicy.Snapshot upcoming = new BrightnessPolicy.Snapshot(
+                    percent, upcomingScope, hwStatus, systemValue, revision + 1, upcomingAlpha, bootEpoch);
+            for (Listener l : listeners) {
+                try { l.onBeforeSnapshot(upcoming); } catch (Throwable ignored) {}
+            }
+        }
+
         private void reconcileOnMain(boolean forceBump) {
             requestHwProbeIfStale(false);
             boolean eligible = isHwEligibleCached();
@@ -512,6 +604,8 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
             int targetAlpha = percent == 100 ? 0
                     : useHybrid ? BrightnessPolicy.hybridAlpha(v) : BrightnessPolicy.launcherAlpha(percent);
 
+            int oldActiveDim = (scope == BrightnessPolicy.Scope.OFF || scope == BrightnessPolicy.Scope.DEFERRED)
+                    ? 0 : dimAlpha;
             BrightnessPolicy.Scope nextScope;
             int effectiveAlpha = targetAlpha;
             if (percent == 100 || targetAlpha <= 0) {
@@ -523,8 +617,14 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
                 nextScope = BrightnessPolicy.Scope.DEFERRED;
             } else if (trayOpen) {
                 // While Quick settings is open, use local preview below tray controls so controls stay crisp.
-                if (homeVisible && sink.hasHomeSink() && sink.applyLauncher(targetAlpha)) {
-                    nextScope = BrightnessPolicy.Scope.LAUNCHER;
+                if (homeVisible && sink.hasHomeSink()) {
+                    notifyBeforeDimIncrease(oldActiveDim, targetAlpha, BrightnessPolicy.Scope.LAUNCHER);
+                    if (sink.applyLauncher(targetAlpha)) {
+                        nextScope = BrightnessPolicy.Scope.LAUNCHER;
+                    } else {
+                        sink.clearAll();
+                        nextScope = BrightnessPolicy.Scope.DEFERRED;
+                    }
                 } else {
                     sink.clearAll();
                     nextScope = BrightnessPolicy.Scope.DEFERRED;
@@ -533,17 +633,32 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
                 // Overlay scope always uses the hybrid profile (<= 127).
                 int ovTarget = BrightnessPolicy.capForObscuringOpacity(
                         BrightnessPolicy.hybridAlpha(v), sink.maxObscuringOpacity());
+                if (ovTarget > 0) {
+                    notifyBeforeDimIncrease(oldActiveDim, ovTarget, BrightnessPolicy.Scope.OVERLAY);
+                }
                 if (sink.applyOverlay(ovTarget)) {
                     nextScope = BrightnessPolicy.Scope.OVERLAY;
                     effectiveAlpha = ovTarget;
-                } else if (homeVisible && sink.hasHomeSink() && sink.applyLauncher(targetAlpha)) {
+                } else if (homeVisible && sink.hasHomeSink()) {
+                    notifyBeforeDimIncrease(oldActiveDim, targetAlpha, BrightnessPolicy.Scope.LAUNCHER);
+                    if (sink.applyLauncher(targetAlpha)) {
+                        nextScope = BrightnessPolicy.Scope.LAUNCHER;
+                    } else {
+                        sink.clearAll();
+                        nextScope = BrightnessPolicy.Scope.DEFERRED;
+                    }
+                } else {
+                    sink.clearAll();
+                    nextScope = BrightnessPolicy.Scope.DEFERRED;
+                }
+            } else if (homeVisible && sink.hasHomeSink()) {
+                notifyBeforeDimIncrease(oldActiveDim, targetAlpha, BrightnessPolicy.Scope.LAUNCHER);
+                if (sink.applyLauncher(targetAlpha)) {
                     nextScope = BrightnessPolicy.Scope.LAUNCHER;
                 } else {
                     sink.clearAll();
                     nextScope = BrightnessPolicy.Scope.DEFERRED;
                 }
-            } else if (homeVisible && sink.hasHomeSink() && sink.applyLauncher(targetAlpha)) {
-                nextScope = BrightnessPolicy.Scope.LAUNCHER;
             } else {
                 sink.clearAll();
                 nextScope = BrightnessPolicy.Scope.DEFERRED;
@@ -574,18 +689,44 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
                 latestPrefPercent = p;
                 latestPrefAttempted = attempted;
                 latestPrefGranted = granted;
+                prefSnapshotSeq++;
             }
         }
 
         private void persistAsync(int p, boolean hwPending, boolean attempted, boolean granted) {
-            updateLatestPrefsLocked(p, attempted, granted);
+            final long reqSeq;
+            synchronized (prefsLock) {
+                latestPrefPercent = p;
+                latestPrefAttempted = attempted;
+                latestPrefGranted = granted;
+                if (hwPending) hwWriteSeq++;
+                reqSeq = ++prefSnapshotSeq;
+            }
             worker.execute(() -> {
-                boolean ok;
-                synchronized (prefsLock) {
-                    // Never let a stale false overwrite a durable pending hardware marker.
-                    boolean effectiveHw = hwPending || diskHwPending;
-                    ok = prefs.save(latestPrefPercent, effectiveHw, latestPrefAttempted, latestPrefGranted);
-                    if (ok) diskHwPending = effectiveHw;
+                boolean ok = true;
+                synchronized (prefsCommitLock) {
+                    final int snapP;
+                    final boolean snapAtt;
+                    final boolean snapGr;
+                    final boolean effectiveHw;
+                    final long snapSeq;
+                    synchronized (prefsLock) {
+                        if (reqSeq < prefCommitSeq) {
+                            return;
+                        }
+                        snapP = latestPrefPercent;
+                        snapAtt = latestPrefAttempted;
+                        snapGr = latestPrefGranted;
+                        effectiveHw = hwPending || diskHwPending;
+                        snapSeq = prefSnapshotSeq;
+                    }
+                    ok = prefs.save(snapP, effectiveHw, snapAtt, snapGr);
+                    if (ok) {
+                        synchronized (prefsLock) {
+                            if (effectiveHw) diskHwPending = true;
+                            if (snapSeq > prefCommitSeq) prefCommitSeq = snapSeq;
+                        }
+                    }
                 }
                 if (!ok) {
                     main.post(() -> storageFailed = true);
@@ -596,10 +737,28 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
         private void persistClearHwAsync(long expectedWriteSeq) {
             worker.execute(() -> {
                 boolean ok = true;
-                synchronized (prefsLock) {
-                    if (hwWriteSeq == expectedWriteSeq) {
-                        ok = prefs.save(latestPrefPercent, false, latestPrefAttempted, latestPrefGranted);
-                        if (ok) diskHwPending = false;
+                synchronized (prefsCommitLock) {
+                    final int snapP;
+                    final boolean snapAtt;
+                    final boolean snapGr;
+                    final long snapSeq;
+                    synchronized (prefsLock) {
+                        if (hwWriteSeq != expectedWriteSeq) {
+                            return;
+                        }
+                        snapP = latestPrefPercent;
+                        snapAtt = latestPrefAttempted;
+                        snapGr = latestPrefGranted;
+                        snapSeq = ++prefSnapshotSeq;
+                    }
+                    ok = prefs.save(snapP, false, snapAtt, snapGr);
+                    if (ok) {
+                        synchronized (prefsLock) {
+                            if (hwWriteSeq == expectedWriteSeq) {
+                                diskHwPending = false;
+                            }
+                            if (snapSeq > prefCommitSeq) prefCommitSeq = snapSeq;
+                        }
                     }
                 }
                 if (!ok) {
@@ -643,10 +802,11 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
                 queuedHwReset = false;
                 return;
             }
-            if (queuedHwReset) {
-                final long epoch = queuedHwEpoch;
-                final long gen = queuedHwGen;
+            if (queuedHwReset || pendingHwReset) {
+                final long epoch = queuedHwReset ? queuedHwEpoch : serviceEpoch;
+                final long gen = queuedHwReset ? queuedHwGen : commandGen;
                 queuedHwReset = false;
+                queuedHwValue = null;
                 hwOpInFlight = true;
                 worker.execute(() -> {
                     final long resetSeq;
@@ -658,12 +818,14 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
                         hwOpInFlight = false;
                         if (epoch == serviceEpoch && gen == commandGen) {
                             if (res != null && res.ok) {
+                                pendingHwReset = false;
                                 hwMayBeAdjusted = false;
                                 systemValue = null;
                                 hwStatus = isHwEligibleCached() ? BrightnessPolicy.Hardware.IDLE
                                         : BrightnessPolicy.Hardware.UNAVAILABLE;
                                 persistClearHwAsync(resetSeq);
                             } else if (res != null && res.code == 403 && !hwMayBeAdjusted) {
+                                pendingHwReset = false;
                                 hwStatus = BrightnessPolicy.Hardware.DENIED;
                             } else {
                                 hwMayBeAdjusted = true;
@@ -693,14 +855,31 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
                     // Persist pending hardware marker BEFORE first system write. Do not write if save fails.
                     if (needMark) {
                         boolean marked;
-                        synchronized (prefsLock) {
-                            if (diskHwPending) {
+                        synchronized (prefsCommitLock) {
+                            final boolean alreadyMarked;
+                            final int snapP;
+                            final boolean snapAtt;
+                            final boolean snapGr;
+                            final long snapSeq;
+                            synchronized (prefsLock) {
+                                alreadyMarked = diskHwPending;
+                                snapP = latestPrefPercent;
+                                snapAtt = latestPrefAttempted;
+                                snapGr = latestPrefGranted;
+                                snapSeq = prefSnapshotSeq;
+                                if (!alreadyMarked) {
+                                    hwWriteSeq++;
+                                }
+                            }
+                            if (alreadyMarked) {
                                 marked = true;
                             } else {
-                                marked = prefs.save(latestPrefPercent, true, latestPrefAttempted, latestPrefGranted);
+                                marked = prefs.save(snapP, true, snapAtt, snapGr);
                                 if (marked) {
-                                    diskHwPending = true;
-                                    hwWriteSeq++;
+                                    synchronized (prefsLock) {
+                                        diskHwPending = true;
+                                        if (snapSeq > prefCommitSeq) prefCommitSeq = snapSeq;
+                                    }
                                 }
                             }
                         }
@@ -934,8 +1113,19 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
     }
 
     void bindServer(TvdClient client, boolean hybrid) {
-        this.tvdClient = client;
-        coordinator.bindServer(client, hybrid);
+        bindServer(client, hybrid, null);
+    }
+
+    void bindServer(TvdClient client, boolean hybrid, BindGuard guard) {
+        if (guard == null) {
+            this.tvdClient = client;
+            coordinator.bindServer(client, hybrid, null);
+            return;
+        }
+        coordinator.bindServer(client, hybrid, apply -> guard.runIfActive(() -> {
+            this.tvdClient = client;
+            apply.run();
+        }));
     }
 
     void clearServer(TvdClient client) {

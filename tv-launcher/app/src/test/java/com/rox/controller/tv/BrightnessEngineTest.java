@@ -424,4 +424,202 @@ public class BrightnessEngineTest {
         h.worker.flushAll();
         assertTrue("Durable pending marker must never be clobbered by stale false", h.prefs.hwPending);
     }
+
+    @Test public void h3ResetPreservedAcrossUnavailableCapabilityAndInFlightProbe() {
+        // (a) Reset while capability is unavailable (persisted hwPending from prior session).
+        Harness h = new Harness();
+        h.prefs.hwPending = true;
+        h.hw.capable = false;
+        h.sink.canOv = true;
+        h.eng.start();
+        h.worker.flushAll();
+        h.eng.bindServer(new Object(), true);
+        h.worker.flushAll(); // initial probe returns false
+        h.eng.setHomeVisible(true);
+        assertEquals(BrightnessPolicy.Hardware.UNCERTAIN, h.eng.snapshot().hardware);
+
+        BrightnessPolicy.Result rst = h.eng.reset(false);
+        assertTrue(rst.isOk());
+        assertTrue(h.eng.isPendingHwReset());
+        assertEquals(BrightnessPolicy.Hardware.UNCERTAIN, h.eng.snapshot().hardware);
+        assertTrue(h.hw.calls.isEmpty());
+        // 5,000 ms local reset exclusion blocks conflicting remote SET while pending.
+        assertEquals(409, h.eng.setPercent(30, true).httpCode);
+        assertTrue(h.eng.isPendingHwReset());
+
+        // Capability recovers after cache TTL -> next probe executes hw.reset() before any write.
+        h.now += BrightnessEngine.HW_PROBE_CACHE_MS + 1L;
+        h.hw.capable = true;
+        h.eng.setTrayOpen(true);
+        h.worker.flushAll();
+        assertEquals(List.of("reset"), h.hw.calls);
+        assertFalse(h.eng.isPendingHwReset());
+        assertEquals(BrightnessPolicy.Hardware.IDLE, h.eng.snapshot().hardware);
+        assertFalse(h.prefs.hwPending);
+
+        // (b) Reset while capability probe is in flight.
+        Harness h2 = new Harness();
+        h2.prefs.hwPending = true;
+        h2.hw.capable = true;
+        h2.sink.canOv = true;
+        h2.eng.start();
+        h2.worker.flushAll();
+        h2.eng.bindServer(new Object(), true); // probe queued in worker, NOT flushed yet!
+        h2.eng.setHomeVisible(true);
+        assertTrue(h2.eng.reset(false).isOk());
+        assertTrue(h2.eng.isPendingHwReset());
+        assertEquals(409, h2.eng.setPercent(40, true).httpCode);
+        // Complete the in-flight probe -> hw.reset() runs automatically.
+        h2.worker.flushAll();
+        assertEquals(List.of("reset"), h2.hw.calls);
+        assertFalse(h2.eng.isPendingHwReset());
+        assertEquals(BrightnessPolicy.Hardware.IDLE, h2.eng.snapshot().hardware);
+    }
+
+    @Test public void h2ThrowingProbeClearsInFlightFlagSoLaterRefreshSucceeds() {
+        Harness h = new Harness();
+        boolean[] throwNext = {true};
+        BrightnessEngine.HardwarePort flakyHw = new BrightnessEngine.HardwarePort() {
+            boolean cap;
+            @Override public boolean isCapableCached() { return cap; }
+            @Override public boolean probeCapable() {
+                if (throwNext[0]) {
+                    throw new NumberFormatException("bad status");
+                }
+                cap = true;
+                return true;
+            }
+            @Override public TvdClient.Result setValue(int v) { return TvdClient.Result.unhandled(); }
+            @Override public TvdClient.Result reset() { return TvdClient.Result.unhandled(); }
+            @Override public TvdClient.Result grantOverlay() { return TvdClient.Result.unhandled(); }
+        };
+        BrightnessEngine.Coordinator eng = new BrightnessEngine.Coordinator(
+                () -> h.now, h.prefs, h.main, h.worker, flakyHw, h.sink);
+        eng.start();
+        h.worker.flushAll();
+        eng.bindServer(new Object(), true);
+        h.worker.flushAll(); // throws inside probeCapable; finally must clear hwProbeInFlight
+        assertEquals(BrightnessPolicy.Hardware.UNAVAILABLE, eng.snapshot().hardware);
+
+        throwNext[0] = false;
+        h.now += BrightnessEngine.HW_PROBE_CACHE_MS + 1L;
+        eng.setTrayOpen(true);
+        h.worker.flushAll();
+        assertEquals(BrightnessPolicy.Hardware.IDLE, eng.snapshot().hardware);
+    }
+
+    @Test public void m2DelayedCommitDoesNotBlockMainAndStaleSnapshotCannotRegressHwPending() throws Exception {
+        java.util.concurrent.CountDownLatch inSave = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch releaseSave = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicBoolean firstHwSave = new java.util.concurrent.atomic.AtomicBoolean(false);
+        java.util.concurrent.atomic.AtomicBoolean persistedHw = new java.util.concurrent.atomic.AtomicBoolean(false);
+        java.util.concurrent.atomic.AtomicInteger savedPercent = new java.util.concurrent.atomic.AtomicInteger(100);
+        BrightnessEngine.Prefs blockingPrefs = new BrightnessEngine.Prefs() {
+            @Override public int loadPercent() { return savedPercent.get(); }
+            @Override public boolean loadHwPending() { return persistedHw.get(); }
+            @Override public boolean loadGrantAttempted() { return false; }
+            @Override public boolean loadEverGranted() { return false; }
+            @Override public boolean save(int p, boolean hw, boolean att, boolean gr) {
+                if (hw && firstHwSave.compareAndSet(false, true)) {
+                    inSave.countDown();
+                    try {
+                        releaseSave.await(3, java.util.concurrent.TimeUnit.SECONDS);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        return false;
+                    }
+                }
+                savedPercent.set(p);
+                persistedHw.set(hw);
+                return true;
+            }
+        };
+        java.util.concurrent.ExecutorService bg = java.util.concurrent.Executors.newFixedThreadPool(2);
+        try {
+            FakeMain main = new FakeMain();
+            FakeHw hw = new FakeHw();
+            hw.capable = true;
+            FakeSink sink = new FakeSink();
+            sink.canOv = true;
+            List<Runnable> scheduled = new ArrayList<>();
+            BrightnessEngine.Worker asyncWorker = new BrightnessEngine.Worker() {
+                @Override public void execute(Runnable r) { bg.execute(r); }
+                @Override public Object schedule(Runnable r, long delayMs) { scheduled.add(r); return r; }
+                @Override public void cancel(Object handle) { scheduled.remove(handle); }
+            };
+            BrightnessEngine.Coordinator eng = new BrightnessEngine.Coordinator(
+                    () -> 1000L, blockingPrefs, main, asyncWorker, hw, sink);
+            eng.start();
+            eng.bindServer(new Object(), true);
+            eng.setHomeVisible(true);
+            // Wait briefly for initial probe task to run on bg.
+            long deadline = System.currentTimeMillis() + 2000L;
+            while (!hw.cachedCapable && System.currentTimeMillis() < deadline) {
+                Thread.sleep(5);
+            }
+            assertTrue(hw.cachedCapable);
+
+            eng.setPercent(50, false);
+            List<Runnable> copy = new ArrayList<>(scheduled);
+            scheduled.clear();
+            for (Runnable r : copy) r.run();
+
+            assertTrue("needMark save must start", inSave.await(2, java.util.concurrent.TimeUnit.SECONDS));
+            // While prefs.save(50, true) is blocked on disk, main-thread update must stay unblocked!
+            long t0 = System.nanoTime();
+            BrightnessPolicy.Result r40 = eng.setPercent(40, false);
+            long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+            assertTrue(r40.isOk());
+            assertTrue("Main thread must not block on delayed commit: " + elapsedMs + "ms", elapsedMs < 250L);
+
+            releaseSave.countDown();
+            bg.shutdown();
+            assertTrue(bg.awaitTermination(3, java.util.concurrent.TimeUnit.SECONDS));
+            assertTrue("Stale persistAsync(40, false) must never regress hwPending", persistedHw.get());
+            assertEquals(40, savedPercent.get());
+        } finally {
+            releaseSave.countDown();
+            bg.shutdownNow();
+        }
+    }
+
+    @Test public void m3QueuedBindRunnableCannotBindAfterShutdown() {
+        Queue<Runnable> mainQueue = new ArrayDeque<>();
+        BrightnessEngine.MainExecutor queuedMain = new BrightnessEngine.MainExecutor() {
+            @Override public boolean isMain() { return false; }
+            @Override public void post(Runnable r) { mainQueue.add(r); }
+            @Override public boolean runSync(Runnable r, long timeoutMs) { r.run(); return true; }
+        };
+        FakePrefs prefs = new FakePrefs();
+        FakeWorker worker = new FakeWorker();
+        FakeHw hw = new FakeHw();
+        FakeSink sink = new FakeSink();
+        BrightnessEngine.Coordinator eng = new BrightnessEngine.Coordinator(
+                () -> 1000L, prefs, queuedMain, worker, hw, sink);
+        PhoneServer.LifecycleGate gate = new PhoneServer.LifecycleGate();
+        int startGen = gate.startGen();
+        Object tok = new Object();
+
+        // 1. Post bind runnable (off-main, queued for later execution).
+        assertTrue(gate.runIfActive(startGen,
+                () -> eng.bindServer(tok, true, apply -> gate.runIfActive(startGen, apply))));
+        assertEquals(1, mainQueue.size());
+
+        // 2. Run shutdown synchronously before the posted bind runnable executes.
+        gate.stop(() -> eng.clearServer(tok));
+
+        // 3. Execute posted bind runnable (and clear runnable).
+        while (!mainQueue.isEmpty()) mainQueue.poll().run();
+
+        // 4. serviceBound must remain false.
+        assertFalse("Posted bind runnable must not set serviceBound=true after shutdown", eng.isServiceBound());
+
+        // Also verify internal lifecycleGen guard blocks unguarded bindServer calls.
+        BrightnessEngine.Coordinator eng2 = new BrightnessEngine.Coordinator(
+                () -> 1000L, prefs, queuedMain, worker, hw, sink);
+        eng2.bindServer(tok, true);
+        eng2.clearServer(tok);
+        while (!mainQueue.isEmpty()) mainQueue.poll().run();
+        assertFalse("Unguarded posted bind runnable must not bind after clearServer", eng2.isServiceBound());
+    }
 }

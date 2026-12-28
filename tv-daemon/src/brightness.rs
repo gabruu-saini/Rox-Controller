@@ -21,7 +21,7 @@ pub trait CmdRunner {
         &self,
         program: &str,
         args: &[&str],
-        timeout: Duration,
+        deadline: Instant,
         cap: usize,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<CommandOutput, CmdError>;
@@ -34,11 +34,11 @@ impl CmdRunner for SystemRunner {
         &self,
         program: &str,
         args: &[&str],
-        timeout: Duration,
+        deadline: Instant,
         cap: usize,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<CommandOutput, CmdError> {
-        sys::run_checked(program, args, timeout, cap, cancelled)
+        sys::run_checked_until(program, args, deadline, cap, cancelled)
     }
 }
 
@@ -241,12 +241,12 @@ enum WriteErr {
     Failed,
 }
 
-fn cmd_timeout(deadline: Instant) -> Option<Duration> {
-    let rem = deadline.checked_duration_since(Instant::now())?;
-    if rem.is_zero() {
+fn cmd_deadline(deadline: Instant) -> Option<Instant> {
+    let now = Instant::now();
+    if now >= deadline {
         return None;
     }
-    Some(rem.min(PER_CMD_TIMEOUT))
+    Some(deadline.min(now + PER_CMD_TIMEOUT))
 }
 
 fn looks_denied(stderr: &str) -> bool {
@@ -271,11 +271,17 @@ fn run_read_decimal<R: CmdRunner>(
     key: &str,
     deadline: Instant,
 ) -> Result<u32, ReadErr> {
-    let Some(timeout) = cmd_timeout(deadline) else {
+    let Some(call_deadline) = cmd_deadline(deadline) else {
         return Err(ReadErr::Uncertain);
     };
     let never = || false;
-    let out = match runner.run(SETTINGS_BIN, &["get", "system", key], timeout, OUTPUT_CAP, &never) {
+    let out = match runner.run(
+        SETTINGS_BIN,
+        &["get", "system", key],
+        call_deadline,
+        OUTPUT_CAP,
+        &never,
+    ) {
         Ok(o) => o,
         Err(CmdError::Timeout) | Err(CmdError::Cancelled) => return Err(ReadErr::Uncertain),
         Err(CmdError::Spawn) | Err(CmdError::Truncated) | Err(CmdError::Wait) => {
@@ -312,11 +318,11 @@ fn run_write<R: CmdRunner>(
     args: &[&str],
     deadline: Instant,
 ) -> Result<(), WriteErr> {
-    let Some(timeout) = cmd_timeout(deadline) else {
+    let Some(call_deadline) = cmd_deadline(deadline) else {
         return Err(WriteErr::Uncertain);
     };
     let never = || false;
-    let out = match runner.run(program, args, timeout, OUTPUT_CAP, &never) {
+    let out = match runner.run(program, args, call_deadline, OUTPUT_CAP, &never) {
         Ok(o) => o,
         Err(CmdError::Timeout) | Err(CmdError::Cancelled) => return Err(WriteErr::Uncertain),
         Err(CmdError::Spawn) | Err(CmdError::Truncated) | Err(CmdError::Wait) => {
@@ -369,7 +375,11 @@ fn apply_set<R: CmdRunner>(
     let target_h = hardware_floor_level(value);
     let target_h_str = target_h.to_string();
 
-    if !state.owned {
+    let need_baseline = state.orig_mode.is_none()
+        && state.orig_level.is_none()
+        && !state.uncertain
+        && !state.owned;
+    if need_baseline {
         let (orig_mode, orig_level) = match read_pair(runner, deadline) {
             Ok(pair) => pair,
             Err(ReadErr::Denied) => return err(403, "denied"),
@@ -383,6 +393,8 @@ fn apply_set<R: CmdRunner>(
         }
         state.orig_mode = Some(orig_mode);
         state.orig_level = Some(orig_level);
+    } else if state.orig_mode.is_none() || state.orig_level.is_none() {
+        return err(503, "uncertain");
     }
 
     let orig_mode = state.orig_mode.unwrap_or(0);
@@ -397,7 +409,7 @@ fn apply_set<R: CmdRunner>(
     ) {
         return match e {
             WriteErr::Denied => {
-                if !state.owned {
+                if need_baseline {
                     state.orig_mode = None;
                     state.orig_level = None;
                 }
@@ -408,7 +420,7 @@ fn apply_set<R: CmdRunner>(
                 err(503, "uncertain")
             }
             WriteErr::Failed => {
-                if !state.owned {
+                if need_baseline {
                     state.orig_mode = None;
                     state.orig_level = None;
                 }
@@ -423,8 +435,12 @@ fn apply_set<R: CmdRunner>(
         &["put", "system", "screen_brightness", &target_h_str],
         deadline,
     ) {
-        // Attempt bounded rollback of owned mode when clean failure and safe original level.
-        if matches!(e, WriteErr::Denied | WriteErr::Failed) && !state.owned && orig_mode == 1 && orig_level >= 128 {
+        // Attempt bounded rollback of owned mode only when we captured a fresh baseline cleanly.
+        if matches!(e, WriteErr::Denied | WriteErr::Failed)
+            && need_baseline
+            && orig_mode == 1
+            && orig_level >= 128
+        {
             match run_write(
                 runner,
                 SETTINGS_BIN,
@@ -483,7 +499,11 @@ fn apply_set<R: CmdRunner>(
 }
 
 fn apply_reset<R: CmdRunner>(state: &mut State, runner: &R, deadline: Instant) -> (u16, String) {
-    if !state.owned && !state.uncertain {
+    if !state.owned
+        && !state.uncertain
+        && state.orig_mode.is_none()
+        && state.orig_level.is_none()
+    {
         return (200, "{\"ok\":true,\"released\":true}".to_string());
     }
     if state.uncertain {
@@ -613,11 +633,14 @@ mod tests {
             &self,
             program: &str,
             args: &[&str],
-            timeout: Duration,
+            deadline: Instant,
             cap: usize,
             _cancelled: &dyn Fn() -> bool,
         ) -> Result<CommandOutput, CmdError> {
-            assert!(timeout <= PER_CMD_TIMEOUT && timeout > Duration::ZERO);
+            let rem = deadline
+                .checked_duration_since(Instant::now())
+                .expect("command deadline must remain in the future");
+            assert!(rem <= PER_CMD_TIMEOUT && rem > Duration::ZERO);
             assert_eq!(cap, OUTPUT_CAP);
             assert!(program == SETTINGS_BIN || program == APPOPS_BIN);
             assert!(!args.contains(&"sh") && !args.contains(&"-c") && !args.contains(&"su"));
@@ -903,5 +926,76 @@ mod tests {
         assert_eq!(ctrl.grant_overlay(&ok).0, 503);
         assert_eq!(ctrl.apply(BrightnessCmd::Reset, &ok).0, 503);
         drop(locked);
+    }
+
+    #[test]
+    fn preserves_auto_baseline_across_uncertain_rollback_until_verified_reset() {
+        let ctrl = Controller::new();
+        // 1. First SET captures auto mode (1, 180); level write fails and rollback fails -> 503 uncertain.
+        let first_set = ScriptedRunner::new(vec![
+            ScriptedRunner::ok("1\n"),
+            ScriptedRunner::ok("180\n"),
+            ScriptedRunner::ok(""),
+            ScriptedRunner::fail(1, "level write boom"),
+            ScriptedRunner::fail(1, "rollback boom"),
+        ]);
+        let (c1, b1) = ctrl.apply(BrightnessCmd::Set(128), &first_set);
+        assert_eq!(c1, 503);
+        assert!(b1.contains("uncertain"));
+        assert_eq!(first_set.calls().len(), 5);
+
+        // 2. Second SET must NOT re-read modified system settings; it keeps original (1, 180) baseline.
+        let second_set = ScriptedRunner::new(vec![
+            ScriptedRunner::ok(""),      // put mode 0
+            ScriptedRunner::ok(""),      // put level 160
+            ScriptedRunner::ok("0\n"),   // verify mode
+            ScriptedRunner::ok("160\n"), // verify level
+        ]);
+        let (c2, b2) = ctrl.apply(BrightnessCmd::Set(64), &second_set);
+        assert_eq!(c2, 200);
+        assert_eq!(b2, "{\"ok\":true,\"value\":64,\"systemValue\":160,\"mode\":0}");
+        assert_eq!(second_set.calls().len(), 4);
+        assert_eq!(second_set.calls()[0].1, vec!["put", "system", "screen_brightness_mode", "0"]);
+        assert_eq!(second_set.calls()[1].1, vec!["put", "system", "screen_brightness", "160"]);
+        {
+            let st = ctrl.inner.lock().unwrap();
+            assert_eq!(st.orig_mode, Some(1));
+            assert_eq!(st.orig_level, Some(180));
+            assert!(st.owned);
+            assert!(!st.uncertain);
+        }
+
+        // 3. Verified RESET restores original auto mode (1) and level (180) and clears baseline.
+        let reset = ScriptedRunner::new(vec![
+            ScriptedRunner::ok("0\n"),
+            ScriptedRunner::ok("160\n"),
+            ScriptedRunner::ok(""),
+            ScriptedRunner::ok(""),
+            ScriptedRunner::ok("1\n"),
+            ScriptedRunner::ok("180\n"),
+        ]);
+        assert_eq!(ctrl.apply(BrightnessCmd::Reset, &reset), (200, "{\"ok\":true,\"released\":true}".to_string()));
+        assert_eq!(reset.calls()[2].1, vec!["put", "system", "screen_brightness", "180"]);
+        assert_eq!(reset.calls()[3].1, vec!["put", "system", "screen_brightness_mode", "1"]);
+        let st = ctrl.inner.lock().unwrap();
+        assert!(!st.owned && !st.uncertain && st.orig_mode.is_none() && st.orig_level.is_none());
+    }
+
+    #[test]
+    fn expired_instant_deadline_skips_spawn_via_system_runner() {
+        let marker = std::env::temp_dir().join(format!(
+            "rox_brightness_deadline_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&marker);
+        let cmd = format!("touch {}", marker.display());
+        let expired = Instant::now() - Duration::from_millis(25);
+        let runner = SystemRunner;
+        let res = run_write(&runner, "/bin/sh", &["-c", &cmd], expired);
+        assert!(matches!(res, Err(WriteErr::Uncertain)));
+        assert!(!marker.exists(), "expired deadline must not spawn child");
+        let direct = runner.run("/bin/sh", &["-c", &cmd], expired, OUTPUT_CAP, &|| false);
+        assert_eq!(direct, Err(CmdError::Timeout));
+        assert!(!marker.exists(), "SystemRunner must pass absolute Instant without rebasing");
     }
 }

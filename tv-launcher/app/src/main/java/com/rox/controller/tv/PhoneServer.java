@@ -198,7 +198,7 @@ final class PhoneServer {
         return lifecycleGate.runIfActive(startGen, () -> {
             tvdActive = hybrid;
             tvd.setHybridActive(hybrid);
-            brightness.bindServer(tvd, hybrid);
+            brightness.bindServer(tvd, hybrid, action -> lifecycleGate.runIfActive(startGen, action));
         });
     }
 
