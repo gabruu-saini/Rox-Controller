@@ -1676,8 +1676,12 @@ public class BrightnessEngineTest {
     }
 
     @Test public void concurrentMainPersistCannotRegressCommittedGrantAttempted() throws Exception {
-        // (a) Main calls onPermissionChanged() while grant worker holds prefsCommitLock inside prefs.save(att=true),
-        //     giving main's persistAsync a strictly higher reqSeq than grant's snapSeq; main's save finishes afterward.
+        // (a) Main calls onPermissionChanged() while grant worker holds prefsCommitLock inside prefs.save(att=true).
+        //     Because grantAttempted=true and snapSeq are updated atomically under prefsLock before prefs.save(),
+        //     a real pre-lock att=false capture with reqSeq >= snapSeq is unrepresentable without production test hooks.
+        //     Here main's persistAsync receives a strictly higher reqSeq than grant's snapSeq and executes its own
+        //     prefs.save() AFTER grant commits (not discarded by reqSeq < prefCommitSeq), verifying the commit path
+        //     preserves grantAttempted=true alongside everGranted=true.
         java.util.concurrent.CountDownLatch inGrantSave = new java.util.concurrent.CountDownLatch(1);
         java.util.concurrent.CountDownLatch releaseGrantSave = new java.util.concurrent.CountDownLatch(1);
         java.util.concurrent.atomic.AtomicBoolean holdFirstTrueSave = new java.util.concurrent.atomic.AtomicBoolean(true);
@@ -1746,7 +1750,10 @@ public class BrightnessEngineTest {
         assertFalse(grantThread.isAlive());
         assertTrue(persistedAttempted.get());
 
+        assertEquals(1, attemptedHistory.size());
         mainSaveTask.run();
+        assertEquals("Main's higher-seq save must execute rather than be discarded by reqSeq < prefCommitSeq",
+                2, attemptedHistory.size());
         while (!manualTasks.isEmpty()) manualTasks.remove(0).run();
         assertTrue("Persisted grantAttempted must remain true after main save", persistedAttempted.get());
         assertTrue(persistedGranted.get());
@@ -1758,8 +1765,9 @@ public class BrightnessEngineTest {
                     seenTrue && !b);
         }
 
-        // (b) Main calls persistAsync BEFORE grant worker acquires prefsLock; grant worker commits true first;
-        //     main's queued save runs afterward and must never regress persisted grantAttempted to false.
+        // (b) Main calls persistAsync BEFORE grant worker acquires prefsLock (older reqSeq < snapSeq); grant commits
+        //     true first, and main's queued save runs afterward and is safely discarded by the reqSeq < prefCommitSeq
+        //     guard so persisted grantAttempted never regresses to false.
         persistedAttempted.set(false);
         persistedGranted.set(false);
         attemptedHistory.clear();
@@ -1783,7 +1791,10 @@ public class BrightnessEngineTest {
         // Run grant worker to completion (commits grantAttempted=true), then run earlierMainSave afterward.
         grantTask2.run();
         assertTrue(persistedAttempted.get());
+        assertEquals(1, attemptedHistory.size());
         earlierMainSave.run();
+        assertEquals("Earlier main save (reqSeq < prefCommitSeq) must be discarded by commit guard",
+                1, attemptedHistory.size());
         while (!manualTasks.isEmpty()) manualTasks.remove(0).run();
         assertTrue("Earlier main save finishing after grant commit must keep grantAttempted=true",
                 persistedAttempted.get());
@@ -1850,5 +1861,170 @@ public class BrightnessEngineTest {
                 rollbackPersistedAtt.get());
         assertTrue(rollbackPersistedGr.get());
         assertFalse(eng3.wasOverlayGrantAttempted());
+    }
+
+    @Test public void explicit100BeforeProbeAndPrefLoadPreservesOrClearsByOwnership() {
+        List<Runnable> tasks = new ArrayList<>();
+        List<Runnable> scheduled = new ArrayList<>();
+        BrightnessEngine.Worker worker = new BrightnessEngine.Worker() {
+            @Override public void execute(Runnable r) { tasks.add(r); }
+            @Override public Object schedule(Runnable r, long delayMs) { scheduled.add(r); return r; }
+            @Override public void cancel(Object handle) { scheduled.remove(handle); }
+        };
+        FakeMain main = new FakeMain();
+        FakeSink sink = new FakeSink();
+        sink.canOv = true;
+
+        // (a) Durable hwPending=true + 50% -> 100% -> probe(true) -> load => dispatches 255 automatically.
+        FakePrefs prefsOwned = new FakePrefs();
+        prefsOwned.percent = 50;
+        prefsOwned.hwPending = true;
+        FakeHw hwOwned = new FakeHw();
+        hwOwned.capable = true;
+        hwOwned.nextSet = new TvdClient.Result(true, true, 200,
+                "{\"ok\":true,\"value\":255,\"systemValue\":255,\"mode\":0}");
+        BrightnessEngine.Coordinator engOwned = new BrightnessEngine.Coordinator(
+                () -> 1000L, prefsOwned, main, worker, hwOwned, sink);
+        engOwned.start();
+        engOwned.bindServer(new Object(), true);
+        Runnable loadOwned = tasks.remove(0);
+        Runnable probeOwned = tasks.remove(0);
+        engOwned.setHomeVisible(true);
+
+        assertTrue(engOwned.setPercent(50, false).isOk());
+        assertTrue(engOwned.setPercent(100, false).isOk());
+        assertTrue("Explicit 100% while !prefsLoaded must retain recovery intent",
+                engOwned.isHwWritePendingRecovery());
+        assertTrue(hwOwned.calls.isEmpty());
+
+        probeOwned.run();
+        assertFalse(engOwned.isPrefsLoaded());
+        assertTrue("Probe completing while !prefsLoaded must preserve explicit 100% recovery intent",
+                engOwned.isHwWritePendingRecovery());
+        assertTrue(hwOwned.calls.isEmpty());
+
+        loadOwned.run();
+        while (!tasks.isEmpty()) tasks.remove(0).run();
+        assertTrue(engOwned.isPrefsLoaded());
+        assertTrue("Durable hwPending=true with explicit 100% intent must schedule 255",
+                engOwned.hasQueuedHwWrite());
+        List<Runnable> copy = new ArrayList<>(scheduled);
+        scheduled.clear();
+        for (Runnable r : copy) r.run();
+        while (!tasks.isEmpty()) tasks.remove(0).run();
+        assertEquals(List.of("set:255"), hwOwned.calls);
+        assertFalse(engOwned.isHwWritePendingRecovery());
+        assertEquals(BrightnessPolicy.Hardware.WRITTEN, engOwned.snapshot().hardware);
+
+        // (b) Durable hwPending=false + 50% -> 100% -> probe(true) -> load => clears intent, zero 255 write.
+        tasks.clear();
+        scheduled.clear();
+        FakePrefs prefsUnowned = new FakePrefs();
+        prefsUnowned.percent = 100;
+        prefsUnowned.hwPending = false;
+        FakeHw hwUnowned = new FakeHw();
+        hwUnowned.capable = true;
+        BrightnessEngine.Coordinator engUnowned = new BrightnessEngine.Coordinator(
+                () -> 1000L, prefsUnowned, main, worker, hwUnowned, sink);
+        engUnowned.start();
+        engUnowned.bindServer(new Object(), true);
+        Runnable loadUnowned = tasks.remove(0);
+        Runnable probeUnowned = tasks.remove(0);
+        engUnowned.setHomeVisible(true);
+
+        assertTrue(engUnowned.setPercent(50, false).isOk());
+        assertTrue(engUnowned.setPercent(100, false).isOk());
+        assertTrue(engUnowned.isHwWritePendingRecovery());
+        probeUnowned.run();
+        assertTrue(engUnowned.isHwWritePendingRecovery());
+
+        loadUnowned.run();
+        while (!tasks.isEmpty()) tasks.remove(0).run();
+        assertTrue(engUnowned.isPrefsLoaded());
+        assertFalse("Durable hwPending=false must clear explicit 100% recovery intent",
+                engUnowned.isHwWritePendingRecovery());
+        assertFalse(engUnowned.hasQueuedHwWrite());
+        assertTrue("No unintended 255 write when hwPending=false", hwUnowned.calls.isEmpty());
+        copy = new ArrayList<>(scheduled);
+        scheduled.clear();
+        for (Runnable r : copy) r.run();
+        while (!tasks.isEmpty()) tasks.remove(0).run();
+        assertTrue(hwUnowned.calls.isEmpty());
+
+        // (c) Reverse ordering 50% -> probe(true) -> 100% -> load(hwPending=true) continues to dispatch 255.
+        tasks.clear();
+        scheduled.clear();
+        FakePrefs prefsRev = new FakePrefs();
+        prefsRev.percent = 50;
+        prefsRev.hwPending = true;
+        FakeHw hwRev = new FakeHw();
+        hwRev.capable = true;
+        hwRev.nextSet = new TvdClient.Result(true, true, 200,
+                "{\"ok\":true,\"value\":255,\"systemValue\":255,\"mode\":0}");
+        BrightnessEngine.Coordinator engRev = new BrightnessEngine.Coordinator(
+                () -> 1000L, prefsRev, main, worker, hwRev, sink);
+        engRev.start();
+        engRev.bindServer(new Object(), true);
+        Runnable loadRev = tasks.remove(0);
+        Runnable probeRev = tasks.remove(0);
+        engRev.setHomeVisible(true);
+
+        assertTrue(engRev.setPercent(50, false).isOk());
+        probeRev.run();
+        assertTrue(engRev.isHwWritePendingRecovery());
+        assertTrue(engRev.setPercent(100, false).isOk());
+        assertTrue(engRev.hasQueuedHwWrite());
+        loadRev.run();
+        while (!tasks.isEmpty()) tasks.remove(0).run();
+        copy = new ArrayList<>(scheduled);
+        scheduled.clear();
+        for (Runnable r : copy) r.run();
+        while (!tasks.isEmpty()) tasks.remove(0).run();
+        assertEquals(List.of("set:255"), hwRev.calls);
+        assertFalse(engRev.isHwWritePendingRecovery());
+        assertEquals(BrightnessPolicy.Hardware.WRITTEN, engRev.snapshot().hardware);
+    }
+
+    @Test public void pendingResetStillBeatsExplicit100OnInitialLoad() {
+        List<Runnable> tasks = new ArrayList<>();
+        List<Runnable> scheduled = new ArrayList<>();
+        BrightnessEngine.Worker worker = new BrightnessEngine.Worker() {
+            @Override public void execute(Runnable r) { tasks.add(r); }
+            @Override public Object schedule(Runnable r, long delayMs) { scheduled.add(r); return r; }
+            @Override public void cancel(Object handle) { scheduled.remove(handle); }
+        };
+        FakePrefs prefs = new FakePrefs();
+        prefs.percent = 50;
+        prefs.hwPending = true;
+        FakeMain main = new FakeMain();
+        FakeHw hw = new FakeHw();
+        hw.capable = true;
+        FakeSink sink = new FakeSink();
+        sink.canOv = true;
+        BrightnessEngine.Coordinator eng = new BrightnessEngine.Coordinator(
+                () -> 1000L, prefs, main, worker, hw, sink);
+        eng.start();
+        eng.bindServer(new Object(), true);
+        Runnable loadTask = tasks.remove(0);
+        Runnable probeTask = tasks.remove(0);
+        eng.setHomeVisible(true);
+
+        assertTrue(eng.setPercent(50, false).isOk());
+        assertTrue(eng.setPercent(100, false).isOk());
+        assertTrue(eng.isHwWritePendingRecovery());
+        assertTrue(eng.reset(false).isOk());
+        assertTrue(eng.isPendingHwReset());
+        probeTask.run();
+        loadTask.run();
+        while (!tasks.isEmpty()) tasks.remove(0).run();
+        List<Runnable> copy = new ArrayList<>(scheduled);
+        scheduled.clear();
+        for (Runnable r : copy) r.run();
+        while (!tasks.isEmpty()) tasks.remove(0).run();
+        assertEquals("pendingHwReset must stay strictly higher priority than explicit 100% recovery",
+                List.of("reset"), hw.calls);
+        assertFalse(eng.isPendingHwReset());
+        assertFalse(eng.isHwWritePendingRecovery());
+        assertFalse(prefs.hwPending);
     }
 }

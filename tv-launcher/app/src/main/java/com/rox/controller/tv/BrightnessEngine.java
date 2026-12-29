@@ -302,7 +302,13 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
                                     }
                                     persistAsync(percent, hwMayBeAdjusted || pendingHwReset,
                                             everGranted, false);
-                                    if (hwWritePendingRecovery && isHwEligibleCached()
+                                    if (percent == 100 && !savedHw && !hwMayBeAdjusted && !isDiskHwPending()) {
+                                        hwWritePendingRecovery = false;
+                                        if (hwStatus == BrightnessPolicy.Hardware.PENDING
+                                                && !hwOpInFlight && queuedHwValue == null && scheduledHw == null) {
+                                            refreshHwIdleStatus();
+                                        }
+                                    } else if (hwWritePendingRecovery && isHwEligibleCached()
                                             && !hwOpInFlight && queuedHwValue == null && scheduledHw == null
                                             && hwStatus != BrightnessPolicy.Hardware.DENIED
                                             && hwStatus != BrightnessPolicy.Hardware.FAILED) {
@@ -745,7 +751,7 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
                     queuedHwValue = null;
                     queuedHwReset = false;
                     queuedHwResetSeq = null;
-                    hwWritePendingRecovery = false;
+                    hwWritePendingRecovery = !prefsLoaded;
                     hwStatus = BrightnessPolicy.Hardware.UNAVAILABLE;
                 }
             } else {
@@ -854,7 +860,7 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
                             refreshHwIdleStatus();
                             if (!prefsLoaded) {
                                 if (finalCap && !pendingHwReset
-                                        && userActed && percent < 100 && !hwMayBeAdjusted
+                                        && userActed && (percent < 100 || hwWritePendingRecovery) && !hwMayBeAdjusted
                                         && !hwOpInFlight && queuedHwValue == null && scheduledHw == null
                                         && hwStatus != BrightnessPolicy.Hardware.DENIED
                                         && hwStatus != BrightnessPolicy.Hardware.FAILED) {
