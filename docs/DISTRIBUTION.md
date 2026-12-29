@@ -2,12 +2,12 @@
 
 ## 1. Identity, scope and preflight
 
-- **Phone app (`phone-app/app`):** `com.rox.controller`, `versionName 0.14.0`, `versionCode 16`, `minSdk 26`, `targetSdk 34`.
-- **TV companion launcher (`tv-launcher/app`):** `com.rox.controller.tv`, `versionName 0.14.0`, `versionCode 15`, `minSdk 28`, `targetSdk 28`.
-- **Native helper daemon (`tv-daemon`):** `tvd` `0.14.0`, Rust 2021, `std`-only (zero external crates).
+- **Phone app (`phone-app/app`):** `com.rox.controller`, `versionName 0.15.0`, `versionCode 17`, `minSdk 26`, `targetSdk 34`.
+- **TV companion launcher (`tv-launcher/app`):** `com.rox.controller.tv`, `versionName 0.15.0`, `versionCode 16`, `minSdk 28`, `targetSdk 28`.
+- **Native helper daemon (`tv-daemon`):** `tvd` `0.15.0`, Rust 2021, `std`-only (zero external crates).
 - **License & notices:** MIT license (retain `LICENSE` and `tv-launcher/LICENSE`).
 - **First-party code & dependencies:** Java 17 source with `android.useAndroidX=false` and zero proprietary SDKs. Runtime dependencies are Apache-licensed `dev.mobile:dadb:1.2.10` (transitively pulls Okio 2.10.0 and Kotlin stdlib-jdk8 1.9.20 via Kotlin BOM) and `com.google.zxing:core:3.5.3` on the phone app. JUnit 4.13.2 and `org.json:json:20240303` are test-only.
-- **Disclosures:** Optional opt-in diagnostics/bug reporting (previewed before sharing), optional bring-your-own-key (BYOK) cloud AI providers (requests leave the device when enabled), unencrypted HTTP LocalSend v2.1 receiver on a trusted LAN, user-approved Android debugging during guided setup, `REQUEST_INSTALL_PACKAGES` for self-updates/optional installs, offline `tv-bundle` assets in GitHub phone releases, and distinct phone/TV signers.
+- **Disclosures:** Optional opt-in diagnostics/bug reporting (previewed before sharing), optional bring-your-own-key (BYOK) cloud AI providers (requests leave the device when enabled), unencrypted HTTP LocalSend v2.1 receiver on a trusted LAN, user-approved Android debugging during guided setup, `REQUEST_INSTALL_PACKAGES` for self-updates/optional installs, offline `tv-bundle` assets in GitHub phone releases, and both `v0.15.0` release APKs share the same APK Signature Scheme v2 certificate (`CN=Rox Designs, O=Rox Designs, L=Hoshiarpur, ST=Punjab, C=IN`, SHA-256 `10261c1eddadcd61291d97b895f994c0f2ad5b6b0bca97842588054b25982a5c`).
 - **Pinned verification toolchain:** Temurin JDK `17.0.17+10`, Gradle `8.9` (`distributionSha256Sum=d725d707bfabd4dfdc958c624003b3c80accc03f7037b5122c4b1d0ef15cecab`), AGP `8.5.2`, Android SDK Platform `34`, Build Tools `34.0.0`, NDK `27.2.12479018` (API 28 clang), Rust `1.90.0`, `SOURCE_DATE_EPOCH=946684800`, `TZ=UTC`, `LC_ALL=C`.
 - **Scope:** Release preparation, pushing tags, issuing store submissions, and modifying versions are outside this change.
 
@@ -43,8 +43,8 @@ Inspect `releaseRuntimeClasspath` for unexpected dynamic versions, proprietary S
 ## 2. Signed GitHub release and IzzyOnDroid
 
 - Public repository: `https://github.com/gabruu-saini/Rox-Controller`
-- Release assets: reviewed signed bundled phone APK `RoxController-v<VERSION>.apk`, signed companion `RoxControllerTV-v<VERSION>.apk` (`<= 1,572,864` B), `tvd-armv7`, `tvd-aarch64`, and `SHA256SUMS.txt`. Do not upload debug, unsigned, or extra phone APKs sharing the `RoxController-v` prefix.
-- In a clean external release staging directory containing those four artifacts, set `V` to the approved dotted version:
+- Release assets: reviewed signed bundled phone APK `RoxController-v<VERSION>.apk`, signed companion `RoxControllerTV-v<VERSION>.apk` (`<= 1,572,864` B), `tvd-armv7`, `tvd-aarch64`, `deploy-tv-rust.sh` (5 payloads), and `SHA256SUMS.txt`. Do not upload debug, unsigned, or extra phone APKs sharing the `RoxController-v` prefix.
+- In a clean external release staging directory containing those five payloads, set `V` to the approved dotted version:
 
 ```bash
 set -euo pipefail
@@ -58,7 +58,7 @@ for f in "$phone" "$tv"; do
     "$BT/aapt" dump badging "$f" | grep '^package:'
 done
 test "$(stat -c %s "$tv")" -le 1572864
-sha256sum "$phone" "$tv" tvd-armv7 tvd-aarch64 > SHA256SUMS.txt
+sha256sum "$phone" "$tv" tvd-armv7 tvd-aarch64 deploy-tv-rust.sh > SHA256SUMS.txt
 sha256sum -c SHA256SUMS.txt
 ```
 
@@ -115,9 +115,9 @@ import json, re, urllib.parse
 with open("phone.json", encoding="utf-8") as fh:
     cfg = json.load(fh)
 p = re.compile(json.loads(cfg["additionalSettings"])["apkFilterRegEx"])
-assert p.fullmatch("RoxController-v0.14.0.apk")
-for wrong in ["RoxControllerTV-v0.14.0.apk","RoxController-v0.14.0-debug.apk",
-              "RoxController-v0.14.0-rc1.apk","SHA256SUMS.txt","tvd-armv7","app-release.apk"]:
+assert p.fullmatch("RoxController-v0.15.0.apk")
+for wrong in ["RoxControllerTV-v0.15.0.apk","RoxController-v0.15.0-debug.apk",
+              "RoxController-v0.15.0-rc1.apk","SHA256SUMS.txt","tvd-armv7","app-release.apk"]:
     assert not p.search(wrong)
 print("obtainium://app/"+urllib.parse.quote(json.dumps(cfg,separators=(",",":")),safe=""))
 PY
@@ -143,8 +143,8 @@ AutoName: Rox Controller
 RepoType: git
 Repo: https://github.com/gabruu-saini/Rox-Controller.git
 Builds:
-  - versionName: 0.14.0
-    versionCode: 16
+  - versionName: 0.15.0
+    versionCode: 17
     commit: REPLACE_WITH_REVIEWED_IMMUTABLE_COMMIT
     subdir: phone-app/app
     gradle:
@@ -154,11 +154,11 @@ Builds:
       - roxReproducible=true
 AutoUpdateMode: None
 UpdateCheckMode: None
-CurrentVersion: 0.14.0
-CurrentVersionCode: 16
+CurrentVersion: 0.15.0
+CurrentVersionCode: 17
 ```
 
-In a separate `fdroiddata` workspace once authorized, place under `metadata/com.rox.controller.yml` and run `fdroid lint com.rox.controller` and `fdroid build --test com.rox.controller:16`. Review [F-Droid Build Metadata Reference](https://f-droid.org/en/docs/Build_Metadata_Reference/), [Building Applications](https://f-droid.org/en/docs/Building_Applications/), and [Inclusion Policy](https://f-droid.org/en/docs/Inclusion_Policy/).
+In a separate `fdroiddata` workspace once authorized, place under `metadata/com.rox.controller.yml` and run `fdroid lint com.rox.controller` and `fdroid build --test com.rox.controller:17`. Review [F-Droid Build Metadata Reference](https://f-droid.org/en/docs/Build_Metadata_Reference/), [Building Applications](https://f-droid.org/en/docs/Building_Applications/), and [Inclusion Policy](https://f-droid.org/en/docs/Inclusion_Policy/).
 
 ### Full offline parity (`tv-bundle` + Rust `tvd`)
 

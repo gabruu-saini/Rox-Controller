@@ -2,6 +2,23 @@
 
 All notable changes to **Rox Controller** are documented here.
 
+## [0.15.0] - 2026-12-29
+### Added
+- **Keep Rox as Home Watchdog (#21):** Added opt-in, default-OFF Home watchdog powered by `tvd` (with explicit consent and turn-off check before restoring another Home launcher).
+- **LocalSend Storage Destinations (#21):** Added optional `Downloads`, `Pictures`, and USB save destinations alongside app-private default storage via loopback `tvd` helpers.
+- **Unified Brightness Controls (#23):** Added TV Quick Settings brightness slider (reaching `100%`) synced with a morphing Volume/Brightness split pill on the Phone Remote.
+- **Rox Studio (#23):** Added adaptive light and dark signature-red Rox Studio wallpapers coordinated across Material 3, Frosted, and Liquid themes.
+
+### Improved
+- **D-Pad Focus & Input-Menu Hardening:** Tightened TV launcher D-pad focus routing and input-menu handling across Quick Settings and Home transitions.
+- **Brightness Cap, Recovery & Rollback Safeguards:** Enforced a `<= 191/255` (~`74.9%`) software dim cap, hardened preference-load/reset recovery sequencing, and improved rollback handling when restoring another Home.
+- **Storage Validation, Atomic Writes & Watchdog Consent:** Added destination path validation, atomic write safety for LocalSend saves, and explicit status/consent wording when `tvd` is unavailable.
+- **Fastlane & Reproducible-Build Docs (#22):** Added Fastlane metadata, reproducible-build scripts, and distribution guidance for signed releases and FOSS catalogs.
+
+### Release
+- **Versions:** Phone `0.15.0` (`versionCode 17`), TV `0.15.0` (`versionCode 16`), Rust `tvd` `0.15.0`.
+- **Artifacts:** [Download v0.15.0](https://github.com/gabruu-saini/Rox-Controller/releases/tag/v0.15.0).
+
 ## [0.14.0] - 2026-12-27
 ### Added, Redesigned & Hardened
 - **Opt-In Diagnostics & Pure-Android Bug Reports (#16):** Added per-action opt-in TV Config Export with redacted JSON preview, private pure-Android `BugReportProvider` (zero AndroidX `FileProvider`) bundling a redacted screenshot and bounded session log, and foreground-only default-OFF Shake-to-Report.
