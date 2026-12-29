@@ -422,10 +422,7 @@ public final class LocalSendActivity extends Activity implements LocalSendReceiv
                         && fits(jpeg.size(), getFilesDir().getUsableSpace())) {
                     File added = Wallpapers.add(this, jpeg.toByteArray());
                     if (added != null) {
-                        JSONObject changes = new JSONObject().put("use_wallpaper", true);
-                        if ("stock".equals(RuntimeConfig.load(this).wallpaperMode)) changes.put("wallpaper_mode", "mixed");
-                        ok = RuntimeConfig.patch(this, changes) != null;
-                        Wallpapers.show(this, added.getName().replace(".jpg", ""));
+                        ok = Wallpapers.show(this, added.getName().replace(".jpg", ""));
                     }
                 }
             } catch (Exception ignored) {}

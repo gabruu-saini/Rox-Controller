@@ -82,20 +82,27 @@ final class TvdClient {
         final boolean shellOps;
         final boolean homeWatchdog;
         final boolean storageSave;
+        final boolean brightnessV1;
         final boolean validDaemon;
 
         PingInfo(int status, boolean reachable, String version, boolean shellOps) {
-            this(status, reachable, version, shellOps, false, false, false);
+            this(status, reachable, version, shellOps, false, false, false, false);
         }
 
         PingInfo(int status, boolean reachable, String version, boolean shellOps,
                  boolean homeWatchdog, boolean storageSave, boolean validDaemon) {
+            this(status, reachable, version, shellOps, homeWatchdog, storageSave, false, validDaemon);
+        }
+
+        PingInfo(int status, boolean reachable, String version, boolean shellOps,
+                 boolean homeWatchdog, boolean storageSave, boolean brightnessV1, boolean validDaemon) {
             this.status = status;
             this.reachable = reachable;
             this.version = version == null ? "" : version;
             this.shellOps = shellOps;
             this.homeWatchdog = homeWatchdog;
             this.storageSave = storageSave;
+            this.brightnessV1 = brightnessV1;
             this.validDaemon = validDaemon;
         }
     }
@@ -160,6 +167,7 @@ final class TvdClient {
             boolean shellOps = false;
             boolean homeWatchdog = false;
             boolean storageSave = false;
+            boolean brightnessV1 = false;
             boolean validDaemon = false;
             if (resp.code == 200) {
                 try {
@@ -172,16 +180,17 @@ final class TvdClient {
                     if (validDaemon) {
                         homeWatchdog = o.opt("homeWatchdog") instanceof Boolean hw && hw;
                         storageSave = o.opt("storageSave") instanceof Boolean ss && ss;
+                        brightnessV1 = o.opt("brightnessV1") instanceof Boolean bv && bv;
                     }
                 } catch (Exception ignored) {
                 }
             }
             PingInfo info = new PingInfo(resp.code, resp.code == 200, ver, shellOps,
-                    homeWatchdog, storageSave, validDaemon);
+                    homeWatchdog, storageSave, brightnessV1, validDaemon);
             lastPing = info;
             lastProbeAtMs = now;
             return info;
-        } catch (IOException e) {
+        } catch (IOException | RuntimeException e) {
             PingInfo info = new PingInfo(0, false, "", false);
             lastPing = info;
             lastProbeAtMs = now;
@@ -261,6 +270,107 @@ final class TvdClient {
             return postJson("/internal/dumpsys", new JSONObject().put("target", target).toString());
         } catch (Exception e) {
             return Result.unhandled();
+        }
+    }
+
+    boolean hasBrightnessV1() {
+        if (!hybridActive || secret.isEmpty()) return false;
+        PingInfo p = probe(false);
+        return p.reachable && p.validDaemon && p.brightnessV1;
+    }
+
+    /** Non-blocking capability read for main-thread reconciliation; never touches sockets. */
+    boolean hasBrightnessV1Cached() {
+        if (!hybridActive || secret.isEmpty()) return false;
+        PingInfo p = lastPing;
+        return p.reachable && p.validDaemon && p.brightnessV1;
+    }
+
+    /** Non-blocking cache-freshness check for scheduling asynchronous background refreshes. */
+    boolean isProbeCacheFresh() {
+        long last = lastProbeAtMs;
+        return last > 0 && (System.currentTimeMillis() - last) < probeCacheMs;
+    }
+
+    Result setBrightness(int valueByte) {
+        if (!hasBrightnessV1()) return Result.unhandled();
+        int v = BrightnessPolicy.clampByte(valueByte);
+        Result res = callBrightnessBounded("/internal/brightness", "{\"value\":" + v + "}");
+        if (!res.ok || res.uncertain) return res;
+        try {
+            JSONObject o = new JSONObject(res.body);
+            Object okRaw = o.opt("ok");
+            Object valObj = o.opt("value");
+            Object sysObj = o.opt("systemValue");
+            Object modeObj = o.opt("mode");
+            if (!Boolean.TRUE.equals(okRaw)
+                    || !(valObj instanceof Integer || valObj instanceof Long)
+                    || !(sysObj instanceof Integer || sysObj instanceof Long)
+                    || !(modeObj instanceof Integer || modeObj instanceof Long)) {
+                return Result.uncertain();
+            }
+            int rv = ((Number) valObj).intValue();
+            int sys = ((Number) sysObj).intValue();
+            int mode = ((Number) modeObj).intValue();
+            if (rv != v || !BrightnessPolicy.isValidHardwareResponse(v, mode, sys)) {
+                return Result.uncertain();
+            }
+            return res;
+        } catch (Exception ignored) {
+            return Result.uncertain();
+        }
+    }
+
+    Result resetBrightness() {
+        if (!hasBrightnessV1()) return Result.unhandled();
+        Result res = callBrightnessBounded("/internal/brightness", "{\"reset\":true}");
+        if (!res.ok || res.uncertain) return res;
+        try {
+            JSONObject o = new JSONObject(res.body);
+            if (!Boolean.TRUE.equals(o.opt("ok")) || !Boolean.TRUE.equals(o.opt("released"))) {
+                return Result.uncertain();
+            }
+            return res;
+        } catch (Exception ignored) {
+            return Result.uncertain();
+        }
+    }
+
+    Result grantBrightnessOverlay() {
+        if (!hasBrightnessV1()) return Result.unhandled();
+        Result res = callBrightnessBounded("/internal/brightness/overlay", "{\"allow\":true}");
+        if (!res.ok || res.uncertain) return res;
+        try {
+            JSONObject o = new JSONObject(res.body);
+            if (!Boolean.TRUE.equals(o.opt("ok"))) return Result.uncertain();
+            return res;
+        } catch (Exception ignored) {
+            return Result.uncertain();
+        }
+    }
+
+    private Result callBrightnessBounded(String path, String jsonBody) {
+        try {
+            HttpResp resp = transport.call("POST", path, jsonBody, secret, port);
+            if (resp.uncertain) {
+                markDown();
+                return Result.uncertain();
+            }
+            if (resp.code == 404) return Result.unhandled();
+            boolean bodyUncertain = resp.code == 503 && isUncertainErrorBody(resp.body);
+            return new Result(true, resp.code == 200, resp.code, resp.body, bodyUncertain);
+        } catch (IOException e) {
+            markDown();
+            return Result.uncertain();
+        }
+    }
+
+    static boolean isUncertainErrorBody(String body) {
+        if (body == null || body.isEmpty()) return false;
+        try {
+            return "uncertain".equals(new JSONObject(body).optString("error", ""));
+        } catch (Exception ignored) {
+            return false;
         }
     }
 
@@ -382,7 +492,8 @@ final class TvdClient {
             os.flush();
 
             return readBoundedHttpResp(s.getInputStream(),
-                    path.startsWith("/internal/watchdog") ? 4096 : 256 * 1024);
+                    (path.startsWith("/internal/watchdog") || path.startsWith("/internal/brightness"))
+                            ? 4096 : 256 * 1024);
         }
     }
 
@@ -426,7 +537,7 @@ final class TvdClient {
         }
     }
 
-    private static HttpResp readBoundedHttpResp(InputStream in, int maxBytes) throws IOException {
+    static HttpResp readBoundedHttpResp(InputStream in, int maxBytes) throws IOException {
         ByteArrayOutputStream bo = new ByteArrayOutputStream();
         byte[] buf = new byte[4096];
         int n;
@@ -444,7 +555,20 @@ final class TvdClient {
         int nl = head.indexOf("\r\n");
         String statusLine = nl < 0 ? head : head.substring(0, nl);
         String[] parts = statusLine.split(" ");
-        int code = parts.length >= 2 ? Integer.parseInt(parts[1]) : 0;
+        if (parts.length < 2) throw new IOException("malformed status line");
+        String statusToken = parts[1];
+        if (statusToken.length() != 3
+                || !isAsciiDigit(statusToken.charAt(0))
+                || !isAsciiDigit(statusToken.charAt(1))
+                || !isAsciiDigit(statusToken.charAt(2))) {
+            throw new IOException("malformed status code");
+        }
+        int code = Integer.parseInt(statusToken);
+        if (code < 100 || code > 599) throw new IOException("invalid status code");
         return new HttpResp(code, respBody);
+    }
+
+    private static boolean isAsciiDigit(char c) {
+        return c >= '0' && c <= '9';
     }
 }

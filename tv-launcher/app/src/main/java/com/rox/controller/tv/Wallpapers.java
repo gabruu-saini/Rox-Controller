@@ -25,8 +25,17 @@ final class Wallpapers {
     }
 
     static final int MAX_PHOTOS = 60;
+    // Shared intra-process lock guarding all pending_photo_id reads, writes, and compare-and-clear calls.
+    // AndroidManifest.xml declares no android:process attributes, so HomeActivity, LocalSendActivity,
+    // PhoneService, and PhoneStarter share one TV launcher process (not multi-process safe).
+    static final Object PENDING_PHOTO_LOCK = new Object();
     private static volatile Listener listener;
-    private static final Handler main = new Handler(Looper.getMainLooper());
+    private static volatile Handler main;
+
+    interface PendingPhotoStore {
+        String get();
+        void remove();
+    }
 
     private Wallpapers() {}
 
@@ -122,10 +131,72 @@ final class Wallpapers {
         return true;
     }
 
-    /** Puts a photo on screen now. */
-    static void show(Context c, String id) {
+    /** Puts an existing user photo on screen now, updating mode from stock/rox to mixed if needed. */
+    static boolean show(Context c, String id) {
         File f = photo(c, id);
-        if (f != null) notifyChanged(f);
+        if (f == null) return false;
+        try {
+            RuntimeConfig.Config cur = RuntimeConfig.load(c);
+            String targetMode = WallpaperPlaylist.nextModeForExplicitShow(cur.wallpaperMode);
+            org.json.JSONObject changes = new org.json.JSONObject().put("use_wallpaper", true);
+            if (!targetMode.equals(cur.wallpaperMode)) {
+                changes.put("wallpaper_mode", targetMode);
+            }
+            if (RuntimeConfig.patch(c, changes) == null) return false;
+            synchronized (PENDING_PHOTO_LOCK) {
+                c.getSharedPreferences("home", Context.MODE_PRIVATE)
+                        .edit().putString("pending_photo_id", id).commit();
+            }
+            notifyChanged(f);
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    static String peekPendingPhotoId(Context c) {
+        synchronized (PENDING_PHOTO_LOCK) {
+            return c.getSharedPreferences("home", Context.MODE_PRIVATE)
+                    .getString("pending_photo_id", null);
+        }
+    }
+
+    static boolean consumePendingPhotoIdIfEquals(PendingPhotoStore store, String expectedPhotoId) {
+        return consumePendingPhotoIdIfEquals(PENDING_PHOTO_LOCK, store, expectedPhotoId);
+    }
+
+    static boolean consumePendingPhotoIdIfEquals(Object lock, PendingPhotoStore store, String expectedPhotoId) {
+        if (store == null || expectedPhotoId == null) return false;
+        synchronized (lock == null ? PENDING_PHOTO_LOCK : lock) {
+            String current = store.get();
+            if (!expectedPhotoId.equals(current)) {
+                return false;
+            }
+            store.remove();
+            return true;
+        }
+    }
+
+    static boolean consumePendingPhotoIdIfEquals(Context c, String expectedPhotoId) {
+        if (c == null || expectedPhotoId == null) return false;
+        android.content.SharedPreferences p = c.getSharedPreferences("home", Context.MODE_PRIVATE);
+        return consumePendingPhotoIdIfEquals(new PendingPhotoStore() {
+            @Override public String get() {
+                return p.getString("pending_photo_id", null);
+            }
+            @Override public void remove() {
+                p.edit().remove("pending_photo_id").apply();
+            }
+        }, expectedPhotoId);
+    }
+
+    static String consumePendingPhotoId(Context c) {
+        synchronized (PENDING_PHOTO_LOCK) {
+            android.content.SharedPreferences p = c.getSharedPreferences("home", Context.MODE_PRIVATE);
+            String id = p.getString("pending_photo_id", null);
+            if (id != null) p.edit().remove("pending_photo_id").apply();
+            return id;
+        }
     }
 
     private static boolean isImage(byte[] jpeg) {
@@ -143,8 +214,22 @@ final class Wallpapers {
         if (!tmp.renameTo(f)) throw new java.io.IOException("rename failed");
     }
 
+    private static Handler mainHandler() {
+        Handler h = main;
+        if (h == null) {
+            synchronized (Wallpapers.class) {
+                h = main;
+                if (h == null) {
+                    h = new Handler(Looper.getMainLooper());
+                    main = h;
+                }
+            }
+        }
+        return h;
+    }
+
     private static void notifyChanged(File added) {
-        main.post(() -> {
+        mainHandler().post(() -> {
             Listener l = listener;
             if (l != null) l.onWallpapersChanged(added);
         });

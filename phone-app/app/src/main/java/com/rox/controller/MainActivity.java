@@ -259,6 +259,23 @@ public final class MainActivity extends Activity {
     private MouseView mouseView;
     private SlidingSegView remoteSeg;
 
+    private SplitPillRow splitPillRow;
+    private int splitPillSide = SplitPillState.SIDE_VOLUME;
+    private String splitPillPeer = "";
+    private String pairRecordId = "";
+    private String pairRecordBinding = "";
+    private BrightnessControl brightnessControl;
+    private final BrightnessControl.Observer brightnessObserver = new BrightnessControl.Observer() {
+        @Override public void onState(int percent, boolean known, String scope, String hardware, boolean sending) {
+            if (splitPillRow != null) splitPillRow.updateBrightnessState(percent, known);
+        }
+        @Override public void onFeedback(String message, boolean isError) {
+            toast(message);
+        }
+        @Override public void onUnauth() {
+            forgetLocal();
+        }
+    };
     private FrameLayout volMuteBtn;
     private UiKit.IconView volMuteIcon;
     private SeekBar volSeek;
@@ -399,6 +416,63 @@ public final class MainActivity extends Activity {
         String ip = prefs.getString("tv_ip", DEFAULT_TV_IP);
         String token = SecureKeyStore.getSecret(prefs, "token");
         api = new TvApi(ip, token);
+        brightnessControl = new BrightnessControl(
+                SystemClock::uptimeMillis,
+                new BrightnessControl.Scheduler() {
+                    @Override public void postDelayed(Runnable task, long delayMs) { main.postDelayed(task, delayMs); }
+                    @Override public void remove(Runnable task) { main.removeCallbacks(task); }
+                },
+                new BrightnessControl.Transport() {
+                    @Override public boolean isPaired() { return !api.getToken().isEmpty(); }
+                    @Override public String peerKey() { return api.getHost() + "|" + api.getToken(); }
+                    @Override public boolean get(BrightnessControl.Callback cb) {
+                        TvApi peer = api.pairedSnapshot();
+                        if (peer == null || destroyed || netPool.isShutdown()) return false;
+                        try {
+                            netPool.execute(() -> {
+                                TvApi.ApiResponse r = peer.brightness();
+                                main.post(() -> cb.onComplete(r.code, r.json, r.message()));
+                            });
+                            return true;
+                        } catch (java.util.concurrent.RejectedExecutionException e) {
+                            return false;
+                        }
+                    }
+                    @Override public boolean setPercent(int percent, BrightnessControl.Callback cb) {
+                        TvApi peer = api.pairedSnapshot();
+                        if (peer == null || destroyed || netPool.isShutdown()) return false;
+                        try {
+                            netPool.execute(() -> {
+                                TvApi.ApiResponse r = peer.setBrightness(percent);
+                                main.post(() -> cb.onComplete(r.code, r.json, r.message()));
+                            });
+                            return true;
+                        } catch (java.util.concurrent.RejectedExecutionException e) {
+                            return false;
+                        }
+                    }
+                    @Override public boolean reset(BrightnessControl.Callback cb) {
+                        TvApi peer = api.pairedSnapshot();
+                        if (peer == null || destroyed || netPool.isShutdown()) return false;
+                        try {
+                            netPool.execute(() -> {
+                                TvApi.ApiResponse r = peer.resetBrightness();
+                                main.post(() -> cb.onComplete(r.code, r.json, r.message()));
+                            });
+                            return true;
+                        } catch (java.util.concurrent.RejectedExecutionException e) {
+                            return false;
+                        }
+                    }
+                });
+        if (savedInstanceState != null) {
+            String savedPeerId = savedInstanceState.getString("split_pill_peer_id", "");
+            String curPeerId = currentPairRecordId();
+            splitPillSide = SplitPillState.restoreSide(savedPeerId, curPeerId,
+                    savedInstanceState.getInt("split_pill_side", SplitPillState.SIDE_VOLUME));
+            splitPillPeer = (splitPillSide == SplitPillState.SIDE_VOLUME && !savedPeerId.equals(curPeerId))
+                    ? "" : savedPeerId;
+        }
         tvDisplay = new TvDisplayControls(this, api);
         diagnostics = new PhoneDiagnostics(this, prefs, api, netPool,
                 () -> pairingBusy || qrPairing || pairScreen.isShown() || (aiKeyInput != null && aiKeyInput.isShown()),
@@ -489,6 +563,47 @@ public final class MainActivity extends Activity {
     }
 
     @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        if (splitPillRow != null) {
+            splitPillSide = splitPillRow.selectedSide();
+            splitPillPeer = currentPairRecordId();
+        }
+        outState.putInt("split_pill_side", splitPillSide);
+        outState.putString("split_pill_peer_id", splitPillPeer);
+    }
+
+    private String currentPairRecordId() {
+        String tok = api.getToken();
+        if (tok == null || tok.isEmpty()) return "";
+        String binding = api.getHost() + "|" + tok;
+        if (binding.equals(pairRecordBinding) && !pairRecordId.isEmpty()) {
+            return pairRecordId;
+        }
+        String saved = prefs.getString("pair_record_id", "");
+        if (saved.isEmpty()) {
+            saved = SplitPillState.newOpaquePeerId();
+            prefs.edit().putString("pair_record_id", saved).apply();
+        }
+        pairRecordBinding = binding;
+        pairRecordId = saved;
+        return saved;
+    }
+
+    private void rotatePairRecordId() {
+        String tok = api.getToken();
+        String fresh = (tok == null || tok.isEmpty()) ? "" : SplitPillState.newOpaquePeerId();
+        pairRecordId = fresh;
+        pairRecordBinding = (tok == null || tok.isEmpty()) ? "" : (api.getHost() + "|" + tok);
+        splitPillSide = SplitPillState.SIDE_VOLUME;
+        splitPillPeer = fresh;
+        SharedPreferences.Editor ed = prefs.edit();
+        if (fresh.isEmpty()) ed.remove("pair_record_id");
+        else ed.putString("pair_record_id", fresh);
+        ed.apply();
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
         activityResumed = true;
@@ -503,6 +618,7 @@ public final class MainActivity extends Activity {
             } else if (TAB_REMOTE.equals(currentTab)) {
                 checkRemote();
                 loadNowPlaying();
+                if (brightnessControl != null) brightnessControl.refreshIfStale();
                 if (fullNowCard != null) fullNowCard.resumeAnimationsIfNeeded();
             } else if (TAB_MORE.equals(currentTab)) {
                 loadHealth();
@@ -526,12 +642,19 @@ public final class MainActivity extends Activity {
         main.removeCallbacks(nowPoll);
         main.removeCallbacks(imePoll);
         main.removeCallbacks(volFlushRunnable);
+        if (brightnessControl != null) brightnessControl.onPauseOrTabExit();
+        if (splitPillRow != null) splitPillRow.settle();
         safeFastExec(api::closeFast);
     }
 
     @Override
     protected void onDestroy() {
         destroyed = true;
+        if (brightnessControl != null) {
+            brightnessControl.removeObserver(brightnessObserver);
+            brightnessControl.clearPeer();
+        }
+        if (splitPillRow != null) splitPillRow.settle();
         tvDisplay.close();
         diagnostics.onDestroy();
         if (isFinishing()) {
@@ -1190,59 +1313,73 @@ public final class MainActivity extends Activity {
         navRowLp.topMargin = dp(10);
         root.addView(navRow, navRowLp);
 
-        // Smooth M3 Volume slider pill (Mute · − · thick smooth SeekBar · + · live level)
-        LinearLayout volRow = new LinearLayout(this);
-        volRow.setOrientation(LinearLayout.HORIZONTAL);
-        volRow.setGravity(Gravity.CENTER_VERTICAL);
-        volRow.setBackground(UiKit.shape(this, colors.surfaceContainer, 99));
-        volRow.setPadding(dp(4), dp(4), dp(12), dp(4));
-
-        volMuteBtn = new FrameLayout(this);
-        volMuteBtn.setBackground(UiKit.ripple(this, colors.surfaceHigh, 19, colors.ripple));
-        volMuteIcon = new UiKit.IconView(this, UiKit.IconView.VOLUP, colors.onSurface);
-        volMuteBtn.addView(volMuteIcon, new FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER));
-        volMuteBtn.setContentDescription("Mute or unmute");
-        volMuteBtn.setOnClickListener(v -> pressKey("mute", true));
-        UiKit.attachExpressivePress(volMuteBtn);
-        volRow.addView(volMuteBtn, new LinearLayout.LayoutParams(dp(48), dp(48)));
-
-        volSeek = new SeekBar(this);
-        volSeek.setContentDescription("TV volume");
-        volSeek.setMax(volMax);
-        volSeek.setSplitTrack(false);
+        // Morphing M3/Glass Split Pill: TV Volume (left) <-> TV Brightness (right), fixed 56 dp height
+        String curPeerId = currentPairRecordId();
+        int initialSide = SplitPillState.restoreSide(splitPillPeer, curPeerId, splitPillSide);
+        splitPillPeer = curPeerId;
+        if (splitPillRow != null && brightnessControl != null) {
+            brightnessControl.removeObserver(brightnessObserver);
+        }
+        splitPillRow = new SplitPillRow(this, colors, initialSide, volMax, new SplitPillRow.Callbacks() {
+            @Override public void onMuteClick() {
+                pressKey("mute", true);
+            }
+            @Override public void onBrightnessExpanded() {
+                splitPillSide = SplitPillState.SIDE_BRIGHTNESS;
+                if (brightnessControl != null) brightnessControl.refreshIfStale();
+            }
+            @Override public void onBrightnessReset() {
+                if (brightnessControl != null) brightnessControl.reset();
+            }
+            @Override public void onBrightnessStartDrag() {
+                if (brightnessControl != null) brightnessControl.onUserStartDrag();
+            }
+            @Override public void onBrightnessProgress(int percent, boolean fromUser, boolean dragging) {
+                if (!fromUser || brightnessControl == null) return;
+                if (dragging) brightnessControl.onUserProgress(percent);
+                else brightnessControl.onUserKeyOrA11yChange(percent);
+            }
+            @Override public void onBrightnessStopDrag(int percent) {
+                if (brightnessControl != null) brightnessControl.onUserStopDrag(percent);
+            }
+            @Override public void onHaptic() {
+                UiKit.haptic(MainActivity.this, hapticsEnabled, false);
+            }
+        });
+        volMuteBtn = splitPillRow.volMuteBtn;
+        volMuteIcon = splitPillRow.volMuteIcon;
+        volSeek = splitPillRow.volSeek;
+        volValText = splitPillRow.volValText;
         styleM3SeekBar(volSeek);
-        volSeek.setPadding(dp(12), 0, dp(12), 0);
+        styleM3SeekBar(splitPillRow.brightSeek);
         volSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
             public void onProgressChanged(SeekBar sb, int progress, boolean fromUser) {
                 volValText.setText(String.valueOf(progress));
+                if (splitPillRow != null) splitPillRow.updateVolumeSemantics(progress, lastMuted);
                 if (fromUser) scheduleVolumeSend(progress, false);
             }
             @Override
             public void onStartTrackingTouch(SeekBar sb) {
                 volDragging = true;
+                if (splitPillRow != null) splitPillRow.setVolumeDragging(true);
             }
             @Override
             public void onStopTrackingTouch(SeekBar sb) {
                 volDragging = false;
+                if (splitPillRow != null) splitPillRow.setVolumeDragging(false);
                 scheduleVolumeSend(sb.getProgress(), true);
                 UiKit.haptic(MainActivity.this, hapticsEnabled, false);
             }
         });
-        volRow.addView(volSeek, new LinearLayout.LayoutParams(0, dp(48), 1f));
-
-        volValText = new TextView(this);
-        volValText.setText("—");
-        volValText.setTextColor(colors.onSurfaceVariant);
-        volValText.setTextSize(12.5f);
-        volValText.setTypeface(UiKit.sansMedium());
-        volValText.setGravity(Gravity.CENTER);
-        volRow.addView(volValText, new LinearLayout.LayoutParams(dp(26), ViewGroup.LayoutParams.WRAP_CONTENT));
+        if (brightnessControl != null) {
+            brightnessControl.addObserver(brightnessObserver);
+        }
 
         LinearLayout.LayoutParams vsLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(56));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(SplitPillState.HEIGHT_DP));
         vsLp.topMargin = dp(8);
-        root.addView(volRow, vsLp);
+        root.addView(splitPillRow, vsLp);
 
         // Connected M3 Expressive Media transport pill
         LinearLayout mediaGroup = new LinearLayout(this);
@@ -1877,7 +2014,7 @@ public final class MainActivity extends Activity {
                 this, colors,
                 "TV Settings", "Audio, display, HDMI, Private DNS & power",
                 "Open", colors.secondaryContainer, colors.onSecondaryContainer, 22, 6,
-                () -> new TvSettingsDialog(this, colors, api, netPool, hapticsEnabled).show());
+                () -> new TvSettingsDialog(this, colors, api, netPool, hapticsEnabled, brightnessControl).show());
         box.addView(tvSetRow);
 
         LinearLayout aiRow = MoreAdvancedSheet.buildCompactMoreRow(
@@ -2523,10 +2660,18 @@ public final class MainActivity extends Activity {
         }
         main.removeCallbacks(remotePoll);
         main.removeCallbacks(nowPoll);
+        if (!TAB_REMOTE.equals(tab)) {
+            if (brightnessControl != null) brightnessControl.onPauseOrTabExit();
+            if (splitPillRow != null) {
+                splitPillSide = splitPillRow.selectedSide();
+                splitPillRow.settle();
+            }
+        }
         if (!simpleMode && !api.getToken().isEmpty()) {
             if (TAB_REMOTE.equals(tab)) {
                 checkRemote();
                 loadNowPlaying();
+                if (brightnessControl != null) brightnessControl.refreshIfStale();
             } else if (TAB_PHOTOS.equals(tab)) {
                 tvDisplay.refresh();
             } else if (TAB_MORE.equals(tab)) {
@@ -2699,6 +2844,7 @@ public final class MainActivity extends Activity {
                         pairBtn.setAlpha(1f);
                         pairWaitText.setVisibility(View.GONE);
                         api.setToken(tok);
+                        rotatePairRecordId();
                         SecureKeyStore.putSecret(prefs, "token", tok);
                         safeFastExec(api::warmFast);
                         UiKit.haptic(this, hapticsEnabled, true);
@@ -2729,6 +2875,12 @@ public final class MainActivity extends Activity {
         main.removeCallbacks(nowPoll);
         main.removeCallbacks(imePoll);
         main.removeCallbacks(volFlushRunnable);
+        if (brightnessControl != null) brightnessControl.clearPeer();
+        splitPillSide = SplitPillState.SIDE_VOLUME;
+        splitPillPeer = "";
+        pairRecordId = "";
+        pairRecordBinding = "";
+        prefs.edit().remove("pair_record_id").apply();
         imeActive = false;
         imeDismissed = false;
         imeFalseStreak = 0;
@@ -4159,6 +4311,9 @@ public final class MainActivity extends Activity {
                 }
                 if (r.isOk() && r.json != null) {
                     applyVolumeState(r.json);
+                    if (brightnessControl != null && r.json.has("brightnessState")) {
+                        brightnessControl.seedFromSnapshotJson(r.json.optJSONObject("brightnessState"));
+                    }
                     boolean active = r.json.optBoolean("active", false);
                     boolean playing = r.json.optBoolean("playing", false);
                     boolean buffering = r.json.optBoolean("buffering", false);
@@ -4200,10 +4355,12 @@ public final class MainActivity extends Activity {
             volSeek.setProgress(cur);
             volValText.setText(muted ? "0" : String.valueOf(cur));
         }
-        volMuteIcon.setIconAndTint(muted ? UiKit.IconView.MUTE : UiKit.IconView.VOLUP,
+        volMuteIcon.setIconAndTint(muted ? UiKit.IconView.MUTE : UiKit.IconView.SPEAKER,
                 muted ? colors.error : colors.onSurface);
-        volMuteBtn.setBackground(UiKit.ripple(this,
-                muted ? colors.errorContainer : colors.surfaceHigh, 19, colors.ripple));
+        volMuteBtn.setBackground(splitPillRow != null
+                ? splitPillRow.volumeMuteBackground(muted ? colors.errorContainer : colors.surfaceHigh)
+                : UiKit.ripple(this, muted ? colors.errorContainer : colors.surfaceHigh, 24, colors.ripple));
+        if (splitPillRow != null) splitPillRow.updateVolumeSemantics(cur >= 0 ? cur : lastVol, muted);
     }
 
     private void scheduleVolumeSend(int v, boolean immediate) {
@@ -4234,7 +4391,11 @@ public final class MainActivity extends Activity {
                 if (r.isOk() && r.json != null && !volDragging && pendingVol < 0) {
                     applyVolumeState(r.json);
                 }
-                if (pendingVol >= 0) pumpVolume();
+                if (pendingVol >= 0) {
+                    long elapsed = SystemClock.uptimeMillis() - lastVolSendAt;
+                    if (elapsed >= 45 || !volDragging) pumpVolume();
+                    else main.postDelayed(volFlushRunnable, 45 - elapsed);
+                }
             });
         });
     }
@@ -5150,6 +5311,7 @@ public final class MainActivity extends Activity {
                     String tok = res.json.optString("token");
                     main.post(() -> {
                         api.setToken(tok);
+                        rotatePairRecordId();
                         SecureKeyStore.putSecret(prefs, "token", tok);
                         prefs.edit()
                                 .putString("tv_ip", pair.host)

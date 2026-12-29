@@ -1,3 +1,4 @@
+mod brightness;
 mod input;
 mod storage;
 mod sys;
@@ -38,6 +39,7 @@ struct Shared {
     tokens: RwLock<TokenState>,
     watchdog: Option<WatchdogHandle>,
     save_permit: storage::SavePermit,
+    brightness: brightness::Controller,
 }
 
 struct Req {
@@ -148,6 +150,7 @@ fn main() {
         }),
         watchdog: watchdog_owner.as_ref().map(|w| w.handle()),
         save_permit: storage::SavePermit::new(),
+        brightness: brightness::Controller::new(),
     });
 
     // Bounded worker pool (no unbounded thread spawning under burst traffic)
@@ -222,6 +225,17 @@ fn handle_conn(stream: TcpStream, st: &Shared) {
         if req.path.starts_with("/internal/") {
             if authorize_internal_request(is_loopback, &req.path, &req, &st.cfg.secret) != Some(200) {
                 let _ = send_json(&mut writer, 403, "{\"ok\":false,\"error\":\"forbidden\"}", false);
+                return;
+            }
+            if req.path == "/internal/brightness" || req.path == "/internal/brightness/overlay" {
+                handle_internal_brightness_route(
+                    &req,
+                    content_len,
+                    has_content_len,
+                    &mut reader,
+                    st,
+                    &mut writer,
+                );
                 return;
             }
             if req.path == "/internal/storage/save" {
@@ -304,6 +318,10 @@ fn handle_conn(stream: TcpStream, st: &Shared) {
         let auth_ok = is_open || check_token(&req, st);
         let max_len = if req.path == "/api/watchdog" && auth_ok {
             if req.method == "GET" { 0 } else { MAX_WATCHDOG_BODY }
+        } else if req.path == "/api/brightness" && auth_ok {
+            if req.method == "GET" { 0 } else { brightness::MAX_BODY }
+        } else if req.path == "/api/settings/display" && auth_ok {
+            4096
         } else if is_open {
             MAX_OPEN_BODY
         } else if auth_ok {
@@ -313,7 +331,7 @@ fn handle_conn(stream: TcpStream, st: &Shared) {
         };
         if content_len > max_len {
             let (code, msg) = if auth_ok {
-                if req.path == "/api/watchdog" && req.method == "GET" {
+                if (req.path == "/api/watchdog" || req.path == "/api/brightness") && req.method == "GET" {
                     (400, "{\"ok\":false,\"error\":\"invalid_request\"}")
                 } else {
                     (413, "{\"ok\":false,\"error\":\"too_large\"}")
@@ -473,12 +491,77 @@ fn handle_internal_storage_save(
     }
 }
 
-fn build_ping_json(in_ok: bool, m_ok: bool, home_watchdog: bool, storage_save: bool) -> String {
+fn handle_internal_brightness_route(
+    req: &Req,
+    content_len: u64,
+    has_content_len: bool,
+    reader: &mut BufReader<TcpStream>,
+    st: &Shared,
+    out: &mut TcpStream,
+) {
+    if req.method != "POST" {
+        let _ = send_json(out, 405, "{\"ok\":false,\"error\":\"method_not_allowed\"}", false);
+        return;
+    }
+    let is_overlay = req.path == "/internal/brightness/overlay";
+    let expected_target = if is_overlay {
+        "/internal/brightness/overlay"
+    } else {
+        "/internal/brightness"
+    };
+    if req.raw_target != expected_target
+        || !req.query.is_empty()
+        || req.headers.contains_key("expect")
+        || !has_content_len
+    {
+        let _ = send_json(out, 400, "{\"ok\":false,\"error\":\"invalid_request\"}", false);
+        return;
+    }
+    if !is_json_content_type(req.headers.get("content-type").map(|s| s.as_str())) {
+        let _ = send_json(out, 415, "{\"ok\":false,\"error\":\"unsupported_type\"}", false);
+        return;
+    }
+    if content_len > brightness::MAX_BODY {
+        let _ = send_json(out, 413, "{\"ok\":false,\"error\":\"too_large\"}", false);
+        return;
+    }
+    if !capabilities_ok(&st.cfg) {
+        let _ = send_json(out, 503, "{\"ok\":false,\"error\":\"unavailable\"}", false);
+        return;
+    }
+    let mut body = Vec::new();
+    if !read_body(reader, content_len as usize, &mut body) {
+        return;
+    }
+    let runner = brightness::SystemRunner;
+    let (code, resp) = if is_overlay {
+        if brightness::parse_overlay_body(&body).is_none() {
+            (400, "{\"ok\":false,\"error\":\"invalid_request\"}".to_string())
+        } else {
+            st.brightness.grant_overlay(&runner)
+        }
+    } else {
+        match brightness::parse_brightness_body(&body) {
+            Some(cmd) => st.brightness.apply(cmd, &runner),
+            None => (400, "{\"ok\":false,\"error\":\"invalid_request\"}".to_string()),
+        }
+    };
+    let _ = send_json(out, code, &resp, false);
+}
+
+fn build_ping_json(
+    in_ok: bool,
+    m_ok: bool,
+    home_watchdog: bool,
+    storage_save: bool,
+    brightness_v1: bool,
+) -> String {
     format!(
-        "{{\"ok\":true,\"daemon\":\"tvd\",\"version\":\"{}\",\"shellOps\":true,\"homeWatchdog\":{},\"storageSave\":{},\"pid\":{},\"eventSize\":{},\"inputReady\":{},\"mouseReady\":{}}}",
+        "{{\"ok\":true,\"daemon\":\"tvd\",\"version\":\"{}\",\"shellOps\":true,\"homeWatchdog\":{},\"storageSave\":{},\"brightnessV1\":{},\"pid\":{},\"eventSize\":{},\"inputReady\":{},\"mouseReady\":{}}}",
         env!("CARGO_PKG_VERSION"),
         home_watchdog,
         storage_save,
+        brightness_v1,
         std::process::id(),
         INPUT_EVENT_SIZE,
         in_ok,
@@ -495,7 +578,7 @@ fn handle_internal(req: &Req, st: &Shared, out: &mut TcpStream, ka: bool) {
             };
             let cap_ok = capabilities_ok(&st.cfg);
             let wd_ok = cap_ok && st.watchdog.is_some();
-            let body = build_ping_json(in_ok, m_ok, wd_ok, cap_ok);
+            let body = build_ping_json(in_ok, m_ok, wd_ok, cap_ok, cap_ok);
             let _ = send_json(out, 200, &body, ka);
         }
         "/internal/reload-tokens" => {
@@ -1415,13 +1498,16 @@ mod tests {
 
     #[test]
     fn test_ping_json_and_all_internal_routes_blocked_non_loopback_or_bad_secret() {
-        let ping = build_ping_json(true, false, false, false);
+        let ping = build_ping_json(true, false, false, false, false);
         assert!(ping.contains("\"version\":\"0.14.0\""));
         assert!(ping.contains("\"shellOps\":true"));
         assert!(ping.contains("\"homeWatchdog\":false"));
         assert!(ping.contains("\"storageSave\":false"));
+        assert!(ping.contains("\"brightnessV1\":false"));
         assert!(ping.contains("\"inputReady\":true"));
         assert!(ping.contains("\"mouseReady\":false"));
+        let ping_on = build_ping_json(true, true, true, true, true);
+        assert!(ping_on.contains("\"brightnessV1\":true"));
 
         for path in [
             "/internal/ping",
@@ -1437,6 +1523,8 @@ mod tests {
             "/internal/watchdog-consent",
             "/internal/storage/destinations",
             "/internal/storage/save",
+            "/internal/brightness",
+            "/internal/brightness/overlay",
         ] {
             let r_ext = mk_req(path, &[("x-tvd-secret", "s3cr3t"), ("x-rox-token", "tok")], &[]);
             assert_eq!(authorize_internal_request(false, path, &r_ext, "s3cr3t"), Some(403), "ext {}", path);
@@ -1498,5 +1586,64 @@ mod tests {
         assert!(permit.try_acquire().is_none());
         drop(g);
         assert!(permit.try_acquire().is_some());
+
+        // Brightness API stays closed and internal routes enforce pre-body checks.
+        assert!(!is_open_path("/api/brightness"));
+        assert!(!is_open_path("/internal/brightness"));
+        assert!(!is_open_path("/internal/brightness/overlay"));
+        assert_eq!(brightness::MAX_BODY, 64);
+
+        let st = Arc::new(Shared {
+            cfg: mock_cfg,
+            input: Mutex::new(InputEngine::new(true)),
+            tokens: RwLock::new(TokenState {
+                tokens: HashSet::new(),
+                last_refresh: None,
+            }),
+            watchdog: None,
+            save_permit: storage::SavePermit::new(),
+            brightness: brightness::Controller::new(),
+        });
+
+        let run_raw = |raw: &[u8]| -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let st_c = Arc::clone(&st);
+            let h = thread::spawn(move || {
+                let (conn, _) = listener.accept().unwrap();
+                handle_conn(conn, &st_c);
+            });
+            let mut client = TcpStream::connect(addr).unwrap();
+            client.write_all(raw).unwrap();
+            let _ = client.shutdown(std::net::Shutdown::Write);
+            let mut resp = String::new();
+            client.read_to_string(&mut resp).unwrap();
+            h.join().unwrap();
+            resp
+        };
+
+        // Missing or wrong secret returns 403 pre-body.
+        let r_unauth = run_raw(b"POST /internal/brightness HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Type: application/json\r\nContent-Length: 99999\r\n\r\n");
+        assert!(r_unauth.starts_with("HTTP/1.1 403 "));
+        // Wrong method returns 405.
+        let r_get = run_raw(b"GET /internal/brightness HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nX-Tvd-Secret: s3cr3t\r\nContent-Length: 0\r\n\r\n");
+        assert!(r_get.starts_with("HTTP/1.1 405 "));
+        // Query string rejected with 400.
+        let r_query = run_raw(b"POST /internal/brightness?x=1 HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nX-Tvd-Secret: s3cr3t\r\nContent-Type: application/json\r\nContent-Length: 13\r\n\r\n{\"value\":128}");
+        assert!(r_query.starts_with("HTTP/1.1 400 "));
+        // Wrong Content-Type returns 415.
+        let r_ct = run_raw(b"POST /internal/brightness HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nX-Tvd-Secret: s3cr3t\r\nContent-Type: text/plain\r\nContent-Length: 13\r\n\r\n{\"value\":128}");
+        assert!(r_ct.starts_with("HTTP/1.1 415 "));
+        // Body overrun returns 413.
+        let r_big = run_raw(b"POST /internal/brightness HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nX-Tvd-Secret: s3cr3t\r\nContent-Type: application/json\r\nContent-Length: 65\r\n\r\n");
+        assert!(r_big.starts_with("HTTP/1.1 413 "));
+        // Non-Android / mock capability returns 503 unavailable.
+        let r_unavail = run_raw(b"POST /internal/brightness HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nX-Tvd-Secret: s3cr3t\r\nContent-Type: application/json\r\nContent-Length: 13\r\n\r\n{\"value\":128}");
+        assert!(r_unavail.starts_with("HTTP/1.1 503 "));
+        let r_ov_unavail = run_raw(b"POST /internal/brightness/overlay HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nX-Tvd-Secret: s3cr3t\r\nContent-Type: application/json\r\nContent-Length: 14\r\n\r\n{\"allow\":true}");
+        assert!(r_ov_unavail.starts_with("HTTP/1.1 503 "));
+        // Unauthenticated paired /api/brightness returns 401.
+        let r_api_unauth = run_raw(b"POST /api/brightness HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Length: 14\r\n\r\n{\"percent\":50}");
+        assert!(r_api_unauth.starts_with("HTTP/1.1 401 "));
     }
 }

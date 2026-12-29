@@ -95,6 +95,7 @@ public class PhoneService extends Service {
             server.stop();
             server = null;
         }
+        BrightnessEngine.get(this).onServiceDestroyed();
         initialized = false;
         super.onDestroy();
     }

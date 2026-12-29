@@ -416,7 +416,7 @@ final class RuntimeConfig {
                 choice(raw.opt("ui_style"), "material3", "ios_glass"),
                 choice(raw.opt("theme_mode"), "dark", "light", "system"),
                 choice(raw.opt("glass_finish"), "liquid", "frosted"),
-                choice(raw.opt("wallpaper_mode"), "mixed", "own", "stock"),
+                choice(raw.opt("wallpaper_mode"), "mixed", "own", "stock", "rox"),
                 screensaverTimeout(raw.opt("screensaver_timeout_sec")));
     }
 

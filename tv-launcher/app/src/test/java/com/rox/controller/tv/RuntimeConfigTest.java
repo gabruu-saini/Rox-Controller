@@ -73,7 +73,7 @@ public class RuntimeConfigTest {
     public void optionalValuesRoundTripAndParticipateInEquality() throws Exception {
         JSONObject raw = new JSONObject().put("ui_style", "ios_glass").put("glass_finish", "frosted");
         for (String mode : new String[]{"system", "light", "dark"}) {
-            for (String source : new String[]{"own", "mixed", "stock"}) {
+            for (String source : new String[]{"own", "mixed", "stock", "rox"}) {
                 for (int timeout : new int[]{0, 120, 300, 600, 900}) {
                     raw.put("theme_mode", mode).put("wallpaper_mode", source)
                             .put("screensaver_timeout_sec", timeout);

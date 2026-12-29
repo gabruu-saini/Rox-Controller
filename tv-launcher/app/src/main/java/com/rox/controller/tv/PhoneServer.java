@@ -80,6 +80,7 @@ final class PhoneServer {
     private final KeyInjector keys;
     private final TvdClient tvd;
     private final HomeWatchdog watchdog;
+    private final BrightnessEngine brightness;
     private final TvSettingsController settingsCtrl;
     private volatile boolean connecting;
     private volatile JSONObject cachedNow;
@@ -133,8 +134,36 @@ final class PhoneServer {
                     @Override public TvdClient.Result set(boolean on) { return tvd.setWatchdog(on); }
                 });
         HomeWatchdog.installShared(watchdog);
-        settingsCtrl = new TvSettingsController(new AndroidTvSettingsStore(this.c, audio, keys, tvd));
+        brightness = BrightnessEngine.get(this.c);
+        settingsCtrl = new TvSettingsController(new AndroidTvSettingsStore(this.c, audio, keys, tvd), brightness);
     }
+
+    static final class LifecycleGate {
+        private boolean stopped;
+        private int generation;
+
+        synchronized int startGen() {
+            return generation;
+        }
+
+        synchronized boolean isStopped() {
+            return stopped;
+        }
+
+        synchronized boolean runIfActive(int expectedGen, Runnable bindAction) {
+            if (stopped || generation != expectedGen) return false;
+            bindAction.run();
+            return true;
+        }
+
+        synchronized void stop(Runnable clearAction) {
+            stopped = true;
+            generation++;
+            if (clearAction != null) clearAction.run();
+        }
+    }
+
+    private final LifecycleGate lifecycleGate = new LifecycleGate();
 
     void start() {
         Thread t = new Thread(this::bootAndServe, "phone-server");
@@ -143,8 +172,12 @@ final class PhoneServer {
     }
 
     void stop() {
-        stopped = true;
-        tvd.setHybridActive(false);
+        lifecycleGate.stop(() -> {
+            stopped = true;
+            tvdActive = false;
+            tvd.setHybridActive(false);
+            brightness.clearServer(tvd);
+        });
         HomeWatchdog.clearShared(watchdog);
         if (TvdClient.shared() == tvd) TvdClient.setShared(null);
         if (overlay != null) overlay.clear();
@@ -161,13 +194,23 @@ final class PhoneServer {
         pool.shutdownNow();
     }
 
+    private boolean bindServerIfActive(int startGen, boolean hybrid) {
+        return lifecycleGate.runIfActive(startGen, () -> {
+            tvdActive = hybrid;
+            tvd.setHybridActive(hybrid);
+            brightness.bindServer(tvd, hybrid, action -> lifecycleGate.runIfActive(startGen, action));
+        });
+    }
+
     private void bootAndServe() {
+        final int startGen = lifecycleGate.startGen();
+        if (lifecycleGate.isStopped()) return;
         // Hybrid mode: if the lightweight Rust tvd daemon is present (or already running on :8080),
         // serve app-only routes on loopback 127.0.0.1:8081 behind tvd. Otherwise serve pure Java on :8080.
         int ping = pingTvdStatus();
+        if (lifecycleGate.isStopped()) return;
         if (ping == 200) {
-            tvdActive = true;
-            tvd.setHybridActive(true);
+            if (!bindServerIfActive(startGen, true)) return;
             acceptLoop(true, BACKEND_PORT);
             return;
         }
@@ -175,12 +218,18 @@ final class PhoneServer {
             if (ping == 403) {
                 keys.exec("pkill -x tvd 2>/dev/null || true");
                 Thread.sleep(200);
+                if (lifecycleGate.isStopped()) return;
             }
             String hasTvd = keys.exec("test -x /data/local/tmp/tvd && echo OK || echo NO");
+            if (lifecycleGate.isStopped()) return;
             if (hasTvd != null && hasTvd.contains("OK")) {
                 ServerSocket ss = new ServerSocket();
                 ss.setReuseAddress(true);
                 ss.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), BACKEND_PORT));
+                if (lifecycleGate.isStopped()) {
+                    try { ss.close(); } catch (Exception ignored) {}
+                    return;
+                }
                 server = ss;
                 tvdActive = true;
 
@@ -189,17 +238,21 @@ final class PhoneServer {
                         + "--listen 0.0.0.0:" + PORT + " --backend 127.0.0.1:" + BACKEND_PORT
                         + " </dev/null >/data/local/tmp/tvd.log 2>&1 &");
                 boolean up = false;
-                for (int i = 0; i < 10; i++) {
+                for (int i = 0; i < 10 && !lifecycleGate.isStopped(); i++) {
                     Thread.sleep(250);
+                    if (lifecycleGate.isStopped()) break;
                     if (pingTvdStatus() == 200) {
                         up = true;
                         break;
                     }
                 }
-                if (up) {
-                    tvd.setHybridActive(true);
+                if (up && bindServerIfActive(startGen, true)) {
                     notifyTvdReload();
                     serveLoop(ss);
+                    return;
+                }
+                if (lifecycleGate.isStopped()) {
+                    try { ss.close(); } catch (Exception ignored) {}
                     return;
                 }
                 tvdActive = false;
@@ -207,11 +260,11 @@ final class PhoneServer {
                 try { ss.close(); } catch (Exception ignored) {}
             }
         } catch (Exception ignored) {
+            if (lifecycleGate.isStopped()) return;
             tvdActive = false;
             tvd.setHybridActive(false);
         }
-        tvdActive = false;
-        tvd.setHybridActive(false);
+        if (!bindServerIfActive(startGen, false)) return;
         acceptLoop(false, PORT);
     }
 
@@ -250,7 +303,9 @@ final class PhoneServer {
 
     private static final class Req {
         String method, path;
+        boolean hasQuery;
         final Map<String, String> query = new HashMap<>();
+        final Map<String, Integer> queryCounts = new HashMap<>();
         final Map<String, String> headers = new HashMap<>();
         byte[] body = new byte[0];
         int length;
@@ -408,6 +463,21 @@ final class PhoneServer {
                         return;
                     }
                 }
+                if ("/api/brightness".equals(r.path) && isAuth) {
+                    if ("GET".equals(r.method) && r.length > 0) {
+                        json(out, 400, err("invalid_request"), false);
+                        return;
+                    }
+                    if ("POST".equals(r.method) && r.length > BrightnessPolicy.MAX_BODY_BYTES) {
+                        json(out, 413, err("too_large"), false);
+                        return;
+                    }
+                }
+                if ("/api/settings/display".equals(r.path) && isAuth
+                        && r.length > BrightnessPolicy.MAX_DISPLAY_BODY_BYTES) {
+                    json(out, 413, err("too_large"), false);
+                    return;
+                }
                 int max = isOpenPath(r.path) ? MAX_OPEN_BODY
                         : ("/api/config".equals(r.path) && isAuth) ? RuntimeConfig.MAX_BYTES
                         : isAuth ? MAX_BODY : 0;
@@ -417,7 +487,7 @@ final class PhoneServer {
                     return;
                 }
                 if (!readBody(in, r)) return;
-                route(r, out, keepAlive);
+                route(r, out, keepAlive, fromTvd);
                 if (!keepAlive) return;
             }
         } catch (Exception ignored) {
@@ -446,11 +516,16 @@ final class PhoneServer {
         String target = parts[1];
         int q = target.indexOf('?');
         r.path = q < 0 ? target : target.substring(0, q);
+        r.hasQuery = q >= 0;
         if (q >= 0) {
-            for (String kv : target.substring(q + 1).split("&")) {
+            for (String kv : target.substring(q + 1).split("&", -1)) {
+                if (kv.isEmpty()) continue;
                 int e = kv.indexOf('=');
-                if (e > 0) r.query.put(dec(kv.substring(0, e)), dec(kv.substring(e + 1)));
-                else if (!kv.isEmpty()) r.query.put(dec(kv), "");
+                String k = dec(e > 0 ? kv.substring(0, e) : kv);
+                String v = e > 0 ? dec(kv.substring(e + 1)) : "";
+                r.query.put(k, v);
+                Integer prev = r.queryCounts.get(k);
+                r.queryCounts.put(k, prev == null ? 1 : prev + 1);
             }
         }
         String h;
@@ -548,7 +623,7 @@ final class PhoneServer {
 
     // ---------------------------------------------------------------- routes
 
-    private void route(Req r, OutputStream out, boolean ka) throws Exception {
+    private void route(Req r, OutputStream out, boolean ka, boolean fromTvd) throws Exception {
         String host = r.headers.getOrDefault("host", "");
         if (!host.matches("\\d{1,3}(\\.\\d{1,3}){3}(:\\d+)?")) {
             send(out, 403, "text/plain", "use the TV's IP address".getBytes(StandardCharsets.UTF_8), null, ka);
@@ -578,10 +653,13 @@ final class PhoneServer {
             return;
         }
         if (r.path.startsWith("/api/settings/")) {
-            handleSettingsApi(r, out, ka);
+            handleSettingsApi(r, fromTvd, out, ka);
             return;
         }
         switch (r.path) {
+            case "/api/brightness":
+                handleBrightness(r, fromTvd, out, ka);
+                return;
             case "/api/watchdog":
                 handleWatchdog(r, out, ka);
                 return;
@@ -612,7 +690,7 @@ final class PhoneServer {
                 }
                 RuntimeConfig.Config def = RuntimeConfig.reset(c);
                 invalidateApps();
-                json(out, 200, ok().put("config", RuntimeConfig.toJson(def)), ka);
+                json(out, 200, ok().put("roxStudio", true).put("config", RuntimeConfig.toJson(def)), ka);
                 return;
             }
             case "/api/open":
@@ -633,7 +711,8 @@ final class PhoneServer {
                 json(out, 200, handleVolume(r), ka);
                 return;
             case "/api/now":
-                json(out, 200, nowPlaying(), ka);
+                json(out, 200, new JSONObject(nowPlaying().toString())
+                        .put("brightnessState", brightness.snapshot().toJson()), ka);
                 return;
             case "/api/ime":
                 json(out, 200, imeState(), ka);
@@ -715,9 +794,15 @@ final class PhoneServer {
             case "/api/tap":
                 json(out, 200, tapScreen(intParam(r, "x", -1), intParam(r, "y", -1)), ka);
                 return;
-            case "/api/settings":
+            case "/api/settings": {
+                String qKey = r.query.get("key");
+                if ("brightness".equals(qKey) || ("brightness".equals(param(r, "key")))) {
+                    handleLegacyBrightness(r, fromTvd, out, ka);
+                    return;
+                }
                 json(out, 200, applyTvSetting(param(r, "key"), param(r, "value")), ka);
                 return;
+            }
             case "/api/overlay":
                 if (!"POST".equals(r.method)) {
                     json(out, 405, err("method not allowed"), ka);
@@ -747,8 +832,8 @@ final class PhoneServer {
                 json(out, 200, Wallpapers.setOriginal(c, param(r, "id"), r.body) ? ok() : err("photo not found"), ka);
                 return;
             case "/api/photo/show":
-                Wallpapers.show(c, param(r, "id"));
-                json(out, 200, ok(), ka);
+                boolean shown = Wallpapers.show(c, param(r, "id"));
+                json(out, shown ? 200 : 400, shown ? ok() : err("photo not found or failed"), ka);
                 return;
             case "/api/photo/delete":
                 json(out, 200, Wallpapers.delete(c, param(r, "id")) ? ok() : err("not found"), ka);
@@ -1095,14 +1180,102 @@ final class PhoneServer {
         return true;
     }
 
-    private boolean brightnessWithFallback(int b) throws Exception {
-        String val = String.valueOf(b);
-        if (tvd != null) {
-            TvdClient.Result res = tvd.settingsOp("put", "system", "screen_brightness", val);
-            if (res.handled) return res.ok;
+    private void handleBrightness(Req r, boolean fromTvd, OutputStream out, boolean ka) throws Exception {
+        if (tvdActive && !fromTvd) {
+            json(out, 403, err("forbidden"), false);
+            return;
         }
-        keys.exec("settings put system screen_brightness " + val);
-        return true;
+        if ("GET".equals(r.method)) {
+            if (r.hasQuery || r.length != 0) {
+                json(out, 400, err("invalid_request"), false);
+                return;
+            }
+            json(out, 200, brightness.snapshot().toJson(), ka);
+            return;
+        }
+        if ("POST".equals(r.method)) {
+            if (r.hasQuery) {
+                json(out, 400, err("invalid_request"), false);
+                return;
+            }
+            if (!isJsonContentType(r.headers.get("content-type"))) {
+                json(out, 415, err("unsupported_type"), false);
+                return;
+            }
+            if (r.length > BrightnessPolicy.MAX_BODY_BYTES) {
+                json(out, 413, err("too_large"), false);
+                return;
+            }
+            BrightnessPolicy.Command cmd = BrightnessPolicy.parseBrightnessBody(r.body);
+            if (cmd == null) {
+                json(out, 400, err("invalid_request"), false);
+                return;
+            }
+            BrightnessPolicy.Result res = cmd.reset
+                    ? brightness.reset(true)
+                    : brightness.setPercent(cmd.percent, true);
+            if (!res.isOk()) {
+                json(out, res.httpCode, err(res.error.isEmpty() ? "unavailable" : res.error), ka);
+                return;
+            }
+            json(out, 200, res.snapshot.toJson(), ka);
+            return;
+        }
+        json(out, 405, err("method_not_allowed"), false);
+    }
+
+    static boolean isLegacyBrightnessQueryValid(boolean hasQuery,
+                                                Map<String, Integer> counts,
+                                                Map<String, String> query) {
+        if (!hasQuery || counts == null || query == null) return false;
+        if (counts.size() != 2 || query.size() != 2) return false;
+        Integer kc = counts.get("key");
+        Integer vc = counts.get("value");
+        if (kc == null || vc == null || kc != 1 || vc != 1) return false;
+        return "brightness".equals(query.get("key"))
+                && BrightnessPolicy.parseLegacyQueryByte(query.get("value")) != null;
+    }
+
+    static String describeBrightnessMessage(BrightnessPolicy.Snapshot snap) {
+        if (snap == null) return "Brightness unavailable";
+        if (snap.scope == BrightnessPolicy.Scope.OFF && snap.percent == 100) {
+            return "Brightness set to 100%";
+        }
+        if (snap.scope == BrightnessPolicy.Scope.DEFERRED) {
+            return "Brightness saved (" + snap.percent + "% · Applies on Rox Home)";
+        }
+        if (snap.scope == BrightnessPolicy.Scope.LAUNCHER) {
+            return "Brightness set to " + snap.percent + "% (Rox Home)";
+        }
+        return "Brightness set to " + snap.percent + "%";
+    }
+
+    private void handleLegacyBrightness(Req r, boolean fromTvd, OutputStream out, boolean ka) throws Exception {
+        if (tvdActive && !fromTvd) {
+            json(out, 403, err("forbidden"), false);
+            return;
+        }
+        if (!"POST".equals(r.method)) {
+            json(out, 405, err("method_not_allowed"), false);
+            return;
+        }
+        if (r.length != 0 || !isLegacyBrightnessQueryValid(r.hasQuery, r.queryCounts, r.query)) {
+            json(out, 400, err("invalid_request"), false);
+            return;
+        }
+        Integer byteVal = BrightnessPolicy.parseLegacyQueryByte(r.query.get("value"));
+        if (byteVal == null) {
+            json(out, 400, err("invalid_request"), false);
+            return;
+        }
+        BrightnessPolicy.Result res = brightness.setPercent(BrightnessPolicy.byteToPercent(byteVal), true);
+        if (!res.isOk()) {
+            json(out, res.httpCode, err(res.error.isEmpty() ? "unavailable" : res.error), ka);
+            return;
+        }
+        json(out, 200, ok()
+                .put("message", describeBrightnessMessage(res.snapshot))
+                .put("brightnessState", res.snapshot.toJson()), ka);
     }
 
     private static String param(Req r, String name) {
@@ -1347,6 +1520,7 @@ final class PhoneServer {
             RuntimeConfig.Config def = RuntimeConfig.defaults(c);
             json(out, 200, ok()
                     .put("hasOverride", RuntimeConfig.hasOverride(c))
+                    .put("roxStudio", true)
                     .put("config", RuntimeConfig.toJson(cur))
                     .put("defaults", RuntimeConfig.toJson(def)), ka);
             return;
@@ -1371,7 +1545,7 @@ final class PhoneServer {
                 return;
             }
             invalidateApps();
-            json(out, 200, ok().put("config", RuntimeConfig.toJson(saved)), ka);
+            json(out, 200, ok().put("roxStudio", true).put("config", RuntimeConfig.toJson(saved)), ka);
             return;
         }
         json(out, 405, err("method not allowed"), ka);
@@ -1803,9 +1977,37 @@ final class PhoneServer {
         return ok().put("x", x).put("y", y);
     }
 
-    private void handleSettingsApi(Req r, OutputStream out, boolean ka) throws Exception {
-        if (r.body.length > 4096) {
-            json(out, 413, err("settings payload too large"), ka);
+    private void handleSettingsApi(Req r, boolean fromTvd, OutputStream out, boolean ka) throws Exception {
+        if (r.body.length > BrightnessPolicy.MAX_DISPLAY_BODY_BYTES) {
+            json(out, 413, err("too_large"), false);
+            return;
+        }
+        if ("/api/settings/display".equals(r.path)
+                && (BrightnessPolicy.mentionsBrightnessKey(r.body) || r.query.containsKey("brightness"))) {
+            if (tvdActive && !fromTvd) {
+                json(out, 403, err("forbidden"), false);
+                return;
+            }
+            if (!"POST".equals(r.method)) {
+                json(out, 405, err("method_not_allowed"), false);
+                return;
+            }
+            if (r.hasQuery) {
+                json(out, 400, err("invalid_request"), false);
+                return;
+            }
+            if (!isJsonContentType(r.headers.get("content-type"))) {
+                json(out, 415, err("unsupported_type"), false);
+                return;
+            }
+            Integer strictVal = BrightnessPolicy.parseDisplayBrightnessBody(r.body);
+            if (strictVal == null) {
+                json(out, 400, err("invalid_request"), false);
+                return;
+            }
+            JSONObject strictObj = new JSONObject().put("brightness", strictVal);
+            TvSettingsController.Reply rep = settingsCtrl.handle(r.method, r.path, strictObj);
+            json(out, rep.httpCode, rep.body, ka);
             return;
         }
         JSONObject payload;
@@ -1859,13 +2061,6 @@ final class PhoneServer {
                 boolean on = "1".equals(value) || "true".equalsIgnoreCase(value) || "on".equalsIgnoreCase(value);
                 bluetoothWithFallback(on);
                 return ok().put("message", "Bluetooth " + (on ? "enabled" : "disabled"));
-            }
-            case "brightness": {
-                int b = 128;
-                try { b = Integer.parseInt(value); } catch (Exception ignored) {}
-                b = Math.max(10, Math.min(255, b));
-                brightnessWithFallback(b);
-                return ok().put("message", "Brightness set to " + Math.round(b * 100f / 255f) + "%");
             }
             case "wifi_settings":
                 openSettingsAction(android.provider.Settings.ACTION_WIFI_SETTINGS);

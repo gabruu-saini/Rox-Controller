@@ -21,7 +21,6 @@ public class TvSettingsControllerTest {
         boolean writeSecure = true;
         boolean writeSystem = true;
         boolean localAdb = true;
-        boolean brightness = true;
         boolean hdmiInputs = true;
         boolean hdmiCec = true;
         int volume = 5;
@@ -49,7 +48,6 @@ public class TvSettingsControllerTest {
         @Override public boolean canWriteSecureSettings() { return writeSecure; }
         @Override public boolean canWriteSettings() { return writeSystem; }
         @Override public boolean hasLocalAdb() { return localAdb; }
-        @Override public boolean hasBrightness() { return brightness; }
         @Override public boolean hasHdmiInputs() { return hdmiInputs; }
         @Override public boolean hasHdmiCec() { return hdmiCec; }
 
@@ -114,7 +112,6 @@ public class TvSettingsControllerTest {
         store.writeSecure = false;
         store.writeSystem = false;
         store.localAdb = false;
-        store.brightness = false;
         store.hdmiCec = false;
         TvSettingsController ctrl = new TvSettingsController(store);
 
@@ -126,6 +123,48 @@ public class TvSettingsControllerTest {
         assertFalse(caps.body.optBoolean("hasHdmiCec"));
         assertFalse(caps.body.optBoolean("hasSystemPower"));
         assertFalse(caps.body.optBoolean("hasAppManagement"));
+
+        // With injected engine port, brightness is advertised even with zero permissions.
+        final int[] lastSet = {-1};
+        final int[] calls = {0};
+        BrightnessPolicy.Port port = new BrightnessPolicy.Port() {
+            private int p = 100;
+            @Override public BrightnessPolicy.Snapshot snapshot() {
+                return new BrightnessPolicy.Snapshot(p,
+                        p == 100 ? BrightnessPolicy.Scope.OFF : BrightnessPolicy.Scope.LAUNCHER,
+                        BrightnessPolicy.Hardware.UNAVAILABLE, null, calls[0] + 1,
+                        BrightnessPolicy.launcherAlpha(p));
+            }
+            @Override public BrightnessPolicy.Result setPercent(int percent, boolean fromRemote) {
+                p = percent;
+                lastSet[0] = percent;
+                calls[0]++;
+                return BrightnessPolicy.Result.ok(snapshot());
+            }
+            @Override public BrightnessPolicy.Result reset(boolean fromRemote) {
+                p = 100;
+                calls[0]++;
+                return BrightnessPolicy.Result.ok(snapshot());
+            }
+        };
+        TvSettingsController withEngine = new TvSettingsController(store, port);
+        TvSettingsController.Reply caps2 = withEngine.handle("GET", "/api/settings/capabilities", null);
+        assertTrue(caps2.body.optBoolean("hasBrightness"));
+        assertTrue(caps2.body.optBoolean("hasDisplayControls"));
+        assertEquals(1, caps2.body.optInt("brightnessApi"));
+        assertEquals(400, withEngine.handle("POST", "/api/settings/display",
+                new JSONObject().put("brightness", 128).put("fontScale", 1.0)).httpCode);
+        assertEquals(400, withEngine.handle("POST", "/api/settings/display",
+                new JSONObject().put("brightness", "128")).httpCode);
+        assertEquals(0, calls[0]);
+        TvSettingsController.Reply okB = withEngine.handle("POST", "/api/settings/display",
+                new JSONObject().put("brightness", 128));
+        assertEquals(200, okB.httpCode);
+        assertEquals(1, calls[0]);
+        assertEquals(50, lastSet[0]);
+        assertEquals(128, okB.body.getInt("brightness"));
+        assertEquals(50, okB.body.getJSONObject("brightnessState").getInt("percent"));
+        assertFalse(store.system.containsKey("screen_brightness"));
 
         assertEquals(403, ctrl.handle("POST", "/api/settings/display",
                 new JSONObject().put("animScale", 0.5)).httpCode);

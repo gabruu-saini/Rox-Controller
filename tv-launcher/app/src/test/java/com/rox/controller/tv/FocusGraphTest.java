@@ -11,26 +11,41 @@ import static org.junit.Assert.*;
 
 public class FocusGraphTest {
     @Test public void raggedRowsClampVerticallyAndNeverWrap() {
-        // Quick settings matrix: [2, 2, 1, 1, 1, 1, 2, 1, 2]
-        int[] quick = {2, 2, 1, 1, 1, 1, 2, 1, 2};
+        // Quick settings matrix (14 cells): [2, 2, 1, 1, 1, 1, 1, 2, 1, 2]
+        // 0:wifi 1:bt 2:inputs 3:power 4:volume 5:brightness 6:appearance 7:receive 8:watchdog 9:next 10:timer 11:history 12:pair 13:all
+        int[] quick = {2, 2, 1, 1, 1, 1, 1, 2, 1, 2};
         assertEquals(0, FocusGraph.neighbor(quick, 0, FocusGraph.LEFT));
         assertEquals(1, FocusGraph.neighbor(quick, 0, FocusGraph.RIGHT));
         assertEquals(1, FocusGraph.neighbor(quick, 1, FocusGraph.RIGHT));
         assertEquals(0, FocusGraph.neighbor(quick, 0, FocusGraph.UP));
-        // From row 1 col 1 (index 3) DOWN to single-item row 2 (index 4)
+        // From row 1 col 1 (index 3) DOWN to volume (index 4)
         assertEquals(4, FocusGraph.neighbor(quick, 3, FocusGraph.DOWN));
-        // From single-item row 2 (index 4) L/R self-link
+        // Exact links for 4 (volume), 5 (brightness), 6 (appearance)
+        assertEquals(2, FocusGraph.neighbor(quick, 4, FocusGraph.UP));
+        assertEquals(5, FocusGraph.neighbor(quick, 4, FocusGraph.DOWN));
         assertEquals(4, FocusGraph.neighbor(quick, 4, FocusGraph.LEFT));
         assertEquals(4, FocusGraph.neighbor(quick, 4, FocusGraph.RIGHT));
-        // From single-item row 5 (index 7) DOWN to pair row 6 (index 8)
-        assertEquals(8, FocusGraph.neighbor(quick, 7, FocusGraph.DOWN));
-        // Bottom row self-links down
+        assertEquals(4, FocusGraph.neighbor(quick, 5, FocusGraph.UP));
+        assertEquals(6, FocusGraph.neighbor(quick, 5, FocusGraph.DOWN));
+        assertEquals(5, FocusGraph.neighbor(quick, 5, FocusGraph.LEFT));
+        assertEquals(5, FocusGraph.neighbor(quick, 5, FocusGraph.RIGHT));
+        assertEquals(5, FocusGraph.neighbor(quick, 6, FocusGraph.UP));
+        assertEquals(7, FocusGraph.neighbor(quick, 6, FocusGraph.DOWN));
+        assertEquals(6, FocusGraph.neighbor(quick, 6, FocusGraph.LEFT));
+        assertEquals(6, FocusGraph.neighbor(quick, 6, FocusGraph.RIGHT));
+        // From watchdog (index 8) DOWN to pair row (index 9)
+        assertEquals(9, FocusGraph.neighbor(quick, 8, FocusGraph.DOWN));
+        // Bottom row (12: pair_phone, 13: all_settings)
         assertEquals(12, FocusGraph.neighbor(quick, 12, FocusGraph.DOWN));
-        assertEquals(11, FocusGraph.neighbor(quick, 12, FocusGraph.LEFT));
+        assertEquals(11, FocusGraph.neighbor(quick, 12, FocusGraph.UP));
+        assertEquals(13, FocusGraph.neighbor(quick, 12, FocusGraph.RIGHT));
+        assertEquals(13, FocusGraph.neighbor(quick, 13, FocusGraph.DOWN));
+        assertEquals(12, FocusGraph.neighbor(quick, 13, FocusGraph.LEFT));
 
-        // Verify every node reachable from initial index 0.
+        // Verify all 14 nodes reachable from initial index 0.
         int total = 0;
         for (int w : quick) total += w;
+        assertEquals(14, total);
         Set<Integer> seen = new HashSet<>();
         Queue<Integer> q = new LinkedList<>();
         q.add(0);

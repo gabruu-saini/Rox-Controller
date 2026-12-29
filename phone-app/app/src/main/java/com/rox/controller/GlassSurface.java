@@ -31,6 +31,11 @@ final class GlassSurface extends GradientDrawable {
     private GlassRenderTier tier;
     private GlassOptics optics;
     private boolean pressed;
+    private boolean resizing;
+
+    void setResizing(boolean resizing) {
+        this.resizing = resizing;
+    }
 
     GlassSurface(RoxTheme theme, int tint, float top, float bottom, float density) {
         this.theme = theme;
@@ -81,7 +86,7 @@ final class GlassSurface extends GradientDrawable {
         if (b.isEmpty()) return;
         int save = canvas.save();
         canvas.clipPath(outline);
-        if (Build.VERSION.SDK_INT >= 31 && canvas.isHardwareAccelerated()
+        if (!resizing && Build.VERSION.SDK_INT >= 31 && canvas.isHardwareAccelerated()
                 && tier != GlassRenderTier.LAYERED_FALLBACK && Math.min(b.width(), b.height()) >= density * 20) {
             drawProxy(canvas, b);
         }

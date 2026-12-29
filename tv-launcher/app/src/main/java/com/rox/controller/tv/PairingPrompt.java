@@ -132,6 +132,7 @@ final class PairingPrompt {
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,   // focusable: takes the remote's keys
                 PixelFormat.TRANSLUCENT);
         try {
+            BrightnessEngine.get(c).setBlocker(BrightnessEngine.Blocker.PAIRING, true);
             wm.addView(root, lp);
             FocusLinks.focus(buttons[0]);
         } catch (Throwable failed) {
@@ -148,6 +149,7 @@ final class PairingPrompt {
             }
             root = null;
         }
+        BrightnessEngine.get(c).setBlocker(BrightnessEngine.Blocker.PAIRING, false);
         Answer a = answer;
         answer = null;
         if (a != null) a.onAnswer(allowed);

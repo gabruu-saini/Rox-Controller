@@ -48,6 +48,18 @@ final class TvSettingsClient {
             return caps != null && caps.optBoolean("hasBrightness", false);
         }
 
+        boolean hasBrightnessApiV1() {
+            if (caps == null) return false;
+            Object raw = caps.opt("brightnessApi");
+            return (raw instanceof Integer || raw instanceof Long) && ((Number) raw).intValue() == 1;
+        }
+
+        BrightnessControl.Snapshot brightnessState() {
+            if (state == null) return null;
+            JSONObject disp = state.optJSONObject("display");
+            return disp == null ? null : BrightnessControl.parseSnapshot(disp.optJSONObject("brightnessState"));
+        }
+
         boolean showScreenTimeout() {
             return caps != null && caps.optBoolean("hasScreenTimeout", false);
         }

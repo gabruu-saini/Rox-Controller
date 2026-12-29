@@ -76,16 +76,6 @@ final class AndroidTvSettingsStore implements TvSettingsStore {
     }
 
     @Override
-    public boolean hasBrightness() {
-        try {
-            String cur = Settings.System.getString(c.getContentResolver(), "screen_brightness");
-            return cur != null && !cur.trim().isEmpty();
-        } catch (Throwable ignored) {
-            return false;
-        }
-    }
-
-    @Override
     public boolean hasHdmiInputs() {
         try {
             List<InputsMenu.Item> list = InputsMenu.list(c);
@@ -163,6 +153,9 @@ final class AndroidTvSettingsStore implements TvSettingsStore {
 
     @Override
     public boolean putSystem(String key, String value) {
+        if ("screen_brightness".equals(key) || "screen_brightness_mode".equals(key)) {
+            return false;
+        }
         String normalized = (value == null || value.isEmpty()) ? null : value;
         if (canWriteSettings()) {
             try {

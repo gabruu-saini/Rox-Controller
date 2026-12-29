@@ -32,7 +32,6 @@ interface TvSettingsStore {
     boolean canWriteSecureSettings();
     boolean canWriteSettings();
     boolean hasLocalAdb();
-    boolean hasBrightness();
     boolean hasHdmiInputs();
     boolean hasHdmiCec();
 

@@ -86,4 +86,21 @@ public class TvDisplayConfigTest {
             assertEquals(0, plan.getInt("screensaver_timeout_sec"));
         }
     }
+
+    @Test public void roxModeGatedByExplicitCapability() throws Exception {
+        assertTrue(TvDisplayConfig.roxSupported(new JSONObject().put("roxStudio", true)));
+        assertFalse(TvDisplayConfig.roxSupported(new JSONObject().put("roxStudio", "true")));
+        assertFalse(TvDisplayConfig.roxSupported(new JSONObject()));
+        assertEquals(4, TvDisplayConfig.supportedModes(true).length);
+        assertEquals(3, TvDisplayConfig.supportedModes(false).length);
+
+        JSONObject base = layout();
+        assertNull(TvDisplayConfig.merge(base, TvDisplayConfig.wallpaper(TvDisplayConfig.Mode.ROX), false));
+        JSONObject merged = TvDisplayConfig.merge(base, TvDisplayConfig.wallpaper(TvDisplayConfig.Mode.ROX), true);
+        assertNotNull(merged);
+        assertEquals("rox", merged.getString("wallpaper_mode"));
+        assertTrue(merged.getBoolean("use_wallpaper"));
+        assertEquals(5, merged.getInt("columns"));
+        assertEquals(TvDisplayConfig.Mode.ROX, TvDisplayConfig.Mode.parse("rox"));
+    }
 }
