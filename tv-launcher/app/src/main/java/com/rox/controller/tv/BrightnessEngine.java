@@ -302,10 +302,15 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
                                     }
                                     persistAsync(percent, hwMayBeAdjusted || pendingHwReset,
                                             everGranted, false);
-                                    if (percent == 100 && !savedHw && !hwMayBeAdjusted && !isDiskHwPending()) {
+                                    if (percent == 100 && !savedHw && !hwMayBeAdjusted
+                                            && !isDiskHwPending() && !hwOpInFlight && !pendingHwReset) {
+                                        if (!queuedHwReset && queuedHwValue != null && queuedHwValue == 255) {
+                                            cancelScheduledHw();
+                                            queuedHwValue = null;
+                                        }
                                         hwWritePendingRecovery = false;
                                         if (hwStatus == BrightnessPolicy.Hardware.PENDING
-                                                && !hwOpInFlight && queuedHwValue == null && scheduledHw == null) {
+                                                && queuedHwValue == null && scheduledHw == null) {
                                             refreshHwIdleStatus();
                                         }
                                     } else if (hwWritePendingRecovery && isHwEligibleCached()
@@ -740,10 +745,19 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
             requestHwProbeIfStale(false);
             boolean eligible = isHwEligibleCached();
             boolean useHybrid = useHybridProfile(eligible);
+            boolean deferUnloaded100 = p == 100 && !pendingHwReset && !prefsLoaded
+                    && !hwOpInFlight && !hwMayBeAdjusted;
             if (p == 100) {
                 systemValue = null;
                 if (pendingHwReset) {
                     hwStatus = eligible ? BrightnessPolicy.Hardware.PENDING : BrightnessPolicy.Hardware.UNCERTAIN;
+                } else if (deferUnloaded100) {
+                    if (!queuedHwReset) {
+                        cancelScheduledHw();
+                        queuedHwValue = null;
+                    }
+                    hwWritePendingRecovery = true;
+                    refreshHwIdleStatus();
                 } else if (eligible || hasHardwareOwnership()) {
                     hwStatus = BrightnessPolicy.Hardware.PENDING;
                 } else {
@@ -766,7 +780,8 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
                     systemValue = null;
                 }
             }
-            boolean isHwMutation = pendingHwReset || (p == 100 ? (eligible || hasHardwareOwnership()) : eligible);
+            boolean isHwMutation = pendingHwReset
+                    || (p == 100 ? (!deferUnloaded100 && (eligible || hasHardwareOwnership())) : eligible);
             long writeSeq = persistAsync(percent, hwMayBeAdjusted || pendingHwReset,
                     everGranted, isHwMutation);
             reconcileOnMain(true);
@@ -776,7 +791,16 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
                         scheduleHwReset(epoch, gen, writeSeq);
                     }
                 } else if (p == 100) {
-                    if (eligible || hasHardwareOwnership()) {
+                    if (!prefsLoaded && !hwOpInFlight && !hwMayBeAdjusted) {
+                        if (!queuedHwReset) {
+                            cancelScheduledHw();
+                            queuedHwValue = null;
+                        }
+                        hwWritePendingRecovery = true;
+                        retryPrefsLoadIfNeeded();
+                        refreshHwIdleStatus();
+                        reconcileOnMain(false);
+                    } else if (eligible || hasHardwareOwnership()) {
                         scheduleHwWrite(255, epoch, gen);
                     }
                 } else if (eligible) {

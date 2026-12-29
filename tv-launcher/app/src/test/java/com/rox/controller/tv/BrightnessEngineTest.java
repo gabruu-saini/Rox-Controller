@@ -1973,9 +1973,15 @@ public class BrightnessEngineTest {
         probeRev.run();
         assertTrue(engRev.isHwWritePendingRecovery());
         assertTrue(engRev.setPercent(100, false).isOk());
-        assertTrue(engRev.hasQueuedHwWrite());
+        assertTrue("Reverse 100% before load must retain recovery intent without scheduling a racing 255 timer",
+                engRev.isHwWritePendingRecovery());
+        assertFalse(engRev.hasQueuedHwWrite());
+        assertTrue(scheduled.isEmpty());
+        assertEquals(BrightnessPolicy.Hardware.IDLE, engRev.snapshot().hardware);
         loadRev.run();
         while (!tasks.isEmpty()) tasks.remove(0).run();
+        assertTrue("Durable hwPending=true must schedule 255 once prefs load completes",
+                engRev.hasQueuedHwWrite());
         copy = new ArrayList<>(scheduled);
         scheduled.clear();
         for (Runnable r : copy) r.run();
@@ -1983,6 +1989,175 @@ public class BrightnessEngineTest {
         assertEquals(List.of("set:255"), hwRev.calls);
         assertFalse(engRev.isHwWritePendingRecovery());
         assertEquals(BrightnessPolicy.Hardware.WRITTEN, engRev.snapshot().hardware);
+    }
+
+    @Test public void reverseUnowned100OrderingIsDeterministicAcrossTimerOrderings() {
+        List<Runnable> tasks = new ArrayList<>();
+        List<Runnable> scheduled = new ArrayList<>();
+        BrightnessEngine.Worker worker = new BrightnessEngine.Worker() {
+            @Override public void execute(Runnable r) { tasks.add(r); }
+            @Override public Object schedule(Runnable r, long delayMs) { scheduled.add(r); return r; }
+            @Override public void cancel(Object handle) { scheduled.remove(handle); }
+        };
+        FakeMain main = new FakeMain();
+        FakeSink sink = new FakeSink();
+        sink.canOv = true;
+
+        // (a) Timer drained before load(hwPending=false) completes -> zero 255 write, IDLE status.
+        FakePrefs prefsA = new FakePrefs();
+        prefsA.percent = 100;
+        prefsA.hwPending = false;
+        FakeHw hwA = new FakeHw();
+        hwA.capable = true;
+        BrightnessEngine.Coordinator engA = new BrightnessEngine.Coordinator(
+                () -> 1000L, prefsA, main, worker, hwA, sink);
+        engA.start();
+        engA.bindServer(new Object(), true);
+        Runnable loadA = tasks.remove(0);
+        Runnable probeA = tasks.remove(0);
+        engA.setHomeVisible(true);
+
+        assertTrue(engA.setPercent(50, false).isOk());
+        probeA.run();
+        assertTrue(engA.isHwWritePendingRecovery());
+        assertTrue(engA.setPercent(100, false).isOk());
+        assertFalse("Unloaded unowned 100% must not schedule a racing 255 timer", engA.hasQueuedHwWrite());
+        assertTrue(scheduled.isEmpty());
+        assertTrue(engA.isHwWritePendingRecovery());
+        assertEquals(BrightnessPolicy.Hardware.IDLE, engA.snapshot().hardware);
+
+        List<Runnable> copy = new ArrayList<>(scheduled);
+        scheduled.clear();
+        for (Runnable r : copy) r.run();
+        while (!tasks.isEmpty()) tasks.remove(0).run();
+        assertTrue(hwA.calls.isEmpty());
+
+        loadA.run();
+        while (!tasks.isEmpty()) tasks.remove(0).run();
+        assertTrue(engA.isPrefsLoaded());
+        assertFalse(engA.isHwWritePendingRecovery());
+        assertFalse(engA.hasQueuedHwWrite());
+        assertTrue(scheduled.isEmpty());
+        assertTrue(hwA.calls.isEmpty());
+        BrightnessPolicy.Hardware statusA = engA.snapshot().hardware;
+        assertEquals(BrightnessPolicy.Hardware.IDLE, statusA);
+
+        // (b) Load(hwPending=false) completes before timer drain -> identical zero write and status.
+        tasks.clear();
+        scheduled.clear();
+        FakePrefs prefsB = new FakePrefs();
+        prefsB.percent = 100;
+        prefsB.hwPending = false;
+        FakeHw hwB = new FakeHw();
+        hwB.capable = true;
+        BrightnessEngine.Coordinator engB = new BrightnessEngine.Coordinator(
+                () -> 1000L, prefsB, main, worker, hwB, sink);
+        engB.start();
+        engB.bindServer(new Object(), true);
+        Runnable loadB = tasks.remove(0);
+        Runnable probeB = tasks.remove(0);
+        engB.setHomeVisible(true);
+
+        assertTrue(engB.setPercent(50, false).isOk());
+        probeB.run();
+        assertTrue(engB.isHwWritePendingRecovery());
+        assertTrue(engB.setPercent(100, false).isOk());
+        assertFalse(engB.hasQueuedHwWrite());
+        assertTrue(scheduled.isEmpty());
+        assertTrue(engB.isHwWritePendingRecovery());
+
+        loadB.run();
+        while (!tasks.isEmpty()) tasks.remove(0).run();
+        assertTrue(engB.isPrefsLoaded());
+        assertFalse(engB.isHwWritePendingRecovery());
+        assertFalse(engB.hasQueuedHwWrite());
+        assertTrue(scheduled.isEmpty());
+
+        copy = new ArrayList<>(scheduled);
+        scheduled.clear();
+        for (Runnable r : copy) r.run();
+        while (!tasks.isEmpty()) tasks.remove(0).run();
+        assertTrue(hwB.calls.isEmpty());
+        assertEquals(statusA, engB.snapshot().hardware);
+
+        // (c) Stale un-dispatched 50% timer is cancelled when 100% arrives before load without stranding PENDING.
+        tasks.clear();
+        scheduled.clear();
+        FakePrefs prefsStale = new FakePrefs();
+        prefsStale.percent = 100;
+        prefsStale.hwPending = false;
+        FakeHw hwStale = new FakeHw();
+        hwStale.capable = true;
+        BrightnessEngine.Coordinator engStale = new BrightnessEngine.Coordinator(
+                () -> 1000L, prefsStale, main, worker, hwStale, sink);
+        engStale.start();
+        engStale.bindServer(new Object(), true);
+        Runnable loadStale = tasks.remove(0);
+        Runnable probeStale = tasks.remove(0);
+        engStale.setHomeVisible(true);
+
+        probeStale.run();
+        assertTrue(engStale.setPercent(50, false).isOk());
+        assertTrue(engStale.hasQueuedHwWrite());
+        assertEquals(1, scheduled.size());
+        assertEquals(BrightnessPolicy.Hardware.PENDING, engStale.snapshot().hardware);
+
+        assertTrue(engStale.setPercent(100, false).isOk());
+        assertFalse("Stale 50% write must be cancelled on unloaded 100%", engStale.hasQueuedHwWrite());
+        assertTrue(scheduled.isEmpty());
+        assertTrue(engStale.isHwWritePendingRecovery());
+        assertEquals(BrightnessPolicy.Hardware.IDLE, engStale.snapshot().hardware);
+
+        loadStale.run();
+        while (!tasks.isEmpty()) tasks.remove(0).run();
+        assertFalse(engStale.isHwWritePendingRecovery());
+        assertFalse(engStale.hasQueuedHwWrite());
+        assertTrue(scheduled.isEmpty());
+        assertTrue(hwStale.calls.isEmpty());
+        assertEquals(statusA, engStale.snapshot().hardware);
+
+        // (d) Already in-flight 50% write when 100% arrives still resolves back to 255 cleanly.
+        tasks.clear();
+        scheduled.clear();
+        FakePrefs prefsFlight = new FakePrefs();
+        prefsFlight.percent = 100;
+        prefsFlight.hwPending = false;
+        FakeHw hwFlight = new FakeHw();
+        hwFlight.capable = true;
+        int expected50 = BrightnessPolicy.percentToByte(50);
+        hwFlight.nextSet = new TvdClient.Result(true, true, 200,
+                "{\"ok\":true,\"value\":" + expected50 + ",\"systemValue\":" + expected50 + ",\"mode\":0}");
+        BrightnessEngine.Coordinator engFlight = new BrightnessEngine.Coordinator(
+                () -> 1000L, prefsFlight, main, worker, hwFlight, sink);
+        engFlight.start();
+        engFlight.bindServer(new Object(), true);
+        while (!tasks.isEmpty()) tasks.remove(0).run();
+        engFlight.setHomeVisible(true);
+
+        assertTrue(engFlight.setPercent(50, false).isOk());
+        while (!tasks.isEmpty()) tasks.remove(0).run(); // drain persistAsync so only hw write queues next
+        copy = new ArrayList<>(scheduled);
+        scheduled.clear();
+        for (Runnable r : copy) r.run();
+        assertEquals("50% write must now be in flight on worker", 1, tasks.size());
+
+        assertTrue(engFlight.setPercent(100, false).isOk());
+        assertTrue("100% arriving during in-flight 50% must queue 255 recovery",
+                engFlight.hasQueuedHwWrite());
+        assertEquals(BrightnessPolicy.Hardware.PENDING, engFlight.snapshot().hardware);
+
+        // Finish in-flight 50% -> immediately pumps queued 255.
+        tasks.remove(0).run();
+        hwFlight.nextSet = new TvdClient.Result(true, true, 200,
+                "{\"ok\":true,\"value\":255,\"systemValue\":255,\"mode\":0}");
+        while (!tasks.isEmpty()) tasks.remove(0).run();
+        copy = new ArrayList<>(scheduled);
+        scheduled.clear();
+        for (Runnable r : copy) r.run();
+        while (!tasks.isEmpty()) tasks.remove(0).run();
+        assertEquals(List.of("set:" + expected50, "set:255"), hwFlight.calls);
+        assertFalse(engFlight.isHwWritePendingRecovery());
+        assertEquals(BrightnessPolicy.Hardware.WRITTEN, engFlight.snapshot().hardware);
     }
 
     @Test public void pendingResetStillBeatsExplicit100OnInitialLoad() {
