@@ -1465,4 +1465,390 @@ public class BrightnessEngineTest {
         loadTask.run();
         assertTrue(eng3.isPrefsLoaded());
     }
+
+    @Test public void queuedOverlayGrantAbortsIfPrefLoadRevealsPersistedAttempt() {
+        List<Runnable> tasks = new ArrayList<>();
+        BrightnessEngine.Worker worker = new BrightnessEngine.Worker() {
+            @Override public void execute(Runnable r) { tasks.add(r); }
+            @Override public Object schedule(Runnable r, long delayMs) { return r; }
+            @Override public void cancel(Object handle) {}
+        };
+        FakePrefs prefs = new FakePrefs();
+        prefs.grantAttempted = true;
+        FakeMain main = new FakeMain();
+        FakeHw hw = new FakeHw();
+        hw.capable = true;
+        FakeSink sink = new FakeSink();
+        sink.canOv = false;
+        BrightnessEngine.Coordinator eng = new BrightnessEngine.Coordinator(
+                () -> 1000L, prefs, main, worker, hw, sink);
+
+        eng.start(); // [0] = prefLoad (held!)
+        eng.bindServer(new Object(), true); // [1] = probe
+        Runnable loadTask = tasks.remove(0);
+        Runnable probeTask = tasks.remove(0);
+        probeTask.run(); // hardware eligible while !prefsLoaded
+        eng.setHomeVisible(true);
+
+        // Queue overlay grant before preference load completes.
+        eng.requestOverlayGrant();
+        assertEquals(1, tasks.size());
+        Runnable grantTask = tasks.remove(0);
+        assertTrue(eng.isGrantInFlight());
+
+        // Complete preference load with persisted grantAttempted = true.
+        loadTask.run();
+        assertTrue(eng.isPrefsLoaded());
+        assertTrue(eng.wasOverlayGrantAttempted());
+
+        // Run the queued grant worker -> must abort without saving or calling hw.grantOverlay(), and clear grantInFlight.
+        grantTask.run();
+        assertTrue("hw.grantOverlay() must not be called when load revealed prior attempt", hw.calls.isEmpty());
+        assertEquals("No redundant prefs.save() should run on aborted grant", 0, prefs.saves);
+        assertTrue(eng.wasOverlayGrantAttempted());
+        assertFalse("grantInFlight must be cleared", eng.isGrantInFlight());
+        assertFalse(eng.canOfferOverlayGrant());
+    }
+
+    @Test public void noOwnershipResetOnInitialLoadClearsHwWritePendingRecoveryAndBlocks255Write() {
+        long[] now = {1000L};
+        boolean[] rejectStart = {true};
+        List<Runnable> tasks = new ArrayList<>();
+        List<Runnable> scheduled = new ArrayList<>();
+        BrightnessEngine.Worker worker = new BrightnessEngine.Worker() {
+            @Override public void execute(Runnable r) {
+                if (rejectStart[0]) {
+                    throw new java.util.concurrent.RejectedExecutionException("startup rejected");
+                }
+                tasks.add(r);
+            }
+            @Override public Object schedule(Runnable r, long delayMs) { scheduled.add(r); return r; }
+            @Override public void cancel(Object handle) { scheduled.remove(handle); }
+        };
+        FakePrefs prefs = new FakePrefs();
+        prefs.hwPending = false;
+        FakeMain main = new FakeMain();
+        FakeHw hw = new FakeHw();
+        hw.capable = true;
+        FakeSink sink = new FakeSink();
+        sink.canOv = true;
+        BrightnessEngine.Coordinator eng = new BrightnessEngine.Coordinator(
+                () -> now[0], prefs, main, worker, hw, sink);
+
+        // (a) Reset before prefs load with hwWritePendingRecovery=true -> no 255 write after load or later probe.
+        eng.start(); // rejected so prefs remain unloaded
+        rejectStart[0] = false;
+        eng.bindServer(new Object(), true); // queues [retryLoadTask, probeTask]
+        Runnable retryLoadTask = tasks.remove(0);
+        Runnable probeTask = tasks.remove(0);
+        eng.setHomeVisible(true);
+
+        // Dim to 50% while !prefsLoaded and !capable, then complete probe to arm hwWritePendingRecovery=true.
+        assertTrue(eng.setPercent(50, false).isOk());
+        probeTask.run();
+        assertTrue(eng.isHwWritePendingRecovery());
+
+        // Trigger reset while !prefsLoaded (hwWritePendingRecovery remains true).
+        assertTrue(eng.reset(false).isOk());
+        assertTrue(eng.isPendingHwReset());
+        assertTrue(eng.isHwWritePendingRecovery());
+
+        // Complete initial load with hwPending=false (no ownership).
+        retryLoadTask.run();
+        while (!tasks.isEmpty()) tasks.remove(0).run();
+        assertFalse(eng.isPendingHwReset());
+        assertFalse("No-ownership reset resolution must clear hwWritePendingRecovery", eng.isHwWritePendingRecovery());
+        assertTrue(hw.calls.isEmpty());
+
+        // Later capability probe succeeds -> must NOT emit an unintended 255 write.
+        now[0] += BrightnessEngine.HW_PROBE_CACHE_MS + 1L;
+        eng.setTrayOpen(true);
+        while (!tasks.isEmpty()) tasks.remove(0).run();
+        List<Runnable> copy = new ArrayList<>(scheduled);
+        scheduled.clear();
+        for (Runnable r : copy) r.run();
+        while (!tasks.isEmpty()) tasks.remove(0).run();
+        assertTrue("No 255 write may be dispatched after no-ownership reset", hw.calls.isEmpty());
+        assertFalse(eng.hasHardwareOwnership());
+
+        // (b) Explicit post-reset dim < 100 while !prefsLoaded is NOT silently discarded when load resolves no ownership.
+        rejectStart[0] = true;
+        tasks.clear();
+        scheduled.clear();
+        FakePrefs prefs2 = new FakePrefs();
+        prefs2.hwPending = false;
+        FakeHw hw2 = new FakeHw();
+        hw2.capable = true;
+        BrightnessEngine.Coordinator eng2 = new BrightnessEngine.Coordinator(
+                () -> now[0], prefs2, main, worker, hw2, sink);
+        eng2.start(); // rejected
+        rejectStart[0] = false;
+        eng2.bindServer(new Object(), true);
+        Runnable retryLoad2 = tasks.remove(0);
+        Runnable probe2 = tasks.remove(0);
+        eng2.setHomeVisible(true);
+        assertTrue(eng2.reset(false).isOk());
+        assertTrue(eng2.isPendingHwReset());
+        probe2.run(); // probe succeeds while !prefsLoaded
+        assertTrue(eng2.setPercent(50, false).isOk()); // explicit post-reset dim < 100
+        retryLoad2.run(); // resolves no-ownership reset and schedules 50% dim
+        while (!tasks.isEmpty()) tasks.remove(0).run();
+        assertFalse(eng2.isPendingHwReset());
+        assertTrue("Explicit post-reset dim < 100 must be scheduled", eng2.hasQueuedHwWrite());
+        copy = new ArrayList<>(scheduled);
+        scheduled.clear();
+        for (Runnable r : copy) r.run();
+        while (!tasks.isEmpty()) tasks.remove(0).run();
+        assertEquals(List.of("set:128"), hw2.calls);
+    }
+
+    @Test public void probeBeforePrefLoadPreservesPendingDimAndIdleStartupDoesNotWrite255() {
+        List<Runnable> tasks = new ArrayList<>();
+        List<Runnable> scheduled = new ArrayList<>();
+        BrightnessEngine.Worker worker = new BrightnessEngine.Worker() {
+            @Override public void execute(Runnable r) { tasks.add(r); }
+            @Override public Object schedule(Runnable r, long delayMs) { scheduled.add(r); return r; }
+            @Override public void cancel(Object handle) { scheduled.remove(handle); }
+        };
+
+        // (a) Dim to 50% before capability discovery and before prefs load -> probe finishes first -> load dispatches 50%.
+        FakePrefs prefs = new FakePrefs();
+        prefs.hwPending = false;
+        FakeMain main = new FakeMain();
+        FakeHw hw = new FakeHw();
+        hw.capable = true;
+        FakeSink sink = new FakeSink();
+        sink.canOv = true;
+        BrightnessEngine.Coordinator eng = new BrightnessEngine.Coordinator(
+                () -> 1000L, prefs, main, worker, hw, sink);
+        eng.start(); // [0] = prefLoad (held)
+        eng.bindServer(new Object(), true); // [1] = probe
+        Runnable loadTask = tasks.remove(0);
+        Runnable probeTask = tasks.remove(0);
+        eng.setHomeVisible(true);
+
+        assertTrue(eng.setPercent(50, false).isOk());
+        assertTrue(hw.calls.isEmpty());
+        assertFalse(eng.hasQueuedHwWrite());
+
+        // Probe succeeds while !prefsLoaded -> arms hwWritePendingRecovery=true.
+        probeTask.run();
+        assertFalse(eng.isPrefsLoaded());
+        assertTrue("Probe completing while !prefsLoaded with pending dim must set hwWritePendingRecovery",
+                eng.isHwWritePendingRecovery());
+        assertTrue(hw.calls.isEmpty());
+
+        // Prefs finish loading -> 50% hardware write dispatches automatically without another explicit command.
+        loadTask.run();
+        while (!tasks.isEmpty()) tasks.remove(0).run();
+        assertTrue(eng.isPrefsLoaded());
+        assertTrue("Pending 50% write must be scheduled automatically after load", eng.hasQueuedHwWrite());
+        List<Runnable> copy = new ArrayList<>(scheduled);
+        scheduled.clear();
+        for (Runnable r : copy) r.run();
+        while (!tasks.isEmpty()) tasks.remove(0).run();
+        assertEquals(List.of("set:128"), hw.calls);
+        assertFalse(eng.isHwWritePendingRecovery());
+        assertEquals(BrightnessPolicy.Hardware.WRITTEN, eng.snapshot().hardware);
+
+        // (b) Idle 100% unowned startup: probe before prefs load must NOT arm recovery or emit 255.
+        tasks.clear();
+        scheduled.clear();
+        FakePrefs prefs2 = new FakePrefs();
+        prefs2.percent = 100;
+        prefs2.hwPending = false;
+        FakeHw hw2 = new FakeHw();
+        hw2.capable = true;
+        BrightnessEngine.Coordinator eng2 = new BrightnessEngine.Coordinator(
+                () -> 1000L, prefs2, main, worker, hw2, sink);
+        eng2.start();
+        eng2.bindServer(new Object(), true);
+        Runnable loadTask2 = tasks.remove(0);
+        Runnable probeTask2 = tasks.remove(0);
+        eng2.setHomeVisible(true);
+
+        probeTask2.run();
+        assertFalse("Idle 100% unowned startup must not set hwWritePendingRecovery", eng2.isHwWritePendingRecovery());
+        loadTask2.run();
+        while (!tasks.isEmpty()) tasks.remove(0).run();
+        assertFalse(eng2.hasQueuedHwWrite());
+        assertTrue("Idle 100% unowned startup must not emit unintended 255 write", hw2.calls.isEmpty());
+    }
+
+    @Test public void concurrentMainPersistCannotRegressCommittedGrantAttempted() throws Exception {
+        // (a) Main calls onPermissionChanged() while grant worker holds prefsCommitLock inside prefs.save(att=true),
+        //     giving main's persistAsync a strictly higher reqSeq than grant's snapSeq; main's save finishes afterward.
+        java.util.concurrent.CountDownLatch inGrantSave = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch releaseGrantSave = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicBoolean holdFirstTrueSave = new java.util.concurrent.atomic.AtomicBoolean(true);
+        java.util.concurrent.atomic.AtomicBoolean persistedAttempted = new java.util.concurrent.atomic.AtomicBoolean(false);
+        java.util.concurrent.atomic.AtomicBoolean persistedGranted = new java.util.concurrent.atomic.AtomicBoolean(false);
+        List<Boolean> attemptedHistory = java.util.Collections.synchronizedList(new ArrayList<>());
+
+        BrightnessEngine.Prefs interleavePrefs = new BrightnessEngine.Prefs() {
+            @Override public int loadPercent() { return 100; }
+            @Override public boolean loadHwPending() { return false; }
+            @Override public boolean loadGrantAttempted() { return persistedAttempted.get(); }
+            @Override public boolean loadEverGranted() { return persistedGranted.get(); }
+            @Override public boolean save(int p, boolean hw, boolean att, boolean gr) {
+                if (att && holdFirstTrueSave.compareAndSet(true, false)) {
+                    inGrantSave.countDown();
+                    try {
+                        releaseGrantSave.await(3, java.util.concurrent.TimeUnit.SECONDS);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        return false;
+                    }
+                }
+                attemptedHistory.add(att);
+                persistedAttempted.set(att);
+                persistedGranted.set(gr);
+                return true;
+            }
+        };
+        List<Runnable> manualTasks = java.util.Collections.synchronizedList(new ArrayList<>());
+        BrightnessEngine.Worker manualWorker = new BrightnessEngine.Worker() {
+            @Override public void execute(Runnable r) { manualTasks.add(r); }
+            @Override public Object schedule(Runnable r, long delayMs) { return r; }
+            @Override public void cancel(Object handle) {}
+        };
+        FakeMain main = new FakeMain();
+        FakeHw hw = new FakeHw();
+        hw.capable = true;
+        FakeSink sink = new FakeSink();
+        sink.canOv = false;
+        BrightnessEngine.Coordinator eng = new BrightnessEngine.Coordinator(
+                () -> 1000L, interleavePrefs, main, manualWorker, hw, sink);
+        eng.start();
+        while (!manualTasks.isEmpty()) manualTasks.remove(0).run();
+        eng.bindServer(new Object(), true);
+        while (!manualTasks.isEmpty()) manualTasks.remove(0).run();
+        eng.setHomeVisible(true);
+
+        eng.requestOverlayGrant();
+        assertEquals(1, manualTasks.size());
+        Runnable grantTask = manualTasks.remove(0);
+
+        Thread grantThread = new Thread(grantTask, "grant-worker");
+        grantThread.start();
+        assertTrue("Grant worker must enter prefs.save(att=true)",
+                inGrantSave.await(2, java.util.concurrent.TimeUnit.SECONDS));
+
+        // Main-thread persistAsync runs while grant worker is mid-save (gets higher reqSeq).
+        sink.canOv = true;
+        eng.onPermissionChanged();
+        assertEquals(1, manualTasks.size());
+        Runnable mainSaveTask = manualTasks.remove(0);
+
+        // Let grant worker finish committing diskGrantAttempted=true, then run main's higher-seq save.
+        releaseGrantSave.countDown();
+        grantThread.join(2000L);
+        assertFalse(grantThread.isAlive());
+        assertTrue(persistedAttempted.get());
+
+        mainSaveTask.run();
+        while (!manualTasks.isEmpty()) manualTasks.remove(0).run();
+        assertTrue("Persisted grantAttempted must remain true after main save", persistedAttempted.get());
+        assertTrue(persistedGranted.get());
+        assertTrue(eng.wasOverlayGrantAttempted());
+        boolean seenTrue = false;
+        for (Boolean b : attemptedHistory) {
+            if (b) seenTrue = true;
+            assertFalse("grantAttempted must never regress from true to false: " + attemptedHistory,
+                    seenTrue && !b);
+        }
+
+        // (b) Main calls persistAsync BEFORE grant worker acquires prefsLock; grant worker commits true first;
+        //     main's queued save runs afterward and must never regress persisted grantAttempted to false.
+        persistedAttempted.set(false);
+        persistedGranted.set(false);
+        attemptedHistory.clear();
+        holdFirstTrueSave.set(false);
+        manualTasks.clear();
+        sink.canOv = false;
+        BrightnessEngine.Coordinator eng2 = new BrightnessEngine.Coordinator(
+                () -> 1000L, interleavePrefs, main, manualWorker, hw, sink);
+        eng2.start();
+        while (!manualTasks.isEmpty()) manualTasks.remove(0).run();
+        eng2.bindServer(new Object(), true);
+        while (!manualTasks.isEmpty()) manualTasks.remove(0).run();
+        eng2.setHomeVisible(true);
+
+        // Queue main-thread persistAsync first (before grant worker runs) without flipping everGranted.
+        eng2.setPercent(50, false);
+        Runnable earlierMainSave = manualTasks.remove(0);
+        eng2.requestOverlayGrant();
+        Runnable grantTask2 = manualTasks.remove(0);
+
+        // Run grant worker to completion (commits grantAttempted=true), then run earlierMainSave afterward.
+        grantTask2.run();
+        assertTrue(persistedAttempted.get());
+        earlierMainSave.run();
+        while (!manualTasks.isEmpty()) manualTasks.remove(0).run();
+        assertTrue("Earlier main save finishing after grant commit must keep grantAttempted=true",
+                persistedAttempted.get());
+        assertTrue(eng2.wasOverlayGrantAttempted());
+        seenTrue = false;
+        for (Boolean b : attemptedHistory) {
+            if (b) seenTrue = true;
+            assertFalse("grantAttempted must never regress from true to false: " + attemptedHistory,
+                    seenTrue && !b);
+        }
+
+        // (c) Failed grant save rolls back cleanly inside prefsCommitLock even when main persistAsync runs mid-save.
+        java.util.concurrent.CountDownLatch inFailSave = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch releaseFailSave = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicBoolean failNextGrantSave = new java.util.concurrent.atomic.AtomicBoolean(true);
+        java.util.concurrent.atomic.AtomicBoolean rollbackPersistedAtt = new java.util.concurrent.atomic.AtomicBoolean(false);
+        java.util.concurrent.atomic.AtomicBoolean rollbackPersistedGr = new java.util.concurrent.atomic.AtomicBoolean(false);
+        BrightnessEngine.Prefs failPrefs = new BrightnessEngine.Prefs() {
+            @Override public int loadPercent() { return 100; }
+            @Override public boolean loadHwPending() { return false; }
+            @Override public boolean loadGrantAttempted() { return false; }
+            @Override public boolean loadEverGranted() { return false; }
+            @Override public boolean save(int p, boolean hw, boolean att, boolean gr) {
+                if (att && failNextGrantSave.compareAndSet(true, false)) {
+                    inFailSave.countDown();
+                    try {
+                        releaseFailSave.await(3, java.util.concurrent.TimeUnit.SECONDS);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                    }
+                    return false;
+                }
+                rollbackPersistedAtt.set(att);
+                rollbackPersistedGr.set(gr);
+                return true;
+            }
+        };
+        manualTasks.clear();
+        sink.canOv = false;
+        BrightnessEngine.Coordinator eng3 = new BrightnessEngine.Coordinator(
+                () -> 1000L, failPrefs, main, manualWorker, hw, sink);
+        eng3.start();
+        while (!manualTasks.isEmpty()) manualTasks.remove(0).run();
+        eng3.bindServer(new Object(), true);
+        while (!manualTasks.isEmpty()) manualTasks.remove(0).run();
+        eng3.setHomeVisible(true);
+
+        eng3.requestOverlayGrant();
+        Runnable failGrantTask = manualTasks.remove(0);
+        Thread failThread = new Thread(failGrantTask, "grant-fail-worker");
+        failThread.start();
+        assertTrue(inFailSave.await(2, java.util.concurrent.TimeUnit.SECONDS));
+
+        sink.canOv = true;
+        eng3.onPermissionChanged();
+        Runnable postFailMainSave = manualTasks.remove(0);
+
+        releaseFailSave.countDown();
+        failThread.join(2000L);
+        assertFalse(eng3.wasOverlayGrantAttempted());
+
+        postFailMainSave.run();
+        assertFalse("Concurrent save after failed-commit rollback must not leak speculative grantAttempted=true",
+                rollbackPersistedAtt.get());
+        assertTrue(rollbackPersistedGr.get());
+        assertFalse(eng3.wasOverlayGrantAttempted());
+    }
 }
