@@ -5,147 +5,111 @@
 <h1 align="center">Rox Controller</h1>
 
 <p align="center">
-  <strong>Turn sluggish, ad-cluttered Android TVs into fast, clean, distraction-free setups — straight from your phone.</strong>
+  <strong>Control Android TV over Wi-Fi with a lightweight phone remote and a customizable TV launcher — no PC required.</strong>
 </p>
 
 <p align="center">
-  <a href="https://github.com/gabruu-saini/Rox-Controller/releases/tag/v0.13.0"><img src="https://img.shields.io/badge/Release-v0.13.0-brightgreen.svg" alt="Latest Release v0.13.0" /></a>
+  <a href="https://github.com/gabruu-saini/Rox-Controller/releases/tag/v0.15.0"><img src="https://img.shields.io/badge/Release-v0.15.0-brightgreen.svg" alt="Release v0.15.0" /></a>
   <a href="https://github.com/gabruu-saini/Rox-Controller/actions/workflows/ci.yml"><img src="https://github.com/gabruu-saini/Rox-Controller/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
   <img src="https://img.shields.io/badge/Platform-Android%20%2B%20Android%20TV-3DDC84.svg?logo=android&logoColor=white" alt="Android + Android TV" />
-  <a href="tv-daemon/"><img src="https://img.shields.io/badge/tvd-Rust%20zero--crate-orange.svg?logo=rust&logoColor=white" alt="Rust tvd daemon" /></a>
+  <a href="tv-daemon/"><img src="https://img.shields.io/badge/tvd-Rust%20%C2%B7%200%20external%20crates-orange.svg?logo=rust&logoColor=white" alt="Rust · 0 external crates" /></a>
   <a href="https://buymeacoffee.com/gabruu.saini"><img src="https://img.shields.io/badge/Buy%20Me%20a%20Coffee-gabruu.saini-FFDD00?logo=buy-me-a-coffee&logoColor=black" alt="Buy Me a Coffee" /></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/gabruu-saini/Rox-Controller/releases/latest"><strong>⬇ Download Latest Release (<code>v0.13.0</code>)</strong></a>
+  <a href="https://github.com/gabruu-saini/Rox-Controller/releases/latest"><strong>⬇ Download Latest (<code>v0.15.0</code>)</strong></a>
   &nbsp;·&nbsp;
-  <a href="#quick-start-no-pc-required">Quick Start</a>
+  <a href="#2-minute-quick-setup">Quick Setup</a>
   &nbsp;·&nbsp;
-  <a href="#how-it-works">How It Works</a>
+  <a href="#architecture">Architecture</a>
   &nbsp;·&nbsp;
-  <a href="docs/SETUP.md">Full Setup Guide</a>
-</p>
-
-<p align="center">
-  <img src="docs/screenshots/demo.gif" width="760" alt="Rox Controller v0.13.0 demo: Stock Google TV to Zero-PC Setup to Rox Launcher (7-app dock) and One-Tap Undo" />
-</p>
-<p align="center">
-  <sub><em>Stock Google TV → Zero-PC setup (Steps 1–5) → Rox Launcher (7-app dock) &amp; Live D-Pad → One-tap Undo (<code>v0.13.0</code>, <a href="docs/screenshots/demo.jpg">poster</a>)</em></sub>
+  <a href="CHANGELOG.md">Changelog</a>
 </p>
 
 ---
 
-## What Is Rox Controller?
+## `v0.15.0` Visual Gallery
 
-**Rox Controller** is a fast, open-source Android TV toolkit built as a clean, three-part stack:
+<table>
+  <tr>
+    <th align="center">Rox Studio TV Home (Dark)</th>
+    <th align="center">Rox Studio TV Home (Light)</th>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/images/v0.15.0/tv_home_rox_dark.png" width="420" alt="Rox Studio dark TV launcher home screen with signature-red ROX wordmark and 4-app dock" /></td>
+    <td align="center"><img src="docs/images/v0.15.0/tv_home_rox_light.png" width="420" alt="Rox Studio light TV launcher home screen with signature-red ROX wordmark and frosted 4-app dock" /></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>Adaptive dark Rox Studio backdrop · frosted dock · zero ads</sub></td>
+    <td align="center"><sub>Adaptive light Rox Studio backdrop · crisp legibility across themes</sub></td>
+  </tr>
+</table>
 
-1. **Phone Remote App (`phone-app/`)** — Pure Java Material 3 Expressive remote (`~1.7 MB` with offline TV bundle included) featuring live Now Playing, Trackpad / D-Pad / Mouse modes, Simple Mode, TV Health, **Rox** multilingual Voice AI, and a guided **Zero-PC Setup Wizard**.
-2. **Minimal TV Launcher (`tv-launcher/`)** — An R8-minified, ad-free Android TV home screen (`~1.2 MB`) with a frosted dock, rotating wallpapers, deterministic D-pad navigation, and live JSON configuration overrides (`RuntimeConfig`).
-3. **Zero-Crate Rust TV Daemon (`tv-daemon/`)** — A tiny native HTTP/1.1 keep-alive server (`~299 KB` ARMv7 / `~409 KB` ARM64 stripped, `~2.5 MB` RSS) running on port `8080` for direct `/dev/input`, `/dev/uhid`, `/proc`, and UI reads with zero JVM or ADB shell overhead.
+<p align="center">
+  <img src="docs/images/v0.15.0/tv_quick_settings_brightness.png" width="760" alt="TV Quick Settings panel over Rox Studio Dark with brightness selected at 60 percent, showing Applies on Rox Home and tvd unavailable" />
+</p>
+<p align="center">
+  <sub><strong>TV Quick Settings</strong> — brightness focused at <code>60%</code> (slider reaches <code>100%</code>; software dim cap <code>&lt;= 191/255</code>, ~<code>74.9%</code>). In this capture, <code>tvd</code> is shown unavailable, dimming applies on Rox Home, and <code>Keep Rox as Home</code> is inactive.</sub>
+</p>
+
+<table>
+  <tr>
+    <th align="center">Phone Remote — Volume Expanded</th>
+    <th align="center">Phone Remote — Brightness Expanded</th>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/images/v0.15.0/phone_volume_expanded.png" width="260" alt="Phone Remote in Material 3 light theme with Trackpad active and the volume side of the split pill expanded" /></td>
+    <td align="center"><img src="docs/images/v0.15.0/phone_brightness_expanded.png" width="260" alt="Phone Remote in Material 3 light theme with Trackpad active and the brightness side of the split pill expanded at 60 percent" /></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>Trackpad · D-pad · Mouse · Volume slider expanded</sub></td>
+    <td align="center"><sub>Morphing split pill · Brightness slider expanded at <code>60%</code></sub></td>
+  </tr>
+</table>
+
+<!-- VIDEO DEMO — Founder upload slot: drag-and-drop the v0.15.0 walkthrough MP4 into a GitHub Release asset or comment editor and replace this comment block with a link/embed. Keep all MP4 binaries outside Git. -->
 
 ---
 
-## What It's Meant To Do
+## Key Features
 
-Budget Android TVs (especially **1 GB RAM** models like the Xiaomi MiTV4I) often feel slow, cluttered with home-screen ads, and painful to customize—and traditional debloating requires a laptop, USB drivers, and raw `adb` commands.
-
-Rox Controller replaces that friction with one lightweight, local-first setup:
-- **Speed up low-RAM TVs** with a tiny native daemon, trimmed animations, optional cache clearing, and safe reversible bloat disabling.
-- **Keep your living room ad-free and calm** with a minimal dock launcher and optional allowlisted Private DNS (AdGuard / Cloudflare).
-- **Control everything over local Wi-Fi** with instant LAN latency, big-button Simple Mode for family members, and optional BYOK voice AI (English, Hinglish, Hindi, Punjabi).
-- **Stay completely reversible** with preview-before-apply screens and one-tap **Undo** snapshots.
-
----
-
-## Visual Showcase (`v0.13.0`)
-
-<p align="center">
-  <img src="docs/screenshots/tv_home_real.png" width="760" alt="Minimal Rox Controller TV launcher home screen with dark scenic wallpaper and 7-app dock" />
-</p>
-<p align="center">
-  <sub><strong>Minimal TV Launcher</strong> (<code>1.2 MB</code> R8 release · frosted 7-app dock · zero ads · live <code>RuntimeConfig</code>) &nbsp;·&nbsp; <sub><em>Backdrop: Kanchenjunga South Peak (CC0, Wikimedia Commons)</em></sub></sub>
-</p>
-
-| Phone Remote (`D-Pad`) | Setup — AI Compatibility Badges | Zero-Scroll `More` Tab |
-| :---: | :---: | :---: |
-| <img src="docs/screenshots/phone_remote_live.png" width="235" alt="Phone Remote D-Pad connected to Living Room TV" /> | <img src="docs/screenshots/phone_setup_badges.png" width="235" alt="Setup Wizard Step 4 showing Full AI and Launch & D-Pad compatibility badges" /> | <img src="docs/screenshots/phone_more_clean.png" width="235" alt="Zero-scroll More tab on Rox Controller v0.13.0 with Advanced collapsed" /> |
-| <sub>Live D-Pad · Trackpad / Mouse · Quick HDMI toggle</sub> | <sub><code>Full AI</code> &amp; <code>Launch &amp; D-Pad</code> badges across installed TV apps</sub> | <sub>Zero-scroll layout · <code>Rox Controller v0.13.0</code> · <code>Advanced</code> collapsed</sub> |
-
-<details>
-<summary><strong>More <code>v0.13.0</code> screenshots</strong> (TV Settings Overlay · Remote TV Settings · Bloatware Scanner · Voice AI · Simple Mode)</summary>
-<br />
-<p align="center">
-  <img src="docs/screenshots/tv_settings_overlay.png" width="520" alt="Frosted Settings panel over Kanchenjunga wallpaper and populated 7-app dock" />
-</p>
-<p align="center">
-  <sub><strong>TV Settings Overlay</strong> — frosted panel over live wallpaper &amp; 7-app dock with Wi-Fi, Inputs, Volume &amp; QR Pairing</sub>
-</p>
-<p align="center">
-  <img src="docs/screenshots/phone_tv_settings.png" width="220" alt="Remote TV Settings showing Living Room TV and Trim All TV App Caches" />
-  &nbsp;
-  <img src="docs/screenshots/phone_bloat_scanner.png" width="220" alt="Bloatware Scanner using Offline Heuristic with all switches default OFF" />
-  &nbsp;
-  <img src="docs/screenshots/simple-mode.png" width="220" alt="Simple Mode with large labeled buttons" />
-</p>
-<p align="center">
-  <img src="docs/screenshots/ai-voice.png" width="220" alt="Rox Voice AI with liquid aurora edge glow" />
-  &nbsp;
-  <img src="docs/screenshots/tv-health.png" width="220" alt="TV Health and Quick Fixes" />
-</p>
-</details>
+- **Phone Remote (`phone-app/`)** — Trackpad, D-pad, mouse pointer, phone-to-TV keyboard input, app launcher, Quick HDMI shortcut, live Now Playing, Simple Mode, TV Health, and a morphing **volume/brightness split pill**.
+- **Rox Studio & Dual UI** — Material 3 (default) and iOS Glass themes (`Frosted` and `Liquid` finishes; `Liquid` uses AGSL on supported devices) with adaptive light/dark **Rox Studio** signature-red wallpapers, plus custom photos, slideshow rotation, and a foreground screensaver.
+- **TV Quick Settings & Brightness Cap** — Quick controls for Wi-Fi, Bluetooth, Inputs, Power, Volume, Brightness, Appearance & wallpaper, LocalSend, and watchdog status. The brightness slider reaches `100%` while enforcing a `<= 191/255` (~`74.9%`) software dim cap to avoid blacking out the screen. Missing `tvd` does not by itself restrict dimming to Rox Home: when overlay permission is already granted, system-wide software dimming can still operate without `tvd`; without overlay permission (or on some TVs), dimming applies only to Rox Home.
+- **Opt-In `Keep Rox as Home` Watchdog** — Disabled by default. Requires a compatible `tvd` helper running on the TV to keep Rox as Home without root; turn it off before restoring another Home launcher.
+- **LocalSend v2.1 Receiver** — Wake-on-share receiver with explicit TV approve/decline gating. Saves to app-private storage by default, with optional `Downloads`, `Pictures`, or USB destinations via `tvd` (path validation and atomic writes). Transfers use unencrypted HTTP — use only on a trusted LAN.
+- **Voice Control & Optional AI** — Built-in local commands work without an API key. Speech recognition requests offline mode first, though network usage may still occur depending on your device and installed language packs. Optional bring-your-own-key (BYOK) AI supports English, Hinglish, Hindi, and Punjabi (or local Ollama / LM Studio / llama.cpp).
+- **Guided Setup & Rollback Snapshots** — Step-by-step setup wizard with review-before-apply toggles, live `RuntimeConfig` overrides, bloatware scanner, QR pairing, opt-in redacted diagnostics/bug reports, and saved rollback snapshots.
 
 ---
 
-## How It Works
+## 2-Minute Quick Setup
 
-```mermaid
-flowchart LR
-    Phone["Phone App\n(Rox Controller)"] -- "1. Wi-Fi ADB :5555\n(RSA key, no PC)" --> TV["Android TV"]
-    Phone -. "2. HTTPS + SHA-256\n(or offline tv-bundle/)" .-> TV
-    Phone -- "3. HTTP/1.1 Keep-Alive\n:8080 (X-Token)" --> TVD["tvd (Rust Daemon)\n~2.5 MB RSS"]
-    TVD -- "Native /dev/input,\n/dev/uhid, /proc, /api/ui" --> TV
-    TVD -- "Loopback 127.0.0.1:8081\n(X-Tvd-Secret)" --> Launcher["TV Launcher\n(RuntimeConfig JSON)"]
-```
+<sub><em>Setup typically takes about 2 minutes once debugging is enabled on your TV (timing varies by TV model and prompts).</em></sub>
 
-- **Zero-PC Wi-Fi Provisioning:** Connects from your phone directly to your TV over local TCP ADB (`:5555`) using a persistent per-phone RSA keypair (`AdbKeyStore`). A pluggable `WirelessPairingAdapter` interface is also included for future Android 11+ SPAKE2+/TLS pairing.
-- **Hybrid Artifact Delivery + Offline Fallback:** Pulls signed releases over HTTPS with constant-time SHA-256 verification (`MessageDigest.isEqual`) and automatically falls back to the **offline `assets/tv-bundle/`** embedded inside `RoxController-v0.13.0.apk`.
-- **Live `RuntimeConfig` Overrides:** Updates dock order, grid columns, greeting, wallpaper timer, and hidden apps atomically via `.tmp` + `fsync` + `.bak` fallback (`GET`/`POST /api/config` and `POST /api/config/reset`)—no APK rebuilds required.
-- **Pure-Java Fallback:** If `tvd` is not running on a device, `tv-launcher` automatically falls back to serving on port `:8080` directly.
-
-### Safety by Design
-- **Zero raw shell from AI:** The personalization planner uses GUI presets/switches only and validates output against a strict JSON schema—unknown keys and shell metacharacters are rejected.
-- **Protected package allowlist:** System UI, Play Services, input methods, Wi-Fi/Bluetooth, live TV, and Rox packages can never be disabled.
-- **Private DNS allowlist:** Only `dns.adguard-dns.com`, `family.adguard-dns.com`, and `one.one.one.one` are accepted.
-- **Preview-before-apply & One-Tap Undo:** Every change is reviewed with toggles before running, backed by an atomic rollback snapshot that restores dock layout, animation scales, Private DNS (including unset `null` baselines), Quick HDMI shortcut, and disabled apps.
-
----
-
-## Quick Start (No PC Required)
-
-1. **Download & install on your phone:** Grab **`RoxController-v0.13.0.apk`** (includes offline TV bundle) from the **[Releases page](https://github.com/gabruu-saini/Rox-Controller/releases/latest)**.
-2. **Enable Network Debugging on your Android TV:**
+1. **Download & install on your phone:** Grab **`RoxController-v0.15.0.apk`** (includes the offline TV bundle) from the **[v0.15.0 release](https://github.com/gabruu-saini/Rox-Controller/releases/tag/v0.15.0)** or **[latest release](https://github.com/gabruu-saini/Rox-Controller/releases/latest)**.
+2. **Enable debugging on your Android TV (trusted Wi-Fi only):**
    - Open **Settings → System → About** and tap **Build** 7 times to unlock Developer Options.
-   - Go to **Settings → Developer Options** and enable **USB / Network Debugging** (TCP port `5555`).
+   - Under **Settings → Developer Options**, enable **USB / Network Debugging** (`:5555`), or use **Wireless Debugging** for supported 6-digit pairing (Android 12+ phone + supported TV).
    - Note your TV's Wi-Fi IP address under **Settings → Network**.
-3. **Run the 5-step guided Setup Wizard:**
-   - Open **Rox Controller** on your phone (same Wi-Fi network as the TV).
-   - Go to **More → Setup wizard → Open**, enter your TV IP, and tap **Start Setup**.
-   - Approve the one-time **"Allow USB debugging"** prompt on your TV screen (on a freshly reset TV you will see two expected one-time prompts: phone remote first, TV launcher local input second).
-   - Choose your layout preset, greeting, optional Private DNS, and safe optimizations → review every toggle on **Step 4** → tap **Apply to TV**.
-4. **Customize or roll back anytime:** Re-open the wizard anytime without losing pairings or favorites, or tap **More → Undo TV setup changes** to restore your previous TV configuration in one tap.
+3. **Run the guided Setup Wizard:**
+   - Open **Rox Controller** on your phone on the same trusted Wi-Fi network.
+   - Go to **More → Setup & Pairing → Setup Wizard**, enter your TV IP (or pair with a 6-digit wireless pairing code on supported devices), and approve the debugging prompt on your TV.
+   - Choose your theme, wallpaper, layout preset, optional Private DNS, and safe optimizations → review every toggle → apply to TV.
+4. **Customize or roll back later:** Re-open the wizard anytime, or use **More → Advanced → Undo / Rollback Setup** to restore recorded pre-setup settings (turn off **Keep Rox as Home** first if you enabled it).
 
 <details>
 <summary><strong>Optional: Deploy via PC or build from source</strong></summary>
 
-Full details, fork customization, and troubleshooting live in **[docs/SETUP.md](docs/SETUP.md)**.
+Full details, troubleshooting, and reproducible build instructions live in **[docs/SETUP.md](docs/SETUP.md)** and **[docs/DISTRIBUTION.md](docs/DISTRIBUTION.md)**.
 
 ```bash
-# Deploy prebuilt release binaries via PC + ADB
+# Deploy release binaries via PC + ADB (place RoxControllerTV-v0.15.0.apk and tvd-* beside the script)
 ./scripts/deploy-tv-rust.sh <TV_IP>:5555
 
 # Build & run unit tests locally
-cd tv-daemon   && cargo build --release && ./target/release/tvd --selftest
+cd tv-daemon      && cargo test --locked && cargo build --locked --release && ./target/release/tvd --selftest
 cd ../tv-launcher && ./gradlew testReleaseUnitTest assembleRelease
 cd ../phone-app   && ./gradlew testReleaseUnitTest assembleRelease
 
@@ -156,9 +120,52 @@ cd ../phone-app   && ./gradlew testReleaseUnitTest assembleRelease
 
 ---
 
+## Architecture
+
+### `v0.15.0` Release Sizes
+
+| Component | Artifact | Size | Notes |
+|---|---|---|---|
+| **Phone remote** | `RoxController-v0.15.0.apk` | `1.87 MiB` (`1,958,939` B) | `com.rox.controller` (`versionCode 17`); includes offline TV bundle |
+| **TV launcher** | `RoxControllerTV-v0.15.0.apk` | `1.13 MiB` (`1,181,714` B) | `com.rox.controller.tv` (`versionCode 16`); R8-minified release |
+| **ARMv7 helper** | `tvd-armv7` | `365.0 KiB` (`373,788` B) | Rust 2021 `std` only · 0 external crates |
+| **ARM64 helper** | `tvd-aarch64` | `507.0 KiB` (`519,200` B) | Rust 2021 `std` only · 0 external crates |
+
+Both Android modules use first-party **Java 17** source with **`android.useAndroidX=false`** and no proprietary SDKs. Runtime dependencies are Apache-licensed `dev.mobile:dadb:1.2.10` (which transitively pulls Okio and the Kotlin stdlib runtime) plus `com.google.zxing:core:3.5.3` on the phone app for QR pairing.
+
+```mermaid
+flowchart LR
+    Releases["GitHub Releases\n(HTTPS + SHA-256)"] -. "2a. Download & verify" .-> Phone["Phone App\n(Rox Controller +\noffline tv-bundle/)"]
+    Phone -- "1. Wi-Fi ADB :5555 / wireless pairing\n2b. Deploy TV APK + tvd over ADB" --> TV["Android TV"]
+    Phone -- "3. Authenticated LAN HTTP\n:8080 (X-Rox-Token / X-Token)" --> TVD["tvd (Rust Helper)\n0 external crates"]
+    TVD -- "Direct /dev/input, /dev/uhid,\n/proc & storage helpers" --> TV
+    TVD -- "Loopback 127.0.0.1:8081\n(X-Tvd-Secret)" --> Launcher["TV Launcher\n(RuntimeConfig JSON)"]
+    Phone -. "Fallback HTTP :8080\nwhen tvd is unavailable" .-> Launcher
+```
+
+- **Wi-Fi Provisioning & Wireless Pairing:** Connects over local TCP ADB (`:5555`) with a persistent per-phone RSA keypair (`AdbKeyStore`), or via 6-digit wireless pairing (`STLS` / `SPAKE2` over TLS 1.3) on Android 12+ phones with supported TVs.
+- **Hybrid Artifact Delivery:** Verifies release downloads over HTTPS using constant-time SHA-256 checks (`MessageDigest.isEqual`) and falls back to the offline `assets/tv-bundle/` embedded inside `RoxController-v0.15.0.apk`.
+- **Live `RuntimeConfig` Overrides:** Updates dock order, columns, greeting, theme, wallpaper settings, and hidden apps atomically via `.tmp` + `fsync` + `.bak` fallback (`GET`/`POST /api/config`, `POST /api/config/reset`).
+- **Java Server Fallback:** When `tvd` is unavailable or not running on a device, `tv-launcher` serves authenticated LAN HTTP requests on `:8080` directly.
+
+---
+
+## Privacy & Safety
+
+- **Trusted-Network LAN HTTP:** Phone↔TV remote control (`:8080`) and LocalSend v2.1 transfers use **unencrypted HTTP**. Run Rox Controller only on a trusted local Wi-Fi network.
+- **Voice & Optional Cloud AI:** Built-in local commands run without an API key. Speech recognition requests offline mode first, though network usage may still occur depending on your phone and installed language packs. Optional BYOK cloud AI sends requests directly to the provider you choose when enabled.
+- **Keystore-Backed Credentials (with Plaintext Fallback):** API keys and pairing tokens are stored locally on your phone using `AndroidKeyStore` AES-256-GCM encryption (`SecureKeyStore`) when available, with a plaintext fallback if Keystore encryption fails, and `android:allowBackup="false"`. Keys are never hardcoded or forwarded to the TV; when optional cloud AI is configured, the API key is transmitted with command requests to the selected provider for authentication.
+- **LocalSend Approval & Storage:** Every LocalSend v2.1 transfer requires explicit TV approve/decline consent. Files default to app-private storage, with optional `Downloads`, `Pictures`, or USB destinations via `tvd` (validated paths and atomic writes) over unencrypted HTTP.
+- **Default-Off Home Watchdog:** `Keep Rox as Home` is **off by default**, requires compatible `tvd`, and can be turned off from Quick Settings or the phone app before choosing another Home launcher.
+- **Software Dim Cap:** The brightness slider reaches `100%`, while software dimming is capped at `<= 191/255` (~`74.9%`) to prevent blackout overlays.
+- **Rollback Snapshot Scope:** `Undo / Rollback Setup` restores recorded values from the saved snapshot (dock layout, animation scales, Private DNS baseline including unset `null`, Quick HDMI shortcut, and disabled apps). Review toggles before applying changes.
+- **Schema & Package Guardrails:** AI personalization uses validated JSON presets (zero raw shell output), protects critical system/input/Rox packages from being disabled, allowlists Private DNS hosts (`dns.adguard-dns.com`, `family.adguard-dns.com`, `one.one.one.one`), and previews opt-in diagnostic exports before sharing.
+
+---
+
 ## Multi-Provider Voice AI (Bring Your Own Key)
 
-Every API key stays **privately on your phone** in `SharedPreferences`—never hardcoded or sent to the TV. Built-in instant commands work offline with zero API key.
+Every API key is stored locally on your phone via `SecureKeyStore` (`AndroidKeyStore` AES-256-GCM when available, with a plaintext fallback if Keystore encryption fails) — never hardcoded or sent to the TV. When optional cloud AI is configured, the API key is transmitted with command requests to the selected provider for authentication. Built-in local commands work without any API key.
 
 | Provider | Fast Model | Smart Model | Notes |
 |---|---|---|---|
@@ -168,7 +175,7 @@ Every API key stays **privately on your phone** in `SharedPreferences`—never h
 | **Groq (Llama Fast)** | `llama-3.1-8b-instant` | `llama-3.3-70b-versatile` | Bring your `gsk_...` key |
 | **OpenRouter** | `google/gemini-2.5-flash-lite` | `anthropic/claude-sonnet-4.5` | Bring your `sk-or-...` key |
 | **Offline Local AI** | `qwen2.5:7b` (configurable) | `qwen2.5:7b` | Ollama / LM Studio / llama.cpp |
-| **Built-in Instant** | — | — | Offline matcher (`<5 ms`), zero key required |
+| **Built-in Instant** | — | — | Local matcher, zero API key required |
 
 ---
 
@@ -176,7 +183,7 @@ Every API key stays **privately on your phone** in `SharedPreferences`—never h
 
 - **Issues & feature requests:** [Open an issue](https://github.com/gabruu-saini/Rox-Controller/issues/new/choose)
 - **Contributing:** [CONTRIBUTING.md](CONTRIBUTING.md) · **Code of Conduct:** [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
-- **Security Policy:** [SECURITY.md](SECURITY.md) · **Changelog:** [CHANGELOG.md](CHANGELOG.md)
+- **Security Policy:** [SECURITY.md](SECURITY.md) · **Distribution & Reproducible Builds:** [docs/DISTRIBUTION.md](docs/DISTRIBUTION.md) · **Changelog:** [CHANGELOG.md](CHANGELOG.md)
 
 ## Creator & Support
 
@@ -192,4 +199,3 @@ Built by **Ashween Singh Saini (`Gabruu.Saini` · Rox Designs)** — CS student,
 Licensed under the **[MIT License](LICENSE)** — Copyright (c) 2026 **Ashween Singh Saini (Gabruu.Saini) / Rox Designs**.
 
 - Third-party MIT license notices for derived components in `tv-launcher/` are preserved in [tv-launcher/LICENSE](tv-launcher/LICENSE).
-- TV home showcase backdrop: *Kanchenjunga South Peak* (CC0, Wikimedia Commons).

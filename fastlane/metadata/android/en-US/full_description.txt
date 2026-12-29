@@ -1,11 +1,13 @@
-Turn your Android phone into a Wi-Fi remote for Android TV. Use the trackpad, D-pad or mouse, type from your phone, adjust volume and open apps.
+Turn your Android phone into a Wi-Fi remote for Android TV. Use the trackpad, D-pad, mouse or keyboard to navigate, open apps, and adjust volume or brightness from a split pill slider.
 
-Choose Material 3 or iOS Glass with Frosted and Liquid finishes. Liquid uses AGSL on supported devices. Customize the TV launcher with your own photos, a slideshow and a screensaver.
+TV Quick Settings adds volume, brightness, inputs, power, and appearance controls. The brightness slider reaches 100% with a ~74.9% software dim cap to avoid blacking out the screen. On some TVs, dimming applies only to Rox Home.
 
-Instant offline voice mode handles common commands locally. Offline speech recognition depends on your phone and language packs. Optional AI features let you bring your own API key. Requests to a cloud provider leave your device.
+Choose Material 3 or iOS Glass with Frosted and Liquid finishes. Liquid uses AGSL on supported devices. Rox Studio adapts light and dark signature-red wallpapers across themes, or use your own photos, a slideshow, and a screensaver.
 
-Open the wake-on-share LocalSend v2.1 receiver when you need it. Approve each transfer on the TV. Use only a trusted LAN because transfers use unencrypted HTTP.
+Built-in voice commands run locally without an API key. Speech recognition requests offline mode first, though network use may still occur depending on your phone and language packs. Optional AI features let you bring your own API key; requests to a cloud provider leave your device.
 
-Guided setup uses Android debugging with your approval. The phone release includes an offline TV bundle. The TV launcher APK is about 1.05 MiB in v0.14.0. Supported ARM TVs can run tvd, a Rust helper with zero external crates.
+Open the wake-on-share LocalSend v2.1 receiver when needed and approve each transfer on the TV. Transfers use unencrypted HTTP, so use only a trusted LAN. Files save to app storage by default, with optional Downloads, Pictures, or USB destinations when tvd is running.
 
-Rox Controller is MIT-licensed. Both Android apps use Java 17 source and no AndroidX.
+Guided setup uses Android debugging with your approval and bundles an offline TV installer. Supported ARM TVs can run tvd, a Rust helper with zero external crates, enabling an optional Keep Rox as Home watchdog that stays off by default.
+
+Rox Controller is MIT-licensed. Both Android apps use Java 17 source with no AndroidX, and the v0.15.0 TV launcher APK is 1.13 MiB.
