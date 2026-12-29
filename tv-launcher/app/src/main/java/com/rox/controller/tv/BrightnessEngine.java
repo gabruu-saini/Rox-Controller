@@ -99,6 +99,9 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
         private final Object bindLock = new Object();
         private long lifecycleGen;
         private boolean diskHwPending;
+        private volatile boolean prefsLoaded;
+        private boolean prefsLoadPending;
+        private boolean prefsLoadInFlight;
         private long hwWriteSeq;
         private long prefSnapshotSeq;
         private long prefCommitSeq;
@@ -164,40 +167,144 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
         }
 
         void start() {
+            synchronized (prefsLock) {
+                if (prefsLoaded) return;
+                prefsLoadPending = true;
+            }
+            retryPrefsLoadIfNeeded();
+        }
+
+        private void retryPrefsLoadIfNeeded() {
+            if (prefsLoaded) return;
+            synchronized (prefsLock) {
+                if (prefsLoaded || !prefsLoadPending || prefsLoadInFlight) return;
+                prefsLoadInFlight = true;
+            }
             try {
                 worker.execute(() -> {
-                    int savedP = prefs.loadPercent();
-                    boolean savedHw = prefs.loadHwPending();
-                    boolean savedAttempt = prefs.loadGrantAttempted();
-                    boolean savedGranted = prefs.loadEverGranted();
+                    final int savedP;
+                    final boolean savedHw;
+                    final boolean savedAttempt;
+                    final boolean savedGranted;
+                    boolean loadedOk = false;
+                    try {
+                        savedP = prefs.loadPercent();
+                        savedHw = prefs.loadHwPending();
+                        savedAttempt = prefs.loadGrantAttempted();
+                        savedGranted = prefs.loadEverGranted();
+                        loadedOk = true;
+                    } finally {
+                        if (!loadedOk) {
+                            synchronized (prefsLock) {
+                                prefsLoadInFlight = false;
+                            }
+                        }
+                    }
                     synchronized (prefsLock) {
                         if (prefCommitSeq == 0 && hwWriteSeq == 0) {
                             diskHwPending = savedHw;
+                        } else if (savedHw) {
+                            diskHwPending = true;
                         }
                     }
-                    main.post(() -> {
-                        if (initLoaded) return;
-                        initLoaded = true;
-                        grantAttempted = savedAttempt;
-                        everGranted = savedGranted;
-                        if (!userActed) {
-                            percent = BrightnessPolicy.clampPercent(savedP);
-                            hwMayBeAdjusted = savedHw;
-                            if (savedHw) {
-                                hwStatus = BrightnessPolicy.Hardware.UNCERTAIN;
+                    try {
+                        main.post(() -> {
+                            boolean finished = false;
+                            try {
+                                if (initLoaded) return;
+                                initLoaded = true;
+                                finished = true;
+                                if (!userActed) {
+                                    grantAttempted = savedAttempt;
+                                    everGranted = everGranted || savedGranted;
+                                    percent = BrightnessPolicy.clampPercent(savedP);
+                                    hwMayBeAdjusted = savedHw;
+                                    if (savedHw) {
+                                        hwStatus = BrightnessPolicy.Hardware.UNCERTAIN;
+                                    }
+                                } else {
+                                    grantAttempted = grantAttempted || savedAttempt;
+                                    everGranted = everGranted || savedGranted;
+                                    if (savedHw) {
+                                        hwMayBeAdjusted = true;
+                                    }
+                                }
+                                synchronized (prefsLock) {
+                                    prefsLoaded = true;
+                                    prefsLoadPending = false;
+                                    prefsLoadInFlight = false;
+                                    latestPrefPercent = percent;
+                                    latestPrefAttempted = grantAttempted;
+                                    latestPrefGranted = everGranted;
+                                    prefSnapshotSeq++;
+                                }
+                            } finally {
+                                if (!finished) {
+                                    synchronized (prefsLock) {
+                                        prefsLoadInFlight = false;
+                                    }
+                                }
                             }
-                            updateLatestPrefsLocked(percent, grantAttempted, everGranted);
+                            if (userActed) {
+                                if (pendingHwReset) {
+                                    if (savedHw || hwMayBeAdjusted || isDiskHwPending()) {
+                                        if (isHwEligibleCached()) {
+                                            hwStatus = BrightnessPolicy.Hardware.PENDING;
+                                            if (!hwOpInFlight && !queuedHwReset) {
+                                                persistAsync(percent, true, grantAttempted, everGranted, false);
+                                                scheduleHwReset(serviceEpoch, commandGen);
+                                            } else {
+                                                persistAsync(percent, true, grantAttempted, everGranted, false);
+                                            }
+                                        } else {
+                                            hwStatus = BrightnessPolicy.Hardware.UNCERTAIN;
+                                            persistAsync(percent, true, grantAttempted, everGranted, false);
+                                        }
+                                    } else if (!hwOpInFlight && !queuedHwReset) {
+                                        pendingHwReset = false;
+                                        refreshHwIdleStatus();
+                                        persistAsync(percent, false, grantAttempted, everGranted, false);
+                                    }
+                                } else {
+                                    if (savedHw && hwStatus != BrightnessPolicy.Hardware.WRITTEN
+                                            && hwStatus != BrightnessPolicy.Hardware.PENDING) {
+                                        hwStatus = BrightnessPolicy.Hardware.UNCERTAIN;
+                                    }
+                                    persistAsync(percent, hwMayBeAdjusted || pendingHwReset,
+                                            grantAttempted, everGranted, false);
+                                }
+                            }
                             if (readinessKnown) {
                                 reconcileOnMain(false);
                             } else {
                                 publishOnMain();
                             }
-                        } else {
-                            publishOnMain();
+                        });
+                    } catch (Throwable ignored) {
+                        synchronized (prefsLock) {
+                            prefsLoadInFlight = false;
                         }
-                    });
+                    }
                 });
-            } catch (Throwable ignored) {}
+            } catch (Throwable ignored) {
+                synchronized (prefsLock) {
+                    prefsLoadInFlight = false;
+                }
+            }
+        }
+
+        private boolean isDiskHwPending() {
+            synchronized (prefsLock) {
+                return diskHwPending;
+            }
+        }
+
+        boolean isPrefsLoaded() {
+            return prefsLoaded;
+        }
+
+        boolean hasQueuedHwWrite() {
+            return queuedHwValue != null;
         }
 
         void addListener(Listener l) {
@@ -247,6 +354,7 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
                     apply.run();
                 }
                 if (!bound[0]) return;
+                retryPrefsLoadIfNeeded();
                 if (hybrid) requestHwProbeIfStale(true);
                 refreshHwIdleStatus();
                 reconcileOnMain(false);
@@ -327,6 +435,7 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
 
         void setHomeVisible(boolean visible) {
             runOnMainNow(() -> {
+                retryPrefsLoadIfNeeded();
                 homeVisible = visible;
                 reconcileOnMain(false);
             });
@@ -334,6 +443,7 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
 
         void setTrayOpen(boolean open) {
             runOnMainNow(() -> {
+                retryPrefsLoadIfNeeded();
                 if (trayOpen == open) return;
                 trayOpen = open;
                 if (open) requestHwProbeIfStale(false);
@@ -356,16 +466,20 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
 
         void onPermissionChanged() {
             runOnMainNow(() -> {
+                retryPrefsLoadIfNeeded();
                 if (sink.canOverlay()) {
                     everGranted = true;
-                    persistAsync(percent, hwMayBeAdjusted, grantAttempted, true);
+                    persistAsync(percent, hwMayBeAdjusted || pendingHwReset, grantAttempted, true, false);
                 }
                 reconcileOnMain(false);
             });
         }
 
         void onScreenChanged() {
-            runOnMainNow(() -> reconcileOnMain(false));
+            runOnMainNow(() -> {
+                retryPrefsLoadIfNeeded();
+                reconcileOnMain(false);
+            });
         }
 
         boolean canOfferOverlayGrant() {
@@ -396,30 +510,34 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
 
         void requestOverlayGrant() {
             runOnMainNow(() -> {
+                retryPrefsLoadIfNeeded();
                 if (!isHwEligibleCached()) {
                     requestHwProbeIfStale(false);
                     return;
                 }
                 if (sink.canOverlay()) {
                     everGranted = true;
-                    persistAsync(percent, hwMayBeAdjusted, grantAttempted, true);
+                    persistAsync(percent, hwMayBeAdjusted || pendingHwReset, grantAttempted, true, false);
                     reconcileOnMain(false);
                     return;
                 }
                 if (grantAttempted || everGranted || grantInFlight) return;
-                grantAttempted = true;
                 grantInFlight = true;
                 long epoch = serviceEpoch;
-                persistAsync(percent, hwMayBeAdjusted, true, everGranted);
-                publishOnMain();
                 try {
                     worker.execute(() -> {
+                        main.post(() -> {
+                            grantAttempted = true;
+                            persistAsync(percent, hwMayBeAdjusted || pendingHwReset, true, everGranted, false);
+                            publishOnMain();
+                        });
                         TvdClient.Result res = hw.grantOverlay();
                         boolean grantedNow = res != null && res.ok && sink.canOverlay();
                         main.post(() -> {
                             grantInFlight = false;
+                            grantAttempted = true;
                             if (grantedNow) everGranted = true;
-                            persistAsync(percent, hwMayBeAdjusted, grantAttempted, everGranted);
+                            persistAsync(percent, hwMayBeAdjusted || pendingHwReset, true, everGranted, false);
                             if (epoch == serviceEpoch) {
                                 reconcileOnMain(true);
                             } else {
@@ -461,6 +579,7 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
         }
 
         private BrightnessPolicy.Result applySetOnMain(int p, boolean fromRemote) {
+            retryPrefsLoadIfNeeded();
             long now = clock.nowMs();
             if (fromRemote && now < localResetPriorityUntilMs) {
                 return BrightnessPolicy.Result.err(409, "local_reset", cachedSnapshot);
@@ -499,11 +618,13 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
                     systemValue = null;
                 }
             }
-            long writeSeq = persistAsync(percent, hwMayBeAdjusted || pendingHwReset, grantAttempted, everGranted);
+            boolean isHwMutation = pendingHwReset || (p == 100 ? (eligible || hasHardwareOwnership()) : eligible);
+            long writeSeq = persistAsync(percent, hwMayBeAdjusted || pendingHwReset,
+                    grantAttempted, everGranted, isHwMutation);
             reconcileOnMain(true);
             if (gen == commandGen && epoch == serviceEpoch) {
                 if (pendingHwReset) {
-                    if (eligible) {
+                    if (eligible && prefsLoaded) {
                         scheduleHwReset(epoch, gen, writeSeq);
                     }
                 } else if (p == 100) {
@@ -518,6 +639,7 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
         }
 
         private BrightnessPolicy.Result applyResetOnMain(boolean fromRemote) {
+            retryPrefsLoadIfNeeded();
             userActed = true;
             if (!fromRemote) {
                 localResetPriorityUntilMs = clock.nowMs() + LOCAL_RESET_PRIORITY_MS;
@@ -531,9 +653,16 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
             queuedHwValue = null;
             systemValue = null;
             sink.clearAll();
-            boolean needRelease = hasHardwareOwnership() || pendingHwReset;
+            boolean loaded = prefsLoaded;
+            boolean needRelease = hasHardwareOwnership() || pendingHwReset || !loaded;
             requestHwProbeIfStale(false);
             boolean eligible = isHwEligibleCached();
+            if (!loaded) {
+                pendingHwReset = true;
+                hwStatus = BrightnessPolicy.Hardware.UNCERTAIN;
+                reconcileOnMain(true);
+                return BrightnessPolicy.Result.ok(cachedSnapshot);
+            }
             if (needRelease && eligible) {
                 pendingHwReset = true;
                 hwStatus = BrightnessPolicy.Hardware.PENDING;
@@ -544,7 +673,8 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
                 pendingHwReset = true;
                 hwStatus = BrightnessPolicy.Hardware.UNCERTAIN;
             }
-            long resetWriteSeq = persistAsync(100, hwMayBeAdjusted || pendingHwReset, grantAttempted, everGranted);
+            long resetWriteSeq = persistAsync(100, hwMayBeAdjusted || pendingHwReset,
+                    grantAttempted, everGranted, needRelease);
             reconcileOnMain(true);
             if (needRelease && eligible && pendingHwReset && gen == commandGen && epoch == serviceEpoch) {
                 scheduleHwReset(epoch, gen, resetWriteSeq);
@@ -725,14 +855,18 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
             }
         }
 
-        private long persistAsync(int p, boolean hwPending, boolean attempted, boolean granted) {
+        private long persistAsync(int p, boolean hwPending, boolean attempted, boolean granted,
+                                  boolean isHwMutation) {
             final long reqSeq;
             final long writeSeq;
             synchronized (prefsLock) {
+                if (!prefsLoaded) {
+                    return hwWriteSeq;
+                }
                 latestPrefPercent = p;
                 latestPrefAttempted = attempted;
                 latestPrefGranted = granted;
-                if (hwPending) hwWriteSeq++;
+                if (isHwMutation) hwWriteSeq++;
                 writeSeq = hwWriteSeq;
                 reqSeq = ++prefSnapshotSeq;
             }
@@ -746,7 +880,7 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
                         final boolean effectiveHw;
                         final long snapSeq;
                         synchronized (prefsLock) {
-                            if (reqSeq < prefCommitSeq) {
+                            if (!prefsLoaded || reqSeq < prefCommitSeq) {
                                 return;
                             }
                             snapP = latestPrefPercent;
@@ -783,7 +917,7 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
                         final boolean snapGr;
                         final long snapSeq;
                         synchronized (prefsLock) {
-                            if (hwWriteSeq != expectedWriteSeq) {
+                            if (!prefsLoaded || hwWriteSeq != expectedWriteSeq) {
                                 return;
                             }
                             snapP = latestPrefPercent;
@@ -828,6 +962,16 @@ final class BrightnessEngine implements BrightnessPolicy.Port {
                 scheduledHw = null;
                 pumpHwOnMain();
             }), COALESCE_MS);
+            if (scheduledHw == null) {
+                queuedHwValue = null;
+                queuedHwReset = false;
+                queuedHwResetSeq = null;
+                if (epoch == serviceEpoch && gen == commandGen) {
+                    hwStatus = hwMayBeAdjusted ? BrightnessPolicy.Hardware.UNCERTAIN
+                            : BrightnessPolicy.Hardware.UNAVAILABLE;
+                    reconcileOnMain(true);
+                }
+            }
         }
 
         private void scheduleHwReset(long epoch, long gen) {

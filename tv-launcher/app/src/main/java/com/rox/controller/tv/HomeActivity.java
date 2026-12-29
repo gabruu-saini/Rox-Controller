@@ -211,7 +211,7 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
         }
         boolean hasViews = wpViews[0] != null && wpViews[1] != null;
         boolean decodeDispatched = false;
-        String pendingPhotoId = prefs.getString("pending_photo_id", null);
+        String pendingPhotoId = Wallpapers.peekPendingPhotoId(this);
         if (pendingPhotoId != null) {
             if (WallpaperLifecycle.canConsumePendingPhoto(resumed, recreateRequested, isFinishing() || isDestroyed(), hasViews)) {
                 RuntimeConfig.Config latest = RuntimeConfig.load(this);
@@ -1026,35 +1026,15 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
             return renderInFlight && nextKey != null && nextKey.equals(lastKey);
         }
 
-        interface PendingPhotoStore {
-            String get();
-            void remove();
-        }
-
-        private static final Object PENDING_PHOTO_LOCK = new Object();
+        interface PendingPhotoStore extends Wallpapers.PendingPhotoStore {}
 
         static boolean consumePendingPhotoIdIfEquals(PendingPhotoStore store, String expectedPhotoId) {
-            if (store == null || expectedPhotoId == null) return false;
-            synchronized (PENDING_PHOTO_LOCK) {
-                String current = store.get();
-                if (!expectedPhotoId.equals(current)) {
-                    return false;
-                }
-                store.remove();
-                return true;
-            }
+            return Wallpapers.consumePendingPhotoIdIfEquals(store, expectedPhotoId);
         }
     }
 
     private boolean consumePendingPhotoIdIfEquals(String expectedPhotoId) {
-        return WallpaperLifecycle.consumePendingPhotoIdIfEquals(new WallpaperLifecycle.PendingPhotoStore() {
-            @Override public String get() {
-                return prefs.getString("pending_photo_id", null);
-            }
-            @Override public void remove() {
-                prefs.edit().remove("pending_photo_id").apply();
-            }
-        }, expectedPhotoId);
+        return Wallpapers.consumePendingPhotoIdIfEquals(this, expectedPhotoId);
     }
 
     /** The phone page added, replaced, deleted or asked to show a photo: update the rotation now. */
@@ -1070,7 +1050,7 @@ public class HomeActivity extends Activity implements Wallpapers.Listener, PlayH
             wallpapersPendingReload = true;
             return false;
         }
-        String pendingId = prefs.getString("pending_photo_id", null);
+        String pendingId = Wallpapers.peekPendingPhotoId(this);
         java.io.File explicit = pendingId != null ? Wallpapers.photo(this, pendingId) : null;
         if (pendingId != null && explicit == null) {
             consumePendingPhotoIdIfEquals(pendingId);

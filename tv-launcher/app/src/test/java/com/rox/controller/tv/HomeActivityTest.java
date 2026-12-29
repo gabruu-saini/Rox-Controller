@@ -83,5 +83,105 @@ public class HomeActivityTest {
                 StandardCharsets.UTF_8);
         assertFalse("HomeActivity must not call unconditional Wallpapers.consumePendingPhotoId",
                 src.contains("Wallpapers.consumePendingPhotoId("));
+        assertFalse("HomeActivity must not read pending_photo_id outside Wallpapers lock",
+                src.contains("prefs.getString(\"pending_photo_id\""));
+        assertFalse("HomeActivity must not remove pending_photo_id outside Wallpapers lock",
+                src.contains("remove(\"pending_photo_id\""));
+        assertFalse("HomeActivity must not keep a separate PENDING_PHOTO_LOCK",
+                src.contains("PENDING_PHOTO_LOCK"));
+        assertTrue("HomeActivity must route consumes through Wallpapers.consumePendingPhotoIdIfEquals",
+                src.contains("Wallpapers.consumePendingPhotoIdIfEquals(this, expectedPhotoId)"));
+        assertTrue("HomeActivity must route reads through Wallpapers.peekPendingPhotoId",
+                src.contains("Wallpapers.peekPendingPhotoId(this)"));
+
+        String wpSrc = new String(Files.readAllBytes(
+                Paths.get("src/main/java/com/rox/controller/tv/Wallpapers.java")),
+                StandardCharsets.UTF_8);
+        int showIdx = wpSrc.indexOf("static boolean show(");
+        assertTrue(showIdx > 0);
+        int lockIdx = wpSrc.indexOf("synchronized (PENDING_PHOTO_LOCK)", showIdx);
+        int putIdx = wpSrc.indexOf("putString(\"pending_photo_id\"", showIdx);
+        assertTrue("Wallpapers.show must guard pending_photo_id write with PENDING_PHOTO_LOCK",
+                lockIdx > showIdx && putIdx > lockIdx);
+    }
+
+    @Test
+    public void m8PendingPhotoLockSerializesWriterBetweenCompareAndRemove() throws Exception {
+        String[] stored = {"1001"};
+        java.util.concurrent.CountDownLatch inRemove = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch allowRemove = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch writerDone = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicBoolean consumerResult =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        java.util.concurrent.atomic.AtomicReference<Throwable> error =
+                new java.util.concurrent.atomic.AtomicReference<>();
+
+        Wallpapers.PendingPhotoStore store = new Wallpapers.PendingPhotoStore() {
+            @Override public String get() {
+                return stored[0];
+            }
+            @Override public void remove() {
+                // Pause strictly AFTER comparison matched "1001" and BEFORE clearing the key.
+                inRemove.countDown();
+                try {
+                    if (!allowRemove.await(3, java.util.concurrent.TimeUnit.SECONDS)) {
+                        throw new IllegalStateException("timed out waiting to finish remove");
+                    }
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException("interrupted in remove", ie);
+                }
+                stored[0] = null;
+            }
+        };
+
+        Thread consumer = new Thread(() -> {
+            try {
+                consumerResult.set(Wallpapers.consumePendingPhotoIdIfEquals(store, "1001"));
+            } catch (Throwable t) {
+                error.compareAndSet(null, t);
+            }
+        }, "pending-photo-consumer");
+        Thread writer = new Thread(() -> {
+            try {
+                synchronized (Wallpapers.PENDING_PHOTO_LOCK) {
+                    stored[0] = "1002";
+                }
+                writerDone.countDown();
+            } catch (Throwable t) {
+                error.compareAndSet(null, t);
+            }
+        }, "pending-photo-writer");
+
+        consumer.start();
+        assertTrue("Consumer must reach remove barrier after compare",
+                inRemove.await(3, java.util.concurrent.TimeUnit.SECONDS));
+
+        writer.start();
+        assertFalse("Writer must block on PENDING_PHOTO_LOCK while consumer is between compare and remove",
+                writerDone.await(150, java.util.concurrent.TimeUnit.MILLISECONDS));
+
+        allowRemove.countDown();
+        consumer.join(3000);
+        writer.join(3000);
+        assertNull(error.get());
+        assertFalse(consumer.isAlive());
+        assertFalse(writer.isAlive());
+        assertTrue(consumerResult.get());
+        assertTrue("Writer must finish after consumer releases lock", writerDone.getCount() == 0);
+        assertEquals("Newly written photo ID must not be lost", "1002", stored[0]);
+
+        // Also verify writer winning before comparison prevents stale consume.
+        synchronized (Wallpapers.PENDING_PHOTO_LOCK) {
+            stored[0] = "1003";
+        }
+        Wallpapers.PendingPhotoStore plainStore = new Wallpapers.PendingPhotoStore() {
+            @Override public String get() { return stored[0]; }
+            @Override public void remove() { stored[0] = null; }
+        };
+        assertFalse(Wallpapers.consumePendingPhotoIdIfEquals(plainStore, "1002"));
+        assertEquals("1003", stored[0]);
+        assertTrue(Wallpapers.consumePendingPhotoIdIfEquals(plainStore, "1003"));
+        assertNull(stored[0]);
     }
 }
