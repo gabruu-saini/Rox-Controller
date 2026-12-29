@@ -68,7 +68,13 @@
   </tr>
 </table>
 
-<!-- VIDEO DEMO — Founder upload slot: drag-and-drop the v0.15.0 walkthrough MP4 into a GitHub Release asset or comment editor and replace this comment block with a link/embed. Keep all MP4 binaries outside Git. -->
+### 30s Product Demo
+
+https://github.com/user-attachments/assets/b03040e3-b89e-4072-83ab-7ee0ba5e7eee
+
+### 39s Guided Setup
+
+https://github.com/user-attachments/assets/48c8c97c-5737-4483-8e65-f53a7cab55c8
 
 ---
 
