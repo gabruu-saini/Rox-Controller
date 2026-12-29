@@ -47,10 +47,10 @@
 </table>
 
 <p align="center">
-  <img src="docs/images/v0.15.0/tv_quick_settings_brightness.png" width="760" alt="TV Quick Settings panel over Rox Studio Dark with brightness selected at 60 percent, noting dimming applies on Rox Home when tvd is unavailable" />
+  <img src="docs/images/v0.15.0/tv_quick_settings_brightness.png" width="760" alt="TV Quick Settings panel over Rox Studio Dark with brightness selected at 60 percent, showing Applies on Rox Home and tvd unavailable" />
 </p>
 <p align="center">
-  <sub><strong>TV Quick Settings</strong> — brightness focused at <code>60%</code> (slider reaches <code>100%</code>; software dim cap <code>&lt;= 191/255</code>, ~<code>74.9%</code>). In this capture, <code>tvd</code> is shown unavailable so dimming applies to Rox Home and <code>Keep Rox as Home</code> is inactive; on some TVs, dimming applies only to Rox Home.</sub>
+  <sub><strong>TV Quick Settings</strong> — brightness focused at <code>60%</code> (slider reaches <code>100%</code>; software dim cap <code>&lt;= 191/255</code>, ~<code>74.9%</code>). In this capture, <code>tvd</code> is shown unavailable, dimming applies on Rox Home, and <code>Keep Rox as Home</code> is inactive.</sub>
 </p>
 
 <table>
@@ -76,7 +76,7 @@
 
 - **Phone Remote (`phone-app/`)** — Trackpad, D-pad, mouse pointer, phone-to-TV keyboard input, app launcher, Quick HDMI shortcut, live Now Playing, Simple Mode, TV Health, and a morphing **volume/brightness split pill**.
 - **Rox Studio & Dual UI** — Material 3 (default) and iOS Glass themes (`Frosted` and `Liquid` finishes; `Liquid` uses AGSL on supported devices) with adaptive light/dark **Rox Studio** signature-red wallpapers, plus custom photos, slideshow rotation, and a foreground screensaver.
-- **TV Quick Settings & Brightness Cap** — Quick controls for Wi-Fi, Bluetooth, Inputs, Power, Volume, Brightness, Appearance & wallpaper, LocalSend, and watchdog status. The brightness slider reaches `100%` while enforcing a `<= 191/255` (~`74.9%`) software dim cap to avoid blacking out the screen; on some TVs or when `tvd` is unavailable, dimming applies only to Rox Home.
+- **TV Quick Settings & Brightness Cap** — Quick controls for Wi-Fi, Bluetooth, Inputs, Power, Volume, Brightness, Appearance & wallpaper, LocalSend, and watchdog status. The brightness slider reaches `100%` while enforcing a `<= 191/255` (~`74.9%`) software dim cap to avoid blacking out the screen. Missing `tvd` does not by itself restrict dimming to Rox Home: when overlay permission is already granted, system-wide software dimming can still operate without `tvd`; without overlay permission (or on some TVs), dimming applies only to Rox Home.
 - **Opt-In `Keep Rox as Home` Watchdog** — Disabled by default. Requires a compatible `tvd` helper running on the TV to keep Rox as Home without root; turn it off before restoring another Home launcher.
 - **LocalSend v2.1 Receiver** — Wake-on-share receiver with explicit TV approve/decline gating. Saves to app-private storage by default, with optional `Downloads`, `Pictures`, or USB destinations via `tvd` (path validation and atomic writes). Transfers use unencrypted HTTP — use only on a trusted LAN.
 - **Voice Control & Optional AI** — Built-in local commands work without an API key. Speech recognition requests offline mode first, though network usage may still occur depending on your device and installed language packs. Optional bring-your-own-key (BYOK) AI supports English, Hinglish, Hindi, and Punjabi (or local Ollama / LM Studio / llama.cpp).
@@ -135,15 +135,15 @@ Both Android modules use first-party **Java 17** source with **`android.useAndro
 
 ```mermaid
 flowchart LR
-    Phone["Phone App\n(Rox Controller)"] -- "1. Wi-Fi ADB :5555\nor 6-digit wireless pairing" --> TV["Android TV"]
-    Phone -. "2. HTTPS + SHA-256\n(or offline tv-bundle/)" .-> TV
+    Releases["GitHub Releases\n(HTTPS + SHA-256)"] -. "2a. Download & verify" .-> Phone["Phone App\n(Rox Controller +\noffline tv-bundle/)"]
+    Phone -- "1. Wi-Fi ADB :5555 / wireless pairing\n2b. Deploy TV APK + tvd over ADB" --> TV["Android TV"]
     Phone -- "3. Authenticated LAN HTTP\n:8080 (X-Rox-Token / X-Token)" --> TVD["tvd (Rust Helper)\n0 external crates"]
     TVD -- "Direct /dev/input, /dev/uhid,\n/proc & storage helpers" --> TV
     TVD -- "Loopback 127.0.0.1:8081\n(X-Tvd-Secret)" --> Launcher["TV Launcher\n(RuntimeConfig JSON)"]
     Phone -. "Fallback HTTP :8080\nwhen tvd is unavailable" .-> Launcher
 ```
 
-- **Wi-Fi Provisioning & Wireless Pairing:** Connects over local TCP ADB (`:5555`) with a persistent per-phone RSA keypair (`AdbKeyStore`), or via 6-digit wireless pairing (`STLS` / `SPAKE2+`) on Android 12+ phones with supported TVs.
+- **Wi-Fi Provisioning & Wireless Pairing:** Connects over local TCP ADB (`:5555`) with a persistent per-phone RSA keypair (`AdbKeyStore`), or via 6-digit wireless pairing (`STLS` / `SPAKE2` over TLS 1.3) on Android 12+ phones with supported TVs.
 - **Hybrid Artifact Delivery:** Verifies release downloads over HTTPS using constant-time SHA-256 checks (`MessageDigest.isEqual`) and falls back to the offline `assets/tv-bundle/` embedded inside `RoxController-v0.15.0.apk`.
 - **Live `RuntimeConfig` Overrides:** Updates dock order, columns, greeting, theme, wallpaper settings, and hidden apps atomically via `.tmp` + `fsync` + `.bak` fallback (`GET`/`POST /api/config`, `POST /api/config/reset`).
 - **Java Server Fallback:** When `tvd` is unavailable or not running on a device, `tv-launcher` serves authenticated LAN HTTP requests on `:8080` directly.
@@ -154,7 +154,7 @@ flowchart LR
 
 - **Trusted-Network LAN HTTP:** Phone↔TV remote control (`:8080`) and LocalSend v2.1 transfers use **unencrypted HTTP**. Run Rox Controller only on a trusted local Wi-Fi network.
 - **Voice & Optional Cloud AI:** Built-in local commands run without an API key. Speech recognition requests offline mode first, though network usage may still occur depending on your phone and installed language packs. Optional BYOK cloud AI sends requests directly to the provider you choose when enabled.
-- **Keystore-Backed Credentials:** API keys and pairing tokens are stored locally on your phone using `AndroidKeyStore` AES-256-GCM encryption (`SecureKeyStore`), with `android:allowBackup="false"`. Keys are never hardcoded or forwarded to the TV.
+- **Keystore-Backed Credentials (with Plaintext Fallback):** API keys and pairing tokens are stored locally on your phone using `AndroidKeyStore` AES-256-GCM encryption (`SecureKeyStore`) when available, with a plaintext fallback if Keystore encryption fails, and `android:allowBackup="false"`. Keys are never hardcoded or forwarded to the TV; when optional cloud AI is configured, the API key is transmitted with command requests to the selected provider for authentication.
 - **LocalSend Approval & Storage:** Every LocalSend v2.1 transfer requires explicit TV approve/decline consent. Files default to app-private storage, with optional `Downloads`, `Pictures`, or USB destinations via `tvd` (validated paths and atomic writes) over unencrypted HTTP.
 - **Default-Off Home Watchdog:** `Keep Rox as Home` is **off by default**, requires compatible `tvd`, and can be turned off from Quick Settings or the phone app before choosing another Home launcher.
 - **Software Dim Cap:** The brightness slider reaches `100%`, while software dimming is capped at `<= 191/255` (~`74.9%`) to prevent blackout overlays.
@@ -165,7 +165,7 @@ flowchart LR
 
 ## Multi-Provider Voice AI (Bring Your Own Key)
 
-Every API key stays locally on your phone encrypted via `SecureKeyStore` — never hardcoded or sent to the TV. Built-in local commands work without any API key.
+Every API key is stored locally on your phone via `SecureKeyStore` (`AndroidKeyStore` AES-256-GCM when available, with a plaintext fallback if Keystore encryption fails) — never hardcoded or sent to the TV. When optional cloud AI is configured, the API key is transmitted with command requests to the selected provider for authentication. Built-in local commands work without any API key.
 
 | Provider | Fast Model | Smart Model | Notes |
 |---|---|---|---|
@@ -173,7 +173,7 @@ Every API key stays locally on your phone encrypted via `SecureKeyStore` — nev
 | **OpenAI (GPT)** | `gpt-4o-mini` | `gpt-4o` | Bring your `sk-...` key |
 | **Anthropic Claude** | `claude-haiku-4-5-20251001` | `claude-sonnet-4-5-20250929` | Bring your `sk-ant-...` key |
 | **Groq (Llama Fast)** | `llama-3.1-8b-instant` | `llama-3.3-70b-versatile` | Bring your `gsk_...` key |
-| **OpenRouter** | `google/gemini-2.5-flash-lite` | `anthropic/claude-sonnet.4.5` | Bring your `sk-or-...` key |
+| **OpenRouter** | `google/gemini-2.5-flash-lite` | `anthropic/claude-sonnet-4.5` | Bring your `sk-or-...` key |
 | **Offline Local AI** | `qwen2.5:7b` (configurable) | `qwen2.5:7b` | Ollama / LM Studio / llama.cpp |
 | **Built-in Instant** | — | — | Local matcher, zero API key required |
 
