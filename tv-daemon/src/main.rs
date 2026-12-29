@@ -1499,7 +1499,7 @@ mod tests {
     #[test]
     fn test_ping_json_and_all_internal_routes_blocked_non_loopback_or_bad_secret() {
         let ping = build_ping_json(true, false, false, false, false);
-        assert!(ping.contains("\"version\":\"0.14.0\""));
+        assert!(ping.contains("\"version\":\"0.15.0\""));
         assert!(ping.contains("\"shellOps\":true"));
         assert!(ping.contains("\"homeWatchdog\":false"));
         assert!(ping.contains("\"storageSave\":false"));

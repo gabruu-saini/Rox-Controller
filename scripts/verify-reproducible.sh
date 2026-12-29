@@ -53,7 +53,7 @@ for run in 1 2; do
         ./scripts/bundle-tv-assets.sh --apk "$out/tv-launcher.apk" \
             --armv7 "$CARGO_TARGET_DIR/armv7-linux-androideabi/release/tvd" \
             --aarch64 "$CARGO_TARGET_DIR/aarch64-linux-android/release/tvd" \
-            --version 0.14.0 --tvd-version 0.14.0 --out "$stage"
+            --version 0.15.0 --tvd-version 0.15.0 --out "$stage"
         cp "$stage"/{tvd-armv7,tvd-aarch64,manifest.json} "$out/"
         (cd phone-app && ./gradlew "${flags[@]}" clean assembleRelease)
         cp "phone-app/$apk" "$out/phone-bundled.apk"
@@ -78,7 +78,7 @@ with zipfile.ZipFile(out/"phone-bundled.apk") as z:
     data = z.read(prefix+"manifest.json")
     assert data == (out/"manifest.json").read_bytes()
     m = json.loads(data)
-    assert m["version"] == m["tvdVersion"] == "0.14.0"
+    assert m["version"] == m["tvdVersion"] == "0.15.0"
     assert set(m["files"]) == set(names)-{"manifest.json"}
     for name, row in m["files"].items():
         b = z.read(prefix+name)
